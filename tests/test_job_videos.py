@@ -1,4 +1,5 @@
 """Exact job lookups, bounded page hydration and isolated title search."""
+from datetime import datetime
 import unittest
 from unittest.mock import patch
 
@@ -119,6 +120,38 @@ class JobVideoTests(unittest.TestCase):
             row = self.search(job, q='npNnbj46_ik').json['items'][0]
         self.assertEqual(row['progress']['speed'], 123)
         self.assertIn('requirements', row['delivery'])
+
+    def test_download_time_orders_across_time_zones_and_paginates_equal_and_missing_times(self):
+        job = self.create_job('\n'.join(f'{number:011d}' for number in range(8)))
+        other = self.create_job('00000000008', name='Other customer task')
+        equal_time = '2026-11-25T18:00:00+08:00'
+        recent_time = '2026-11-25T05:10:00-05:00'
+        with self.store.connect() as db:
+            db.execute(tasks.update().where(tasks.c.batch_id == job, tasks.c.video_id.in_(
+                ('00000000000', '00000000001', '00000000002', '00000000003')))
+                .values(status='succeeded', finished_at=equal_time))
+            db.execute(tasks.update().where(tasks.c.batch_id == job, tasks.c.video_id == '00000000000')
+                .values(finished_at=recent_time, result='{"test_mode":true}'))
+            db.execute(tasks.update().where(tasks.c.batch_id == job, tasks.c.video_id == '00000000005')
+                .values(status='failed', finished_at='2026-11-26T10:00:00+08:00'))
+            db.execute(tasks.update().where(tasks.c.batch_id == other)
+                .values(status='succeeded', finished_at='2026-11-26T10:00:00+08:00'))
+        with patch('webapp.job_videos.PAGE_SIZE', 2):
+            params = {}
+            items = []
+            for _ in range(4):
+                response = self.search(job, **params)
+                self.assertEqual(response.status_code, 200, response.json)
+                items.extend(response.json['items'])
+                params['cursor'] = response.json['next_cursor']
+            self.assertIsNone(params['cursor'])
+        self.assertEqual([int(row['video_id']) for row in items], [0, 3, 2, 1, 7, 6, 5, 4])
+        self.assertEqual(items[0]['downloaded_at'], int(datetime.fromisoformat(recent_time).timestamp()))
+        self.assertTrue(all(row['downloaded_at'] is None for row in items[4:]))
+        self.assertEqual(self.client.get('/api/jobs/videos').json['items'][0]['video_id'], '00000000008')
+        self.assertIsNone(self.search(job, status='failed').json['items'][0]['downloaded_at'])
+        for cursor in ('1', '[1,true]', '[[],1]', '[null,0]', ''):
+            self.assertEqual(self.search(job, cursor=cursor).status_code, 400)
 
     def test_deleted_and_missing_jobs_are_not_readable_but_archived_jobs_are(self):
         job = self.create_job('npNnbj46_ik')

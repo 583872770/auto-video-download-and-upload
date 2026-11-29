@@ -184,6 +184,17 @@ progress {
   margin-top: 6px;
   overflow-wrap: anywhere;
 }
+.video-identity-column {
+  width: 240px;
+  min-width: 240px;
+  max-width: 240px;
+}
+.video-identity-column .cell-note {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .workspace .text-link {
   color: #2563eb;
 }

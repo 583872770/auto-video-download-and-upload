@@ -12,6 +12,8 @@ from sqlalchemy.dialects.mysql import DOUBLE, LONGTEXT, insert as mysql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.pool import NullPool
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.sql.expression import ColumnElement
 from webapp.schema_comments import apply_schema_comments
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,6 +29,34 @@ def schema_token(url):
 Float = SAFloat().with_variant(DOUBLE(asdecimal=False), 'mysql')
 Text = SAText().with_variant(LONGTEXT(), 'mysql')
 RootPath = SAText().with_variant(String(512), 'mysql')
+# 空时间使用小于所有合法日期的排序键，接口再显示为空。
+NO_DOWNLOAD_TIME = -62135596801
+
+
+class DownloadedAt(ColumnElement):
+    inherit_cache = True
+    type = BigInteger()
+
+
+@compiles(DownloadedAt, 'sqlite')
+def sqlite_downloaded_at(element, compiler, **kwargs):
+    return ("(COALESCE(CASE WHEN action = 'download' AND status = 'succeeded' "
+            f"THEN CAST(strftime('%s', finished_at) AS INTEGER) END, {NO_DOWNLOAD_TIME}))")
+
+
+@compiles(DownloadedAt, 'mysql')
+def mysql_downloaded_at(element, compiler, **kwargs):
+    # 按 ISO 时间自带的偏移换算为 UTC，避免实例时区和数据库连接时区影响排序。
+    return f"""(CAST(COALESCE(CASE WHEN action = 'download' AND status = 'succeeded' THEN
+        TIMESTAMPDIFF(SECOND, '1970-01-01 00:00:00',
+            CAST(REPLACE(LEFT(finished_at, 19), 'T', ' ') AS DATETIME)) -
+        CASE SUBSTRING(finished_at, 20, 1)
+            WHEN '+' THEN 1 WHEN '-' THEN -1 ELSE 0
+        END * (CAST(COALESCE(NULLIF(SUBSTRING(finished_at, 21, 2), ''), '0') AS SIGNED) * 3600 +
+               CAST(COALESCE(NULLIF(SUBSTRING(finished_at, 24, 2), ''), '0') AS SIGNED) * 60)
+        END, {NO_DOWNLOAD_TIME}) AS SIGNED))"""
+
+
 metadata = MetaData()
 tasks = Table('tasks', metadata,
     Column('id', String(32), primary_key=True), Column('seq', BigInteger, nullable=False, unique=True),
@@ -51,6 +81,9 @@ Index('ix_tasks_batch_seq', tasks.c.batch_id, tasks.c.seq)
 Index('ix_tasks_batch_ready', tasks.c.batch_id, tasks.c.status, tasks.c.seq)
 Index('ix_tasks_video', tasks.c.video_id)
 Index('ix_tasks_job_video', tasks.c.batch_id, tasks.c.action, tasks.c.video_id, tasks.c.seq)
+# 函数索引复用当前任务字段，多个实例可继续读写同一张表。
+Index('ix_tasks_job_downloaded', tasks.c.batch_id, tasks.c.action, DownloadedAt(), tasks.c.seq)
+Index('ix_tasks_action_downloaded', tasks.c.action, DownloadedAt(), tasks.c.seq)
 # Production title search is independent of ID lookup. SQLite only hosts tests.
 Index('ft_tasks_title', tasks.c.title, mysql_prefix='FULLTEXT',
       mysql_with_parser='ngram').ddl_if(dialect='mysql')
@@ -526,6 +559,9 @@ class Database:
         Development databases must use the current schema. Initialization never
         repairs old tables, backfills history, or deletes existing application data.
         """
+        if not hasattr(engine, 'exec_driver_sql'):
+            with engine.connect() as connection:
+                return self.validate_schema(connection)
         inspector = inspect(engine)
         existing = set(inspector.get_table_names())
         problems = []
@@ -557,6 +593,10 @@ class Database:
                 problems.append(f'{table.name}：主键不匹配')
             indexes = {index['name']: index for index in inspector.get_indexes(table.name)}
             for index in table.indexes:
+                if any(isinstance(expression, DownloadedAt) for expression in index.expressions):
+                    if not self._has_download_index(inspector.bind, table.name, index):
+                        problems.append(f'{table.name}.{index.name}：索引不匹配')
+                    continue
                 fulltext = index.dialect_options['mysql']['prefix'] == 'FULLTEXT'
                 if fulltext and engine.dialect.name != 'mysql':
                     continue
@@ -586,6 +626,26 @@ class Database:
         if problems:
             raise SchemaMismatch('数据库结构与当前代码不一致；开发阶段不执行历史升级。'
                 '请备份后使用当前结构重新初始化测试数据库。现有数据未被修改。详情：' + '；'.join(problems[:12]))
+
+    @staticmethod
+    def _has_download_index(connection, table, index):
+        # SQLAlchemy 的普通索引反射无法完整返回函数索引的列序。
+        expected = [(None if isinstance(expression, DownloadedAt) else expression.name, False)
+                    for expression in index.expressions]
+        if connection.dialect.name == 'mysql':
+            rows = connection.execute(text('''
+                SELECT COLUMN_NAME, NON_UNIQUE, EXPRESSION, COLLATION, IS_VISIBLE
+                FROM information_schema.statistics
+                WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=:table AND INDEX_NAME=:index
+                ORDER BY SEQ_IN_INDEX
+            '''), {'table': table, 'index': index.name})
+            actual = [(name, not non_unique or direction != 'A' or visible != 'YES'
+                       or (name is None and not expression))
+                      for name, non_unique, expression, direction, visible in rows]
+        else:
+            actual = [(name, bool(descending)) for _, _, name, descending, _, key in
+                      connection.exec_driver_sql(f'PRAGMA index_xinfo({index.name})') if key]
+        return actual == expected
 
     def _initialize_schema(self, engine):
         self.startup_report('正在检查当前数据库表和索引…')

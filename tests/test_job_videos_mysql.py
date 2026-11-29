@@ -24,7 +24,6 @@ class MySQLJobVideoTests(StandaloneMySQLFixture, test_job_videos.JobVideoTests):
                 plan = db.exec_driver_sql('EXPLAIN ' + sql).mappings().one()
                 self.assertEqual(plan['key'], 'ix_tasks_job_video', plan)
                 self.assertLessEqual(plan['rows'], 2, plan)
-                self.assertNotIn('filesort', plan['Extra'] or '', plan)
 
     def test_ngram_title_search_and_schema_reopen(self):
         job = self.create_job('npNnbj46_ik\n2Gu7q-KUXCk')
@@ -63,16 +62,26 @@ class MySQLJobVideoTests(StandaloneMySQLFixture, test_job_videos.JobVideoTests):
         job = self.create_job()
         with self.store.connect() as db:
             db.execute(tasks.insert(), [dict(id=f'{i:032x}', seq=i + 1, batch_id=job,
-                action='download', status='queued', video_id=f'V{i:010d}', title='fixture',
+                action='download', status='queued' if i % 2 else 'succeeded',
+                finished_at=None if i % 2 else '2026-11-18T11:00:00+08:00',
+                video_id=f'V{i:010d}', title='fixture',
                 payload='{}', created_at='2026-11-18T10:00:00+08:00') for i in range(10000)])
             db.exec_driver_sql('ANALYZE TABLE tasks')
-            for status, index in [(None, 'ix_tasks_action_seq'), ('queued', 'ix_tasks_status_seq')]:
-                sql = str(candidates(None, mysql=True, status=status).compile(
+            for identity, status, index in [(None, None, 'ix_tasks_action_downloaded'),
+                    (job, None, 'ix_tasks_job_downloaded'), (None, 'queued', 'ix_tasks_status_seq')]:
+                sql = str(candidates(identity, mysql=True, status=status).compile(
                     self.store.db.engine, compile_kwargs={'literal_binds': True}))
                 plan = db.exec_driver_sql('EXPLAIN ' + sql).mappings().all()
                 self.assertEqual(plan[0]['table'], 'tasks', plan)
                 self.assertEqual(plan[0]['key'], index, plan)
                 self.assertTrue(all('filesort' not in (r['Extra'] or '') for r in plan), plan)
+                if status is None:
+                    cursor_sql = str(candidates(identity, mysql=True, cursor=(None, 5000)).compile(
+                        self.store.db.engine, compile_kwargs={'literal_binds': True}))
+                    cursor_plan = db.exec_driver_sql('EXPLAIN ' + cursor_sql).mappings().all()
+                    self.assertEqual(cursor_plan[0]['key'], index, cursor_plan)
+                    self.assertEqual(cursor_plan[0]['type'], 'range', cursor_plan)
+                    self.assertTrue(all('filesort' not in (r['Extra'] or '') for r in cursor_plan), cursor_plan)
 
 
 if __name__ == '__main__':

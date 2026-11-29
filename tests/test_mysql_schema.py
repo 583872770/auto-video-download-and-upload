@@ -50,7 +50,7 @@ class MySQLSchemaTests(unittest.TestCase):
         schema, mysql = self.schema((8, 4, 0))
         index = next(i for i in schema.tables['tasks'].indexes if i.name == 'ix_tasks_job_video')
         self.assertEqual(str(CreateIndex(index).compile(dialect=mysql)),
-            'CREATE INDEX ix_tasks_job_video ON tasks (batch_id, action, video_id, seq)')
+                                 'CREATE INDEX ix_tasks_job_video ON tasks (batch_id, action, video_id, seq)')
 
 
 class MySQLCurrentSchemaTests(StandaloneMySQLFixture, unittest.TestCase):

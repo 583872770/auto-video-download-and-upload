@@ -9,6 +9,7 @@ export interface VideoTask {
   title: string;
   url: string;
   status: string;
+  downloaded_at?: number | null;
   instance_id: string;
   batch_id: string;
   job_name?: string;
@@ -27,6 +28,9 @@ export interface VideoTask {
   result?: { test_mode?: boolean; skipped?: boolean };
   delivery: SourceDelivery;
 }
+export const downloadTime = (epoch?: number | null) =>
+  epoch == null ? '—' : new Date(epoch * 1000).toLocaleString('zh-CN', { hour12: false });
+
 export interface Job {
   id: string;
   customer: string;

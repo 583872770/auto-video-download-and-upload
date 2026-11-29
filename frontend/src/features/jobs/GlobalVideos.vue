@@ -6,7 +6,7 @@ import { useResource } from '../../composables/resource';
 import { usePolling } from '../../composables/polling';
 import VideoResults from './VideoResults.vue';
 import { fileStates } from './results';
-import { videoStates, type Page, type VideoTask } from './contracts';
+import { downloadTime, videoStates, type Page, type VideoTask } from './contracts';
 const list = useResource<Page<VideoTask>>();
 const query = ref(''),
   status = ref(''),
@@ -67,16 +67,17 @@ function page(next: boolean) {
       <table>
         <thead>
           <tr>
-            <th>视频 ID / 标题</th>
+            <th class="video-identity-column">视频 ID / 标题</th>
             <th>所属任务</th>
             <th>执行状态</th>
+            <th aria-sort="descending">下载时间</th>
             <th>文件状态</th>
             <th>操作</th>
           </tr>
         </thead>
         <tbody>
           <tr v-for="video in list.data.value?.items" :key="video.id">
-            <td>
+            <td class="video-identity-column">
               {{ video.video_id }}<small class="cell-note">{{ video.title }}</small>
             </td>
             <td>
@@ -93,11 +94,12 @@ function page(next: boolean) {
                   : videoStates[video.status] || video.status
               }}</span>
             </td>
+            <td>{{ downloadTime(video.downloaded_at) }}</td>
             <td>{{ fileStates[video.file_state || 'none'] }}</td>
             <td><button @click="viewing = video">查看结果 / 文件</button></td>
           </tr>
           <tr v-if="!list.data.value?.items.length">
-            <td colspan="5" class="empty">
+            <td colspan="6" class="empty">
               {{ list.loading.value ? '正在读取…' : '没有符合条件的视频。' }}
             </td>
           </tr>

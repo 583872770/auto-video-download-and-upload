@@ -15,6 +15,19 @@ from webapp.browser import browser_options
 from webapp.database import tasks
 
 
+def check_title_column(page):
+    header = page.get_by_role('columnheader', name='视频 ID / 标题', exact=True)
+    title = page.locator('td.video-identity-column .cell-note').filter(has_text='Search title fixture')
+    expect(title).to_be_visible()
+    assert header.evaluate('(cell) => cell.getBoundingClientRect().width') == 240
+    assert title.evaluate('''(title) => {
+        const style = getComputedStyle(title);
+        return title.closest('td').getBoundingClientRect().width === 240 &&
+            style.textOverflow === 'ellipsis' && style.whiteSpace === 'nowrap' &&
+            style.overflowX === 'hidden' && title.scrollWidth > title.clientWidth;
+    }''')
+
+
 def main():
     environment = {k: v for k, v in os.environ.items()
                    if not k.startswith(('VIDEO_', 'MYSQL_', 'LOGIN_', 'REDIS_'))}
@@ -26,7 +39,9 @@ def main():
             job = fixture.create_job('\n'.join(f'V{i:010d}' for i in range(75)))
             with fixture.store.connect() as db:
                 db.execute(update(tasks).where(tasks.c.batch_id == job,
-                    tasks.c.video_id == 'V0000000074').values(title='Search title fixture'))
+                    tasks.c.video_id == 'V0000000074').values(title='Search title fixture ' + '长标题' * 60))
+                db.execute(update(tasks).where(tasks.c.batch_id == job,
+                    tasks.c.video_id == 'V0000000000').values(status='succeeded', finished_at='2026-11-25T18:00:00+08:00'))
             server = make_server('127.0.0.1', 0, fixture.app, threaded=True,
                                  request_handler=QuietHandler)
             threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -38,6 +53,11 @@ def main():
                 page.goto(f'http://127.0.0.1:{server.server_port}/jobs/{job}?tab=videos')
                 rows = page.locator('tbody tr').filter(has=page.get_by_role('link'))
                 expect(rows).to_have_count(50)
+                expect(page.get_by_role('columnheader', name='下载时间')).to_have_attribute('aria-sort', 'descending')
+                expect(rows.first).to_contain_text('V0000000000')
+                expect(rows.first).to_contain_text('2026')
+                expect(rows.nth(1)).to_contain_text('—')
+                check_title_column(page)
                 query = page.get_by_role('textbox', name='搜索视频')
                 submit = page.get_by_role('button', name='查询 / 刷新')
                 # Editing without submitting must not change the paging query.
@@ -62,9 +82,14 @@ def main():
                 page.set_viewport_size({'width': 390, 'height': 844})
                 expect(query).to_be_visible()
                 expect(submit).to_be_visible()
+                check_title_column(page)
+                page.goto(f'http://127.0.0.1:{server.server_port}/jobs?view=videos')
+                check_title_column(page)
+                page.set_viewport_size({'width': 1440, 'height': 1000})
+                check_title_column(page)
                 assert not errors, errors
                 browser.close()
-            print('Job search UI passed: paging, exact link, missing ID, validation, title, mobile, script errors')
+            print('Job search UI passed: paging, exact link, missing ID, validation, title truncation, mobile, script errors')
         finally:
             if server:
                 server.shutdown()

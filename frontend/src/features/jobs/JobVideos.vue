@@ -12,7 +12,7 @@ import TaskConfirmation from './TaskConfirmation.vue';
 import VideoResults from './VideoResults.vue';
 import { fileStates } from './results';
 import { deliveryStates, outputLabels } from '../delivery/model';
-import { jobEndpoint, videoStates, type Job, type Page, type VideoTask } from './contracts';
+import { downloadTime, jobEndpoint, videoStates, type Job, type Page, type VideoTask } from './contracts';
 const props = defineProps<{ job: Job; initialStatus?: string }>();
 const emit = defineEmits<{ changed: []; message: [value: string] }>();
 const editable = computed(() => bootstrap().role !== 'viewer' && !props.job.archived);
@@ -227,8 +227,9 @@ async function waive(task: VideoTask, key: string) {
                 "
               />
             </th>
-            <th>视频 ID / 标题</th>
+            <th class="video-identity-column">视频 ID / 标题</th>
             <th>执行状态</th>
+            <th aria-sort="descending">下载时间</th>
             <th>文件状态</th>
             <th>交付 / 执行阶段</th>
             <th>错误</th>
@@ -246,7 +247,7 @@ async function waive(task: VideoTask, key: string) {
                 :disabled="!editable || busy"
               />
             </td>
-            <td>
+            <td class="video-identity-column">
               <a
                 class="text-link"
                 :href="'https://www.youtube.com/watch?v=' + encodeURIComponent(video.video_id)"
@@ -264,6 +265,7 @@ async function waive(task: VideoTask, key: string) {
                     : videoStates[video.status] || video.status
               }}</span>
             </td>
+            <td>{{ downloadTime(video.downloaded_at) }}</td>
             <td>
               <span class="badge">{{ fileStates[video.file_state || 'none'] }}</span>
             </td>
@@ -320,7 +322,7 @@ async function waive(task: VideoTask, key: string) {
             </td>
           </tr>
           <tr v-if="list.data.value && !list.data.value.items.length">
-            <td colspan="7" class="empty">
+            <td colspan="8" class="empty">
               {{
                 job.total ? '没有符合筛选条件的视频。' : '该任务还没有视频。点击上方“添加视频”。'
               }}
