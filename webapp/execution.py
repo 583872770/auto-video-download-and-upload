@@ -78,6 +78,9 @@ class ExecutionControlService:
                 raise Conflict('正在清理停止任务的临时文件，请稍后开始下载。')
             if self.store.fleet:
                 self.store.fleet.activate(db)
+            else:
+                from webapp.source_admission import require_dataset_idle
+                require_dataset_idle(db, self.store, ['local'])
             db.execute(settings.update().where(settings.c.key == 'downloads_paused').values(value='false'))
             if not self.store.fleet:
                 from webapp.download_policy import execution_decision

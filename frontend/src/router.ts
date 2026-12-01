@@ -70,7 +70,7 @@ export const router = createRouter({
     {
       path: '/jobs/:id([a-f0-9]{32})',
       name: 'job',
-      component: () => import('./features/jobs/JobDetail.vue'),
+      component: () => import('./features/jobs/TaskDetailPage.vue'),
       meta: { title: '任务详情' },
     },
   ],

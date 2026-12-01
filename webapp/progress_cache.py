@@ -169,6 +169,16 @@ class ProgressCache:
                 result[identity] = value
         return result
 
+    def publish_dataset_speed(self, identity, speed):
+        self._call('set', self.live_prefix + 'dataset-speed:' + identity, str(speed), ex=10)
+
+    def read_dataset_speed(self, identity):
+        value = self._call('get', self.live_prefix + 'dataset-speed:' + identity)
+        try:
+            return float(value) if value is not None else None
+        except (TypeError, ValueError):
+            return None
+
     def discard(self, identities):
         for start in range(0, len(identities), 100):
             self._call('delete', *(self.prefix + identity for identity in identities[start:start + 100]))

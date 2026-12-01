@@ -1486,6 +1486,35 @@ class DeliveryTests(unittest.TestCase):
                 with self.assertRaises(YouTubeAuthRequired):downloader.report_warning('The provided YouTube account cookies are no longer valid')
             self.assertEqual(reject.call_args.kwargs['profile_id'],'fixture')
 
+    def test_tos_publishes_youtube_output_and_streams_registered_object(self):
+        from pathlib import Path
+        from types import SimpleNamespace
+
+        self.storage = dict(storage_mode='tos', tos_region='cn-beijing', tos_bucket='fixture-bucket',
+                            tos_prefix='customer', tos_access_key_id='fixture', tos_access_key_secret='hidden')
+        job = self.create(['audio_only'])
+        self.assertNotIn('hidden', self.client.get('/api/jobs/' + job).text)
+        cloud = MagicMock()
+        data = {}
+
+        def upload(bucket, key, **options):
+            data.update(key=key, metadata=options['meta'], body=options['content'].read())
+
+        cloud.put_object.side_effect = upload
+        cloud.head_object.side_effect = lambda *args: SimpleNamespace(content_length=len(data['body']), meta=data['metadata'])
+        cloud.get_object.return_value.read.side_effect = [b'clip', b'']
+        with patch('webapp.tos_storage.open_tos', return_value=cloud):
+            self.execute()
+            with self.store.connect() as db:
+                row = db.execute(select(delivery_artifacts).where(delivery_artifacts.c.job_id == job)).mappings().one()
+            self.assertEqual((row['storage'], row['available'], row['object_key']), ('tos', 1, data['key']))
+            self.assertTrue(data['key'].startswith('customer/npNnbj46_ik/'))
+            self.assertEqual(Path(row['path']).read_bytes(), data['body'])
+            response = self.client.get('/api/delivery/files/' + row['id'], headers={'Range': 'bytes=0-3'})
+            self.assertEqual((response.status_code, response.data), (206, b'clip'))
+            response.close()
+            cloud.get_object.assert_called_once_with('fixture-bucket', row['object_key'], range_start=0, range_end=3)
+
     def test_oss_preview_range_and_head(self):
         job=self.create(['audio_only']);self.execute()
         with self.store.connect() as db:

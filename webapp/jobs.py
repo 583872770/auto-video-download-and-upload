@@ -179,25 +179,30 @@ class Jobs:
         with self.store.connect() as db:
             rows = db.execute(statement.order_by(batches.c.seq.desc()).limit(limit+1)).all()
             ids = [row.id for row in rows[:limit]]
-            if not ids:
-                return dict(items=[], next_cursor=None)
-            details = {row['id']: dict(row) for row in db.execute(select(download_lists, batches.c.created_at)
-                .join(batches, batches.c.id == download_lists.c.id).where(download_lists.c.id.in_(ids))).mappings()}
-            profiles = {row['id']: row for row in db.execute(select(job_profiles).where(job_profiles.c.id.in_(ids))).mappings()}
-            counts = {}
-            for scope, status, count in db.execute(select(counters).where(counters.c.scope.in_(['batch:' + key for key in ids]))):
-                counts.setdefault(scope[6:], {})[status] = count
-            import_counts = dict(db.execute(select(job_imports.c.job_id, func.count()).join(imports,
-                imports.c.id == job_imports.c.id).where(job_imports.c.job_id.in_(ids), imports.c.finished == 0)
-                .group_by(job_imports.c.job_id)).all())
-            paused, execution = self.execution_context(db, details.values())
-            from webapp.delivery.artifacts import describe as delivery_describe
-            delivery_info = delivery_describe(db, ids)
-            items = [self.describe(details[key], profiles.get(key), counts.get(key, {}),
-                paused, execution[key], import_counts.get(key, 0)) for key in ids]
-        for item in items:
-            item['delivery'] = delivery_info[item['id']]
+            items = self.list_details(db, ids)
         return dict(items=items, next_cursor=str(rows[limit-1].seq) if len(rows)>limit else None)
+
+    def list_details(self, db, ids):
+        if not ids:
+            return []
+        details = {row['id']: dict(row) for row in db.execute(select(download_lists, batches.c.created_at)
+            .join(batches, batches.c.id == download_lists.c.id).where(download_lists.c.id.in_(ids))).mappings()}
+        profiles = {row['id']: row for row in db.execute(select(job_profiles).where(job_profiles.c.id.in_(ids))).mappings()}
+        counts = {}
+        for scope, status, count in db.execute(select(counters).where(counters.c.scope.in_(['batch:' + key for key in ids]))):
+            counts.setdefault(scope[6:], {})[status] = count
+        import_counts = dict(db.execute(select(job_imports.c.job_id, func.count()).join(imports,
+            imports.c.id == job_imports.c.id).where(job_imports.c.job_id.in_(ids), imports.c.finished == 0)
+            .group_by(job_imports.c.job_id)).all())
+        paused, execution = self.execution_context(db, details.values())
+        from webapp.delivery.artifacts import describe as delivery_describe
+        delivery_info = delivery_describe(db, ids)
+        items = [self.describe(details[key], profiles.get(key), counts.get(key, {}),
+            paused, execution[key], import_counts.get(key, 0)) for key in ids]
+        for item in items:
+            item['task_type'] = 'youtube'
+            item['delivery'] = delivery_info[item['id']]
+        return items
 
     def execution_context(self, db, rows):
         """Read job-specific execution intent without changing shared permissions.
@@ -352,6 +357,8 @@ class Jobs:
             value = old or self.ensure(db, identity, config)
             session_scope = self.store.fleet.id if self.store.fleet else 'local'
             if action == 'start':
+                from webapp.source_admission import require_dataset_idle
+                require_dataset_idle(db, self.store, [session_scope])
                 resume = data.get('resume_system', False)
                 paused = self.store.downloads_paused(db)
                 if resume and paused and self.store._counts(db, ['action:download']).get('running', 0):
@@ -570,6 +577,16 @@ def register_jobs(app, store, settings, preflight):
             raise ValueError('不支持的任务筛选。')
         return jsonify(jobs.page(request.args.get('q','')[:200],request.args.get('cursor'),lifecycle))
 
+    @app.get('/api/jobs/catalog')
+    def job_catalog():
+        from webapp.task_sources import catalog
+        lifecycle = request.args.get('lifecycle', 'active')
+        if lifecycle not in ('active', 'archived'):
+            raise ValueError('?????????')
+        cursor = request.args.get('cursor')
+        return jsonify(catalog(jobs, request.args.get('q', '')[:200].strip(),
+                               store.statistics.cursor(cursor) if cursor else None, lifecycle))
+
     @app.post('/api/jobs')
     def job_create():
         config, base = settings()
@@ -598,7 +615,13 @@ def register_jobs(app, store, settings, preflight):
 
     @app.get('/api/jobs/<identity>')
     def job_detail(identity):
-        return jsonify(get(identity))
+        from webapp.task_sources import detail
+        if not re.fullmatch(r'[a-f0-9]{32}', identity):
+            abort(404)
+        result = detail(jobs, identity)
+        if result is None:
+            abort(404)
+        return jsonify(result)
 
     @app.put('/api/jobs/<identity>')
     def job_update(identity):

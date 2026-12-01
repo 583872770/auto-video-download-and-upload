@@ -103,6 +103,24 @@ class MySQLFleetTests(MySQLFixture, test_fleet.FleetTests):
         self.url = self.store.db.url
         self.setup_fleet()
 
+    def test_workbench_can_read_session_while_settlement_holds_its_lock(self):
+        with self.manager.connect() as db:
+            session_id = self.manager.statistics.start_session(db, 'alpha')
+        session_key = self.manager.statistics._active_key('alpha')
+
+        def workbench():
+            return self.app.test_client().get('/api/jobs/workbench?summary=1',
+                                              headers={'X-Instance-ID': 'alpha'})
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with self.manager.connect() as db:
+                self.assertEqual(db.execute(select(settings.c.value).where(
+                    settings.c.key == session_key).with_for_update()).scalar_one(), session_id)
+                # 模拟结算事务持有会话锁，页面应立即读取上次已提交的会话。
+                response = pool.submit(workbench).result(timeout=4)
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertEqual(response.json['session']['id'], session_id)
+
 
 class MySQLHotPolicyTests(MySQLFixture, test_hot_policy.FleetHotPolicyTests):
     def setUp(self):

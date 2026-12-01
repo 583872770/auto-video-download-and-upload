@@ -8,9 +8,10 @@ from flask import jsonify, request
 from sqlalchemy import func, select
 from werkzeug.exceptions import Conflict
 
-from webapp.database import download_lists, download_resources, instances, job_profiles, settings, tasks
-from webapp.fleet import DOWNLOAD_ROLES, ONLINE_SECONDS
+from webapp.database import dataset_jobs, delivery_work, download_resources, instances, settings, tasks
+from webapp.fleet import DOWNLOAD_ROLES, ONLINE_SECONDS, database_time
 from webapp.jobs import Jobs
+from webapp.source_admission import DATASET_ACTIVE_STATES, active_datasets, dataset_in_flight, video_postprocessing
 
 
 def transfer_summary(tasks, stamp=None):
@@ -145,19 +146,30 @@ class Workbench:
             local = json.loads(row['config'])
             rate = telemetry.get('throughput') or local.get('throughput') or {}
             config = {**local.get('config', {}), **self.store.fleet.resource_limits(row)}
-            from webapp.database import delivery_work
             accounts = None
             if not summary_only:
                 local_ids = set(db.execute(select(delivery_work.c.task_id).where(delivery_work.c.instance_id == identity)).scalars())
                 accounts = account_summary(db, config, rate, identity,
                                            [task for task in active if task['id'] not in local_ids],
                                            online=online, paused=paused)
+            elif online:
+                # 状态栏只需仍在执行的账号任务，排除本地后处理并优先使用 Redis 的任务进度。
+                account_tasks = []
+                if running and config.get('youtube_cookie_pool'):
+                    fields = (tasks.c.id, tasks.c.status, tasks.c.progress, tasks.c.worker_id,
+                              tasks.c.started_at, tasks.c.attempts, tasks.c.lease_until)
+                    local_work = select(delivery_work.c.task_id).where(delivery_work.c.task_id == tasks.c.id)
+                    account_tasks = self.store.decode_many(db.execute(active_query.with_only_columns(
+                        *fields).where(~local_work.exists())).mappings())
+                accounts = account_summary(db, config, rate, identity, account_tasks, online=online, paused=paused)
+            pending = summary_only and bool(selected) and not running and video_postprocessing(db, [identity])
         if not compact and not summary_only:
             active = self.decorate_cookie_names(active, None, self.store, scope=identity)
             from webapp.notifications import attach_tasks
             with self.store.connect() as db:
                 active = attach_tasks(db, active)
-        job = self.visible_job(preview or selected, compact=compact)
+        lock, job = self.resolve_video(selected, preview, compact=compact, summary_only=summary_only,
+                                       enabled=enabled, draining=running or pending, cleaning=cleaning)
         if job:
             desired = selected == job['id'] and enabled
             job = {**job, 'running': running_counts.get(job['id'], 0) if summary_only else sum(task['batch_id'] == job['id'] for task in active),
@@ -169,7 +181,22 @@ class Workbench:
         return dict(instance_id=identity, selected_job_id=selected, job=job, paused=paused,
                     stop_requested=bool(row['stop_requested']), cleaning_temporary=cleaning, online=online, running=running,
                     queued=job['queued'] if job else 0, active_tasks=active, error=error, session=session,
-                    disk=disk_summary, hls_buffer=rate.get('hls_buffer') if online else None, account_summary=accounts)
+                    disk=disk_summary, hls_buffer=rate.get('hls_buffer') if online else None, account_summary=accounts,
+                    selection_lock=lock)
+
+    def resolve_video(self, selected, preview, *, compact, summary_only, enabled, draining, cleaning=False):
+        # 预览参数只在可以切换时生效，刷新或直接打开另一任务的链接也会显示在途任务。
+        if summary_only and selected and (enabled or draining or cleaning):
+            current = self.visible_job(selected, compact=True)
+            if current:
+                # YouTube 开关仍打开时，追加视频后会继续领取，因此即使队列清空也保持锁定。
+                active = enabled if self.store.fleet else enabled and current['released']
+                reason = 'cleaning' if cleaning else 'active' if active else 'draining' if draining else None
+                if reason:
+                    return dict(job_id=selected, reason=reason), current
+                if not preview or preview == selected:
+                    return None, current
+        return None, self.visible_job(preview or selected, compact=compact or summary_only)
 
     def control(self, identity, action, job_id=None, expected=None):
         if action not in ('start', 'pause', 'stop'):
@@ -186,6 +213,8 @@ class Workbench:
             key = 'workbench_job:' + identity
             selected = db.execute(select(settings.c.value).where(settings.c.key == key)).scalar_one_or_none()
             if action == 'start':
+                from webapp.source_admission import require_dataset_idle
+                require_dataset_idle(db, self.store, [identity])
                 if self.store.pending_stop_cleanup(db, identity):
                     raise Conflict('正在清理停止任务的临时文件，请稍后开始下载。')
                 if expected and any(row[k] != expected[k] for k in
@@ -247,9 +276,7 @@ def register_workbench(app, store, configuration, preflight):
                         raise Conflict('检查期间下载策略发生变化，请重新开始。')
                 workbench.jobs.control(data.get('job_id') or store.selected_download_job(), action,
                     config, {'resume_system': action == 'start'})
-            with store.connect() as db:
-                identity = workbench.selection(db, 'selected_download_job')
-            job = workbench.visible_job(request.args.get('job_id') or identity, compact=compact)
+            preview = request.args.get('job_id')
             queue = store.download_queue()
             active = [] if summary_only else store.page(actions=['download'], status='active', limit=100, order='asc')['items']
             active = Workbench.decorate_cookie_names(active, base, store)
@@ -258,6 +285,8 @@ def register_workbench(app, store, configuration, preflight):
                 with store.connect() as db:
                     active = attach_tasks(db, active)
             with store.connect() as db:
+                identity = workbench.selection(db, 'selected_download_job')
+                pending = summary_only and bool(identity) and not queue['running'] and video_postprocessing(db)
                 session = store.statistics.current_session(db)
                 from webapp.disk_diagnostics import summary
                 disk_summary = summary(db, 'local')
@@ -265,9 +294,10 @@ def register_workbench(app, store, configuration, preflight):
                     rate = json.loads((store.directory / 'throughput.json').read_text(encoding='utf-8'))
                 except (OSError, ValueError):
                     rate = None
-                accounts = None if summary_only else account_summary(db, config, rate, 'local', active,
-                                                                    online=True, paused=queue['paused'])
-            value = dict(instance_id=None, selected_job_id=identity, job=job,
+                accounts = account_summary(db, config, rate, 'local', active, online=True, paused=queue['paused'])
+            lock, job = workbench.resolve_video(identity, preview, compact=compact, summary_only=summary_only,
+                enabled=not queue['paused'], draining=queue['running'] or pending)
+            value = dict(instance_id=None, selected_job_id=identity, job=job, selection_lock=lock,
                 paused=queue['paused'] or not job or not job['released'], running=queue['running'],
                 queued=job['queued'] if job else 0, online=True, active_tasks=active, error='', session=session,
                 disk=disk_summary, hls_buffer=(rate or {}).get('hls_buffer'), account_summary=accounts)
@@ -275,6 +305,7 @@ def register_workbench(app, store, configuration, preflight):
                 value = compact_status(value, store.progress_cache, 'local')
             else:
                 value = {**value, 'transfer_summary': transfer_summary(value.get('active_tasks', []))}
+                attach_dataset(store, value, preview, 'local', summary_only=summary_only)
             return jsonify(value)
         if not fleet.can_manage:
             return jsonify(error='此接口仅供管理端使用。'), 403
@@ -293,10 +324,51 @@ def register_workbench(app, store, configuration, preflight):
                 rpc(fleet, identity, '/api/fleet/preflight', method='POST', data={})
             workbench.control(identity, data.get('action'), data.get('job_id'), expected)
         preview = request.args.get('job_id')
-        value = views.read(('workbench', identity, preview, compact, summary_only),
-                           lambda: workbench.status(identity, preview, compact=compact, summary_only=summary_only))
+        def read():
+            value = workbench.status(identity, preview, compact=compact, summary_only=summary_only)
+            if not compact:
+                value['transfer_summary'] = transfer_summary(value['active_tasks'])
+                attach_dataset(store, value, preview, identity, summary_only=summary_only)
+            return value
+
+        value = views.read(('workbench', identity, preview, compact, summary_only), read)
         if compact:
             value = compact_status(value, store.progress_cache, identity)
-        else:
-            value = {**value, 'transfer_summary': transfer_summary(value.get('active_tasks', []))}
         return jsonify(value)
+
+
+def attach_dataset(store, value, preview, instance, *, summary_only=False):
+    if value['selection_lock'] or (not summary_only and preview and value['job']):
+        return
+    from webapp.datasets.catalog import catalog_rows
+    with store.connect() as db:
+        now = database_time(db, store.db.mysql)
+        active = active_datasets(now, [instance])
+        if not summary_only:
+            active = active.where(dataset_jobs.c.paused == 0)
+        current = None
+        if summary_only or not preview:
+            current = db.execute(active.order_by(dataset_jobs.c.created_at.desc()).limit(1)).first()
+        identity = current.id if current else preview
+        if not identity or (not current and value['job'] and value['job']['id'] == identity):
+            return
+        rows = catalog_rows(db, [identity])
+        if not rows:
+            return
+        dataset = rows[0]
+        value['dataset'] = dataset
+        if not summary_only:
+            return
+        value['job'] = None
+        from webapp.datasets.metrics import session_status
+        session = session_status(db, dataset, instance, now)
+        value['dataset_metrics'] = dict(download_bps=store.progress_cache.read_dataset_speed(instance),
+                                        output_mbps=session['output_mbps'] if session else None,
+                                        session_bytes_exact=session['file_bytes_exact'] if session else None)
+        if dataset['state'] not in DATASET_ACTIVE_STATES:
+            return
+        if not dataset['paused']:
+            value['selection_lock'] = dict(job_id=identity, reason='active')
+        elif db.execute(select(dataset_jobs.c.id).where(dataset_jobs.c.id == identity,
+                                                       dataset_in_flight(now, [instance]))).first():
+            value['selection_lock'] = dict(job_id=identity, reason='draining')

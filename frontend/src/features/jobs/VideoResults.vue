@@ -141,8 +141,16 @@ async function resample() {
           >
             <span
               >{{ file.language }} {{ formatGB(file.size) }} ·
-              {{ file.storage === 'test' ? '测试留样' : file.storage === 'oss' ? 'OSS' : '本地' }} ·
-              {{ file.instance_id }}</span
+              {{
+                file.storage === 'test'
+                  ? '测试留样'
+                  : file.storage === 'oss'
+                    ? 'OSS'
+                    : file.storage === 'tos'
+                      ? '火山云 TOS'
+                      : '本地'
+              }}
+              · {{ file.instance_id }}</span
             >
             <button @click="preview = file">
               {{ ['subtitle', 'metadata'].includes(kind) ? '查看全文' : '预览 / 下载' }}

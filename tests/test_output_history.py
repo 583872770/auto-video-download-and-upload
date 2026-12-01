@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 import uuid
 
-from webapp.database import deliveries, delivery_artifacts, download_sessions, settings, test_files
+from webapp.database import dataset_delivery_receipts, deliveries, delivery_artifacts, download_sessions, settings, test_files
 from webapp.statistics import SESSION_OWNER_PREFIX
 from webapp.store import TaskStore
 
@@ -45,9 +45,9 @@ class OutputHistoryTests(unittest.TestCase):
         with patch('webapp.fleet.database_time', return_value=self.end), self.store.connect() as db:
             return self.store.statistics.current_session(db, instance)
 
-    def delivery_speed(self, instance='alpha'):
+    def delivery_speed(self, instance='alpha', *, source='youtube'):
         with patch('webapp.fleet.database_time', return_value=self.end):
-            return self.store.statistics.delivery_speed(instance)
+            return self.store.statistics.delivery_speed(instance, source=source)
 
     def test_recent_session_excludes_old_and_future_files(self):
         for offset, size in [(-601, 12_000_000), (-600, 3_000_000), (-599, 6_000_000),
@@ -137,6 +137,23 @@ class OutputHistoryTests(unittest.TestCase):
         points = self.delivery_speed()['points']
         self.assertEqual(len(points), 144)
         self.assertTrue(all(not point['partial'] and point['mbps'] == 0 for point in points))
+
+    def test_dataset_delivery_speed_uses_completion_time_and_selected_instance(self):
+        self.add(-15, 15_000_000)
+        with self.store.connect() as db:
+            db.execute(dataset_delivery_receipts.insert(), [
+                dict(object_seq=seq, instance_id=instance, completed_at=self.end + offset, size=size)
+                for seq, (instance, offset, size) in enumerate([
+                    ('alpha', -86401, 99_000_000), ('alpha', -86400, 57_000_000),
+                    ('alpha', -31, 75_000_000), ('alpha', -30, 30_000_000), ('alpha', 0, 99_000_000),
+                    ('beta', -1, 60_000_000),
+                ], 1)
+            ])
+        points = self.delivery_speed(source='huggingface')['points']
+        self.assertEqual((points[0]['mbps'], points[-2]['mbps'], points[-1]['mbps']), (.8, 1, 8))
+        self.assertEqual(sum(point['file_count'] for point in points), 3)
+        self.assertEqual(self.delivery_speed('beta', source='huggingface')['points'][-1]['mbps'], 16)
+        self.assertEqual(self.delivery_speed()['points'][-1]['mbps'], 4)
 
     def test_delivery_speed_uses_receipts_for_old_sessions_without_saved_owner(self):
         self.add(-20, 30_000_000, instance='alpha', testing=True)

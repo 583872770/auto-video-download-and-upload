@@ -44,18 +44,18 @@ def main():
             page.goto(base + '/workbench?job=' + first)
             expect(page.locator('#download-job')).to_have_value(first)
             expect(page.locator('#download-job-note')).to_contain_text('Delete this job')
-            expect(page.locator('#workbench-tasks button')).to_have_count(1)
+            expect(page.locator('#download-queue-status')).to_contain_text('处理中视频 1 个')
 
             # Simulate deletion from another task-center tab, without reloading this one.
             for identity, name in ((first, 'Delete this job'), (second, 'Delete the other job')):
                 response = fixture.client.post(f'/api/jobs/{identity}/control', json={
                     'action': 'delete', 'confirmation': name}, headers=fixture.headers)
                 assert response.status_code == 200, response.json
-            expect(page.locator('#download-job')).to_have_value('', timeout=15000)
+            expect(page.locator('#download-job')).to_have_value('', timeout=35000)
             expect(page.locator('#download-job option')).to_have_count(1)
             expect(page.locator('#download-job-note')).to_contain_text('请选择任务')
-            expect(page.locator('#download-queue-start')).to_be_disabled()
-            expect(page.locator('#workbench-tasks button')).to_have_count(0)
+            expect(page.locator('#header-power')).to_be_disabled()
+            expect(page.locator('#download-queue-status')).to_have_count(0)
             expect(page).not_to_have_url(re.compile(r'[?&]job='))
 
             # An old bookmark must also recover instead of showing a deleted ID forever.
@@ -63,7 +63,7 @@ def main():
             expect(page.locator('#download-job-note')).to_contain_text('请选择任务')
             expect(page.locator('#download-job option')).to_have_count(1)
             expect(page.locator('#download-job-detail')).to_have_count(0)
-            expect(page.locator('#download-queue-start')).to_be_disabled()
+            expect(page.locator('#header-power')).to_be_disabled()
 
             # Returning from another tab must also refresh an unselected dropdown.
             third = fixture.create('Unselected job', urls='')

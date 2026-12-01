@@ -1,4 +1,7 @@
 import type { JobDelivery, SourceDelivery } from '../delivery/model';
+import type { DatasetJob } from './datasets';
+export type CustomerTask = (Job & { task_type: 'youtube' }) | DatasetJob;
+export const taskSources = { youtube: 'YouTube', huggingface: 'Hugging Face' } as const;
 export interface Page<T> {
   items: T[];
   next_cursor: string | null;
@@ -33,6 +36,7 @@ export const downloadTime = (epoch?: number | null) =>
 
 export interface Job {
   id: string;
+  task_type?: 'youtube';
   customer: string;
   name: string;
   note: string;

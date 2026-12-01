@@ -7,6 +7,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+os.environ.pop('VIDEO_DATASET_MYSQL_SCHEMA', None)
+
 from app import create_app
 
 

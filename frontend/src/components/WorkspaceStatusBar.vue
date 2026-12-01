@@ -3,15 +3,12 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { RouterLink, useRoute, useRouter } from 'vue-router';
 import { messageBox as ElMessageBox } from '../composables/dialogs';
 import { bootstrap } from '../bootstrap';
-import { api } from '../api';
 import { useInstances } from '../stores/instances';
 import { useHeaderStatus } from '../stores/headerStatus';
 import { useNotifications } from '../stores/notifications';
 import { usePolling } from '../composables/polling';
 import { confirmNavigation, useLeaveGuard } from '../composables/leaveGuard';
-import { useResource } from '../composables/resource';
 import { speedNumber } from '../features/workbench/speeds';
-import type { Job, Page } from '../features/jobs/contracts';
 import AppIcon from './AppIcon.vue';
 import { diskBytes, diskLabel } from '../features/disk/model';
 
@@ -22,43 +19,20 @@ const instances = useInstances(),
   notifications = useNotifications(),
   router = useRouter(),
   route = useRoute();
-const pickerRoot = ref<HTMLElement>(),
-  moreRoot = ref<HTMLElement>(),
+const moreRoot = ref<HTMLElement>(),
   resourceRoot = ref<HTMLElement>(),
-  picker = ref(false),
   more = ref(false),
   resourceOpen = ref<'buffer' | 'disk'>();
-const search = ref(''),
-  jobs = useResource<Page<Job>>();
 const ready = computed(() => !bootstrap().fleetEnabled || !!instances.selectedId);
-const onWorkbench = computed(() => route.path === '/workbench');
 const blocked = computed(() => status.busy);
+const task = computed(() => status.dataset || status.chosen);
 useLeaveGuard(() => ({ dirty: false, busy: status.busy }));
-async function loadJobs(append = false) {
-  const previous = jobs.data.value?.items || [];
-  const params = new URLSearchParams({ q: search.value, limit: '50' });
-  if (append && jobs.data.value?.next_cursor) params.set('cursor', jobs.data.value.next_cursor);
-  await jobs.load(async (signal) => {
-    const value = await api.request<Page<Job>>('/api/jobs?' + params, { signal });
-    return { ...value, items: append ? [...previous, ...value.items] : value.items };
-  });
-}
-function openPicker() {
-  if (blocked.value) return;
-  picker.value = !picker.value;
-  more.value = false;
-  if (picker.value) void loadJobs();
-}
-function choose(id: string) {
-  status.choose(id);
-  picker.value = false;
-}
 async function switchInstance(event: Event) {
   const input = event.target as HTMLSelectElement,
     id = input.value;
   input.value = instances.selectedId;
   if (id === instances.selectedId || blocked.value) return;
-  picker.value = more.value = false;
+  more.value = false;
   // Route navigation runs the existing draft guard before changing the scope.
   // Page-level pickers also update browser history directly. Force navigation
   // so returning to the router's previous query still runs the draft guard.
@@ -93,6 +67,7 @@ async function toggle() {
   if (status.enabled) return status.control('pause');
   if (!status.canStart) return;
   if (
+    !status.dataset &&
     status.data?.selected_job_id &&
     status.data.selected_job_id !== status.selection &&
     (!status.data.paused || status.data.running)
@@ -128,13 +103,12 @@ async function stop() {
   await status.control('stop');
 }
 function outside(event: PointerEvent) {
-  if (!pickerRoot.value?.contains(event.target as Node)) picker.value = false;
   if (!moreRoot.value?.contains(event.target as Node)) more.value = false;
   if (!resourceRoot.value?.contains(event.target as Node)) resourceOpen.value = undefined;
 }
 function escape(event: KeyboardEvent) {
   if (event.key === 'Escape') {
-    picker.value = more.value = false;
+    more.value = false;
     resourceOpen.value = undefined;
   }
 }
@@ -151,9 +125,7 @@ watch(
   },
 );
 onMounted(() => {
-  void instances.load().then(() => {
-    if (!onWorkbench.value) void status.refresh();
-  });
+  void instances.load();
   timer = setInterval(() => {
     status.now = Date.now() / 1000;
   }, 1000);
@@ -167,18 +139,32 @@ onUnmounted(() => {
   document.removeEventListener('pointerdown', outside);
   document.removeEventListener('keydown', escape);
 });
-usePolling(
-  computed(() => ready.value && !status.busy && !onWorkbench.value),
+const quickStatus = computed(
+  () =>
+    status.data?.selection_lock?.reason === 'draining' ||
+    !!status.data?.cleaning_temporary ||
+    (!!status.dataset &&
+      ['scanning', 'transferring'].includes(status.dataset.state) &&
+      !status.dataset.paused),
+);
+const summaryPolling = usePolling(
+  ready,
   (signal) => status.refresh(signal, true),
-  computed(() => {
-    if (!status.data?.online || status.data.paused) return 30000;
-    return status.data.running ? 5000 : 15000;
-  }),
+  computed(() => (quickStatus.value ? 5000 : 15000)),
+);
+// 启停请求可在两次轮询之间改变锁定状态，进入收尾或清理后立即切换到短周期。
+watch(quickStatus, (quick) => {
+  if (quick) void summaryPolling.refresh();
+});
+usePolling(
+  computed(() => !!status.chosen),
+  (signal) => status.refreshLive(signal),
+  computed(() => (status.liveData?.rows.some((row) => row.id) ? 3000 : 5000)),
 );
 watch(
   () => instances.selectedId,
   () => {
-    picker.value = more.value = false;
+    more.value = false;
     resourceOpen.value = undefined;
   },
 );
@@ -264,70 +250,13 @@ const powerTitle = computed(
         <span v-else>{{ instances.name }}</span>
         <span class="header-chevron" aria-hidden="true">⌄</span>
       </div>
-      <div ref="pickerRoot" class="header-task-wrap">
-        <button
+      <div class="header-task-wrap">
+        <span
           id="header-task"
           class="header-task"
-          :disabled="blocked || !ready"
-          :aria-expanded="picker"
-          aria-controls="header-task-picker"
-          :title="
-            status.chosen
-              ? status.chosen.customer + ' / ' + status.chosen.name
-              : '选择任务，选择本身不会启动下载'
-          "
-          @click="openPicker"
+          :title="task ? task.customer + ' / ' + task.name : '在下载工作台选择任务'"
+          >{{ task?.name || (status.loading ? '读取任务…' : '未选任务') }}</span
         >
-          <span>{{ status.chosen?.name || (status.selection ? '读取任务…' : '请选择任务') }}</span
-          ><span class="header-chevron" aria-hidden="true">⌄</span>
-        </button>
-        <div
-          v-if="picker"
-          id="header-task-picker"
-          class="header-popover header-task-picker"
-          role="dialog"
-          aria-label="选择运行任务"
-        >
-          <div class="header-picker-heading">
-            <strong>选择任务</strong><small>选择后，打开开关才会启动</small>
-          </div>
-          <form @submit.prevent="loadJobs()">
-            <input
-              v-model="search"
-              aria-label="顶部搜索任务"
-              placeholder="搜索客户或任务名称"
-              maxlength="200"
-            /><button :disabled="jobs.loading.value">搜索</button>
-          </form>
-          <p v-if="jobs.error.value" class="form-error" role="alert">{{ jobs.error.value }}</p>
-          <div class="header-job-list" role="group" aria-label="可选任务">
-            <button
-              v-for="job in jobs.data.value?.items || []"
-              :key="job.id"
-              :disabled="job.archived || job.deleted"
-              :class="{ selected: status.selection === job.id }"
-              @click="choose(job.id)"
-            >
-              <span>{{ job.name }}</span
-              ><small
-                >{{ job.customer }} · 待处理 {{ job.queued
-                }}{{ job.archived ? ' · 已归档' : '' }}</small
-              >
-              <span v-if="status.data?.selected_job_id === job.id" class="header-current-job"
-                >当前实例任务</span
-              >
-            </button>
-          </div>
-          <p v-if="jobs.loading.value" role="status">正在读取任务…</p>
-          <p v-else-if="!jobs.data.value?.items.length">没有找到任务</p>
-          <button
-            v-if="jobs.data.value?.next_cursor"
-            :disabled="jobs.loading.value"
-            @click="loadJobs(true)"
-          >
-            加载更多
-          </button>
-        </div>
       </div>
       <div class="header-power" :class="{ enabled: status.enabled && status.fresh }">
         <span class="header-state" :title="powerTitle">{{ status.label }}</span>
@@ -349,15 +278,12 @@ const powerTitle = computed(
             class="header-more"
             aria-label="更多任务操作"
             :aria-expanded="more"
-            @click="
-              more = !more;
-              picker = false;
-            "
+            @click="more = !more"
           >
             ⋯
           </button>
           <div v-if="more" class="header-popover header-more-menu">
-            <small>作用于 {{ instances.name }}</small>
+            <small>作用于 {{ status.dataset?.name || instances.name }}</small>
             <button
               :disabled="!status.canPause"
               @click="
@@ -367,7 +293,14 @@ const powerTitle = computed(
             >
               暂停领取新任务
             </button>
-            <button class="header-stop" :disabled="!status.canStop" @click="stop">立即停止…</button>
+            <button
+              v-if="!status.dataset"
+              class="header-stop"
+              :disabled="!status.canStop"
+              @click="stop"
+            >
+              立即停止…
+            </button>
             <button :disabled="blocked || status.loading" @click="status.refresh()">
               刷新状态
             </button>
@@ -375,33 +308,49 @@ const powerTitle = computed(
             <p v-if="status.error || instances.error" role="alert">
               {{ status.error || instances.error }}
             </p>
-            <p>
+            <p v-if="status.dataset">暂停领取后，已领取的文件会继续处理。</p>
+            <p v-else>
               暂停后继续完成当前下载和本地待处理内容。立即停止会中断执行、删除临时文件，下次开始时重新下载。
             </p>
           </div>
         </div>
       </div>
     </div>
-    <div class="header-readings" :title="instances.name + ' · 每 5 秒更新'">
-      <span class="header-metric" title="当前实例全部下载任务的实时速度合计"
+    <div class="header-readings">
+      <span
+        class="header-metric"
+        :title="
+          status.dataset
+            ? '当前实例的 Hugging Face 实时下载速度，— 表示暂无采样'
+            : '当前实例全部下载任务的实时速度合计'
+        "
         ><span>下载</span
         ><strong id="header-download"
           >{{ speedNumber(status.download) }}<small> MB/s</small></strong
         ></span
       >
-      <span class="header-metric" title="当前实例会话产出文件总大小 ÷ 会话运行时间"
+      <span
+        class="header-metric"
+        :title="
+          status.dataset
+            ? '当前实例的 Hugging Face 会话平均产出速度，包含正式交付和测试核验'
+            : '当前实例会话产出文件总大小 ÷ 会话运行时间'
+        "
         ><span>产出</span
         ><strong id="header-output"
           >{{ speedNumber(status.output) }}<small> MB/s</small></strong
         ></span
       >
-      <span class="header-cooling" title="当前实例账号池中正在冷却的账号数，重复会话只计一次"
+      <span
+        v-if="!status.dataset"
+        class="header-cooling"
+        title="当前实例账号池中正在冷却的账号数，重复会话只计一次"
         ><i aria-hidden="true"></i>冷却
         <strong id="header-cooling">{{ status.cooling ?? '—' }}</strong></span
       >
     </div>
     <div ref="resourceRoot" class="header-resources">
-      <div class="header-resource-wrap">
+      <div v-if="!status.dataset" class="header-resource-wrap">
         <button
           class="header-resource buffer-meter"
           :class="{ warning: bufferFullyAllocated }"
@@ -789,20 +738,12 @@ const powerTitle = computed(
 .workspace-statusbar button {
   box-shadow: none;
 }
-.workspace-statusbar .header-task {
-  display: flex;
-  align-items: center;
-  gap: 13px;
-  padding: 0;
-  border: 0;
-  background: transparent;
+.header-task {
+  display: block;
   color: #40546c;
-  min-height: 30px;
   font-size: 12px;
   font-weight: 500;
   max-width: 230px;
-}
-.header-task > span:first-child {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -952,67 +893,6 @@ const powerTitle = computed(
   border-radius: 8px;
   color: #475569;
 }
-.header-task-picker {
-  width: 340px;
-  max-width: calc(100vw - 32px);
-}
-.header-picker-heading {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  margin-bottom: 12px;
-}
-.header-picker-heading strong {
-  font-size: 13px;
-}
-.header-picker-heading small {
-  color: #8797aa;
-}
-.header-task-picker form {
-  display: flex;
-  gap: 6px;
-}
-.header-task-picker input {
-  min-width: 0;
-  width: 100%;
-  min-height: 30px;
-  font-size: 12px;
-}
-.workspace-statusbar .header-task-picker button {
-  font-size: 12px;
-  min-height: 30px;
-  padding: 4px 9px;
-}
-.header-job-list {
-  max-height: 300px;
-  overflow-y: auto;
-  margin-top: 10px;
-}
-.workspace-statusbar .header-job-list button {
-  display: flex;
-  position: relative;
-  flex-direction: column;
-  gap: 4px;
-  text-align: left;
-  border: 0;
-  border-radius: 5px;
-  width: 100%;
-  padding: 10px;
-  background: transparent;
-  color: #40546c;
-}
-.workspace-statusbar .header-job-list button:hover,
-.workspace-statusbar .header-job-list button.selected {
-  background: #f0f7f5;
-}
-.header-job-list small {
-  font-size: 10px;
-  color: #8797aa;
-}
-.header-current-job {
-  font-size: 10px;
-  color: #1e8d79;
-}
 .header-more-menu {
   width: 240px;
   left: auto;
@@ -1075,7 +955,7 @@ const powerTitle = computed(
     gap: 8px;
     padding-left: 12px;
   }
-  .workspace-statusbar .header-task {
+  .header-task {
     max-width: 150px;
   }
 }
@@ -1144,10 +1024,8 @@ const powerTitle = computed(
   .header-task-wrap {
     flex: 1;
   }
-  .workspace-statusbar .header-task {
+  .header-task {
     max-width: 100%;
-    width: 100%;
-    justify-content: space-between;
   }
   .header-instance select {
     max-width: 88px;
@@ -1167,13 +1045,6 @@ const powerTitle = computed(
   }
   .header-user a {
     display: none;
-  }
-  .header-task-picker {
-    position: fixed;
-    top: 49px;
-    left: 16px;
-    right: 16px;
-    width: auto;
   }
   .header-more-menu {
     position: fixed;

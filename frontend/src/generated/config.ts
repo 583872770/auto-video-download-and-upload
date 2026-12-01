@@ -36,7 +36,7 @@ export interface ConsoleConfig {
   disk_failure_log_days: number;
 }
 export type ConfigKey = keyof ConsoleConfig;
-export const taskStorageKeys = ["path", "dir", "shard_downloads", "storage_mode", "oss_endpoint", "oss_bucket", "oss_prefix", "oss_access_key_id", "oss_access_key_secret", "oss_security_token", "oss_upload_threads", "oss_part_size_mb", "oss_upload_limit"] as const;
+export const taskStorageKeys = ["path", "dir", "shard_downloads", "storage_mode", "oss_endpoint", "oss_bucket", "oss_prefix", "oss_access_key_id", "oss_access_key_secret", "oss_security_token", "oss_upload_threads", "oss_part_size_mb", "oss_upload_limit", "tos_region", "tos_bucket", "tos_prefix", "tos_access_key_id", "tos_access_key_secret", "tos_security_token"] as const;
 export interface TaskStorage {
   path: string;
   dir: string;
@@ -51,8 +51,17 @@ export interface TaskStorage {
   oss_upload_threads: number;
   oss_part_size_mb: number;
   oss_upload_limit: number;
+  tos_region: string;
+  tos_bucket: string;
+  tos_prefix: string;
+  tos_access_key_id: string;
+  tos_access_key_secret: string;
+  tos_security_token: string;
   oss_access_key_secret_configured?: boolean;
   oss_security_token_configured?: boolean;
+  tos_access_key_id_configured?: boolean;
+  tos_access_key_secret_configured?: boolean;
+  tos_security_token_configured?: boolean;
 }
 export const defaultTaskStorage: TaskStorage = {
   "path": "videos",
@@ -67,7 +76,13 @@ export const defaultTaskStorage: TaskStorage = {
   "oss_security_token": "",
   "oss_upload_threads": 2,
   "oss_part_size_mb": 8,
-  "oss_upload_limit": 2
+  "oss_upload_limit": 2,
+  "tos_region": "",
+  "tos_bucket": "",
+  "tos_prefix": "",
+  "tos_access_key_id": "",
+  "tos_access_key_secret": "",
+  "tos_security_token": ""
 };
 export const constraints: Partial<Record<ConfigKey, readonly [number, number]>> = {
   "download_attempts": [

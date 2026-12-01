@@ -9,6 +9,7 @@ from sqlalchemy import select
 
 from Utils.paths import io_path
 from webapp.database import delivery_artifacts, roots, tasks
+from webapp.task_storage import CLOUD_MODES
 
 
 def validate_clear_root(root, protected=()):
@@ -53,7 +54,7 @@ def clear_media(catalog, root, report=None, *, config=None, base=None, protected
         if files_only:
             artifacts = [a for a in artifacts if a['storage'] == 'local']
         from webapp.delivery.artifacts import storage_config
-        destinations = {a['id']: storage_config(db, a) for a in artifacts if a['storage'] == 'oss'}
+        destinations = {a['id']: storage_config(db, a) for a in artifacts if a['storage'] in CLOUD_MODES}
         from Utils.config import video_directory
         managed_roots = {root, *(Path(catalog.physical_root(key)).resolve() for key in db.execute(select(roots.c.root)).scalars()
             if (key.startswith('@' + local_id + '|') if store.fleet else not key.startswith('@'))),
@@ -138,40 +139,31 @@ def clear_media(catalog, root, report=None, *, config=None, base=None, protected
                     failures.append('交付文件路径无效：' + path.name)
                     continue
                 remove(path)
-            cloud = [] if failures else [a for a in artifacts if a['storage'] == 'oss' and a['object_key']]
-            if any(a['storage'] == 'oss' and a['available'] and not a['object_key'] for a in artifacts):
+            cloud = [] if failures else [a for a in artifacts if a['storage'] in CLOUD_MODES and a['object_key']]
+            if any(a['storage'] in CLOUD_MODES and a['available'] and not a['object_key'] for a in artifacts):
                 failures.append('云端交付记录缺少对象地址，无法确认已清空')
             if cloud:
-                from Utils.oss_storage import OSSStorage
+                from webapp.delivery.storage import cloud_target, delete_cloud_object
                 from webapp.delivery.artifacts import storage_config
                 with store.connect() as db:
                     others = list(db.execute(select(delivery_artifacts).where(
                         delivery_artifacts.c.instance_id != local_id,
-                        delivery_artifacts.c.storage == 'oss', delivery_artifacts.c.available == 1)).mappings())
-                    shared = {(v['oss_endpoint'], v['oss_bucket'], other['object_key']) for other in others
-                              for v in [storage_config(db, other)]}
+                        delivery_artifacts.c.storage.in_(CLOUD_MODES), delivery_artifacts.c.available == 1)).mappings())
+                    shared = {cloud_target(storage_config(db, other), other['object_key']) for other in others}
                 removed_targets = set()
-                storages = {}
                 for artifact in cloud:
                     progress()
                     value, key = destinations[artifact['id']], artifact['object_key']
-                    target = (value['oss_endpoint'], value['oss_bucket'], key)
+                    target = cloud_target(value, key)
                     if target in shared:
                         continue
                     try:
                         if target not in removed_targets:
-                            storage_key = (value['oss_endpoint'], value['oss_bucket'], value['oss_access_key_id'],
-                                           value['oss_access_key_secret'], value['oss_security_token'])
-                            if storage_key not in storages:
-                                storages[storage_key] = OSSStorage(value)
-                            storage = storages[storage_key]
-                            storage.bucket.delete_object(key)
-                            if storage.bucket.object_exists(key):
-                                raise RuntimeError('云端交付文件仍存在')
+                            delete_cloud_object(value, key)
                             removed_targets.add(target)
                         removed_cloud.add(artifact['id'])
                     except Exception:
-                        failures.append('云端交付文件删除失败，请检查 OSS 权限或网络')
+                        failures.append('云端交付文件删除失败，请检查对象存储权限或网络')
             for folder in (*managed_roots, *cache_roots):
                 if folder.is_dir():
                     with os.scandir(io_path(folder)) as entries:
@@ -199,7 +191,7 @@ def clear_media(catalog, root, report=None, *, config=None, base=None, protected
             with store.connect() as db:
                 for artifact in artifacts:
                     if ((artifact['storage'] == 'local' and not Path(artifact['path']).is_file())
-                            or (artifact['storage'] == 'oss' and artifact['id'] in removed_cloud)):
+                            or (artifact['storage'] in CLOUD_MODES and artifact['id'] in removed_cloud)):
                         db.execute(delivery_artifacts.update().where(
                             delivery_artifacts.c.id == artifact['id']).values(available=0))
     progress(force=True)

@@ -363,17 +363,15 @@ class AccountLibrary:
                 'unchecked': row['auth_state'] in {'unchecked', 'expired', 'unconfirmed', 'network_error', 'rate_limited', 'checking'},
             }.get(status, True)
         auth, download, linked, pooled = (filters.get(k, '') for k in ('auth', 'download', 'linked', 'pooled'))
-        items = [r for r in items if pooled not in ('0', '1')
-                 or any(p['pooled'] for p in r['cookies']) == (pooled == '1')]
+        items = [r for r in items if (not auth or r['auth_state'] == auth)
+                 and (pooled not in ('0', '1') or any(p['pooled'] for p in r['cookies']) == (pooled == '1'))]
         summary = {key: sum(matches(r, key) for r in items) for key in
                    ('all', 'valid', 'needs_login', 'cooldown', 'attention', 'unchecked')}
-        items = [r for r in items if (not auth or r['auth_state'] == auth)
-            and matches(r, filters.get('status', 'all'))
+        items = [r for r in items if matches(r, filters.get('status', 'all'))
             and (not download or r['download_state'] == download)
             and (linked != 'account' or r['kind'] == 'account')
             and (linked != 'orphan' or r['kind'] == 'cookie')
-            and (linked != 'missing' or not r['cookies'])
-            and (pooled not in ('0', '1') or any(p['pooled'] for p in r['cookies']) == (pooled == '1'))]
+            and (linked != 'missing' or not r['cookies'])]
         def created_at(row):
             value = row['created_at']
             if isinstance(value, (int, float)):

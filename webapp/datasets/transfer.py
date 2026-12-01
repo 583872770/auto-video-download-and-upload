@@ -1,0 +1,326 @@
+import logging
+import threading
+import time
+import uuid
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import closing, contextmanager
+
+from sqlalchemy import and_, or_, select
+
+from webapp.datasets import io, metrics, stream
+from webapp.account_secrets import AccountSecrets
+from webapp.database import dataset_delivery_receipts
+from webapp.database import dataset_instances as assignments, dataset_jobs as jobs, dataset_objects as objects
+from webapp.disk_budget import DiskBudget, DiskPressure, file_lock, is_disk_full
+from webapp.fleet import database_time
+from webapp.datasets.destination import DATASET_DESTINATIONS, storage_settings
+
+
+LEASE = 120
+# 并发配置使用有符号 MySQL INT。线程池按需创建线程，实际领取受实例内存预算限制。
+MAX_FILE_CONCURRENCY = 2**31 - 1
+MAX_AUTOMATIC_WORKERS = 16
+LOGGER = logging.getLogger(__name__)
+
+
+class LeaseLost(Exception):
+    pass
+
+
+def clock(db, store):
+    return database_time(db, store.db.mysql)
+
+
+@contextmanager
+def transaction(store):
+    with store.connect() as db:
+        if store.db.sqlite:
+            db.exec_driver_sql('BEGIN IMMEDIATE')
+        yield db
+
+
+def candidates(store, instance):
+    with store.connect() as db:
+        return list(db.execute(select(jobs.c.id, jobs.c.parallel).join(assignments, assignments.c.job_id == jobs.c.id)
+            .where(assignments.c.instance_id == instance, jobs.c.paused == 0,
+                   jobs.c.state.in_(('scanning', 'transferring')))
+            .order_by(jobs.c.created_at, jobs.c.id)))
+
+
+def current_instance(db, store):
+    if not store.fleet:
+        return 'local'
+    row = store.fleet.row(db)
+    if not row or row['boot_id'] != store.fleet.boot_id:
+        raise LeaseLost()
+    return store.fleet.id
+
+
+def claim(store, job_id):
+    with transaction(store) as db:
+        # 所有对象结算与认领都先锁任务行。分页、下载和上传均在事务外执行。
+        job = db.execute(select(jobs).where(jobs.c.id == job_id).with_for_update()).mappings().first()
+        instance = current_instance(db, store)
+        assigned = db.execute(select(assignments.c.instance_id).where(
+            assignments.c.job_id == job_id, assignments.c.instance_id == instance)).scalar()
+        if not job or job['paused'] or not assigned:
+            return None
+        stamp = clock(db, store)
+        owner = uuid.uuid4().hex
+        if job['state'] == 'scanning' and job['scan_until'] <= stamp:
+            db.execute(jobs.update().where(jobs.c.id == job_id)
+                       .values(scan_owner=owner, scan_until=stamp + LEASE))
+            return dict(job), None, owner
+        if job['state'] != 'transferring':
+            return None
+        available = objects.c.job_id == job_id
+        expired = select(objects).where(available, objects.c.state == 'running',
+            objects.c.lease_until <= stamp).order_by(objects.c.lease_until, objects.c.seq).limit(1)
+        item = db.execute(expired).mappings().first()
+        if not item:
+            queued = select(objects).where(available, objects.c.state == 'queued',
+                objects.c.available_at <= stamp).order_by(objects.c.available_at, objects.c.seq).limit(1)
+            item = db.execute(queued).mappings().first()
+        if not item:
+            return None
+        session = metrics.read_session(db, job_id, instance) or metrics.start_session(db, store, job_id, instance, stamp)
+        tries = item['attempts'] + 1
+        db.execute(objects.update().where(objects.c.seq == item['seq']).values(
+            state='running', instance_id=instance, owner=owner, lease_until=stamp + LEASE,
+            attempts=tries, error=None))
+        if item['state'] == 'queued':
+            db.execute(jobs.update().where(jobs.c.id == job_id).values(busy=jobs.c.busy + 1))
+        return dict(job), {**item, 'attempts': tries, 'session_id': session['id']}, owner
+
+
+def lease_where(job, item, owner, stamp):
+    if item is None:
+        return jobs, and_(jobs.c.id == job['id'], jobs.c.scan_owner == owner, jobs.c.scan_until > stamp)
+    return objects, and_(objects.c.seq == item['seq'], objects.c.owner == owner,
+                         objects.c.state == 'running', objects.c.lease_until > stamp)
+
+
+@contextmanager
+def heartbeat(store, job, item, owner):
+    stop = threading.Event()
+    lost = threading.Event()
+
+    def guard():
+        if lost.is_set():
+            raise LeaseLost()
+
+    def renew():
+        while not stop.wait(LEASE / 4):
+            try:
+                with store.connect() as db:
+                    current_instance(db, store)
+                    stamp = clock(db, store)
+                    table, predicate = lease_where(job, item, owner, stamp)
+                    field = 'scan_until' if item is None else 'lease_until'
+                    if not db.execute(table.update().where(predicate).values({field: stamp + LEASE})).rowcount:
+                        raise LeaseLost()
+            except Exception:
+                # 续租异常时停止继续上传。结算还会再次校验数据库中的租约。
+                lost.set()
+                return
+
+    thread = threading.Thread(target=renew, daemon=True)
+    thread.start()
+    try:
+        yield guard
+    finally:
+        stop.set()
+        thread.join()
+
+
+def checked_job(db, store, job, item, owner):
+    saved = db.execute(select(jobs).where(jobs.c.id == job['id']).with_for_update()).mappings().one()
+    current_instance(db, store)
+    table, predicate = lease_where(job, item, owner, clock(db, store))
+    if not db.execute(select(table).where(predicate).with_for_update()).first():
+        raise LeaseLost()
+    return saved
+
+
+def save_page(store, job, owner, entries, cursor):
+    with transaction(store) as db:
+        saved = checked_job(db, store, job, None, owner)
+        # 对象和分页游标在同一个事务提交。重启后从上次成功提交的页继续。
+        keys = [entry['path_hash'] for entry in entries]
+        existing = set(db.execute(select(objects.c.path_hash).where(objects.c.job_id == job['id'],
+            objects.c.path_hash.in_(keys))).scalars()) if keys else set()
+        fresh = [entry for entry in entries if entry['path_hash'] not in existing]
+        if fresh:
+            db.execute(objects.insert(), fresh)
+        total = saved['total'] + len(fresh)
+        state = 'scanning' if cursor else 'transferring' if total else 'complete'
+        db.execute(jobs.update().where(jobs.c.id == job['id']).values(
+            total=total, total_bytes=saved['total_bytes'] + sum(entry['size'] for entry in fresh),
+            state=state, cursor=cursor, scan_owner=None, scan_until=0, error=None,
+            transfer_started_at=clock(db, store) if state == 'transferring' else None))
+
+
+def settle(store, job, item, owner, error=None, *, space=False, destination_blocked=False):
+    with transaction(store) as db:
+        saved = checked_job(db, store, job, item, owner)
+        target = jobs.update().where(jobs.c.id == job['id'])
+        if item is None:
+            retry = error.retry
+            db.execute(target.values(state='scanning' if retry else 'scan_failed', scan_owner=None,
+                                     scan_until=clock(db, store) + 45 if retry else 0, error=str(error)))
+            return
+        stamp = clock(db, store)
+        if error is None:
+            state = 'complete'
+        elif space or destination_blocked or (error.retry and item['attempts'] < 5):
+            state = 'queued'
+        else:
+            state = 'failed'
+        db.execute(objects.update().where(objects.c.seq == item['seq']).values(
+            state=state, owner=None, lease_until=0,
+            available_at=stamp + min(300, 5 * 2 ** min(item['attempts'], 6)) if state == 'queued' else 0,
+            attempts=item['attempts'] - int(space or destination_blocked), error=str(error) if error else None))
+        if state == 'complete':
+            # 租约已在同一事务内校验。回执跟随成功结算提交，由实际完成的实例记账。
+            instance = store.fleet.id if store.fleet else 'local'
+            db.execute(dataset_delivery_receipts.insert().values(object_seq=item['seq'],
+                instance_id=instance, completed_at=stamp, size=item['size']))
+            metrics.record_delivery(db, job['id'], instance, item['session_id'], item['size'])
+        completed = saved['completed'] + int(state == 'complete')
+        failed = saved['failed'] + int(state == 'failed')
+        parent = 'transferring'
+        if completed + failed == saved['total']:
+            parent = 'failed' if failed else 'complete'
+        db.execute(target.values(state=parent, busy=saved['busy'] - 1,
+            completed=completed, failed=failed,
+            completed_bytes=saved['completed_bytes'] + (item['size'] if state == 'complete' else 0),
+            paused=int(destination_blocked or saved['paused']),
+            finished_at=stamp if parent in ('failed', 'complete') else None,
+            error=str(error) if destination_blocked else saved['error']))
+
+
+def verify_source(store, settings, job, item, token, guard, received=None):
+    try:
+        stream.verify_source(job, item, token, guard, received=received)
+    except stream.RangeUnavailable:
+        # 不支持范围读取的源仍须完整下载验证。工作区退出时回收测试临时文件。
+        with DiskBudget(store.directory, settings()[0]).lease(
+                'test', reserve=max(io.MIB, item['size'])) as lease:
+            guard()
+            io.download(job, item, token, lease.path / 'payload', received=received)
+            guard()
+
+
+def run_one(store, settings, claimed, received=None):
+    job, item, owner = claimed
+    error = None
+    space = False
+    destination_blocked = False
+    mode = job['storage_mode']
+    with heartbeat(store, job, item, owner) as guard:
+        try:
+            secret = AccountSecrets().decrypt(job)
+            token = secret.get('hf_token')
+            storage = storage_settings(job, secret)
+            if item is None:
+                if mode == 'tos' and job['cursor'] is None:
+                    with closing(io.tos_client(job, secret)) as client:
+                        client.head_bucket(job['bucket'])
+                entries, cursor = io.source_page(job, token)
+                guard()
+                save_page(store, job, owner, entries, cursor)
+                return
+            if mode == 'test':
+                verify_source(store, settings, job, item, token, guard, received)
+            else:
+                publish = DATASET_DESTINATIONS[mode]
+                publish(store, settings, job, item, storage, token, guard, received)
+            guard()
+        except LeaseLost:
+            raise
+        except io.TransferError as failure:
+            error = failure
+        except DiskPressure as failure:
+            error = io.TransferError(str(failure))
+            space = True
+        except Exception as failure:
+            status = getattr(failure, 'status_code', getattr(failure, 'status', None))
+            if is_disk_full(failure):
+                error = io.TransferError('等待当前实例的磁盘空间。')
+                space = True
+            elif isinstance(status, int):
+                destination_blocked = mode in ('oss', 'tos') and item is not None and status in (401, 403)
+                message = ('请检查对象存储凭据、地域和桶权限。' if mode in ('oss', 'tos')
+                           else 'Hugging Face 下载失败，请检查源桶和 Token。')
+                error = io.TransferError(f'{message}（HTTP {status}）',
+                                         retry=status >= 500 or status in (408, 429))
+            else:
+                # SDK 异常可能携带已签名地址，不写入接口、数据库或日志。
+                error = io.TransferError(f'数据集传输失败（{type(failure).__name__}），请检查凭据、网络和运行环境。')
+        settle(store, job, item, owner, error, space=space, destination_blocked=destination_blocked)
+
+
+def worker_capacity(resources):
+    # 使分片缓冲占用随实例可用内存收缩。单对象最多两路，每路含分段与 SDK 缓冲。
+    budget = min(resources['memory_available'] // 3, resources['memory_total'] // 4)
+    limit = max(1, min(MAX_FILE_CONCURRENCY, int(budget // (80 * io.MIB))))
+    automatic = min(limit, MAX_AUTOMATIC_WORKERS, max(4, int(resources['cpu_cores'] * 2)))
+    return limit, automatic
+
+
+def start_worker(store, settings):
+    from webapp.throughput import resource_limits
+
+    def run():
+        identity = store.fleet.id if store.fleet else 'local'
+        with file_lock(store.directory / 'dataset-worker.lock') as owned:
+            if not owned:
+                return
+            meter = metrics.DownloadMeter()
+            next_sample = 0
+            with ThreadPoolExecutor(max_workers=MAX_FILE_CONCURRENCY, thread_name_prefix='dataset-transfer') as pool:
+                pending = {}
+                offset = 0
+                while True:
+                    try:
+                        now = time.monotonic()
+                        if now >= next_sample:
+                            # 每个实例只发布一份短期采样。分片回调只更新内存计数。
+                            store.progress_cache.publish_dataset_speed(identity, meter.speed())
+                            next_sample = now + 1.5
+                        for future in tuple(pending):
+                            if future.done():
+                                pending.pop(future)
+                                try:
+                                    future.result()
+                                except LeaseLost:
+                                    pass
+                                except Exception as error:
+                                    LOGGER.warning('数据集文件执行暂不可用（%s）。', type(error).__name__)
+                        maximum, automatic = worker_capacity(resource_limits())
+                        if len(pending) < maximum:
+                            available = candidates(store, identity)
+                            if available:
+                                offset %= len(available)
+                                ordered = available[offset:] + available[:offset]
+                                for job_id, parallel in ordered:
+                                    if len(pending) >= maximum:
+                                        break
+                                    active = sum(value == job_id for value in pending.values())
+                                    for _ in range(min(maximum - len(pending), (parallel or automatic) - active)):
+                                        work = claim(store, job_id)
+                                        if work is None:
+                                            break
+                                        pending[pool.submit(run_one, store, settings, work, meter.received)] = job_id
+                                        if work[1] is None:
+                                            break
+                                offset += 1
+                        if pending:
+                            wait(tuple(pending), timeout=1.5, return_when=FIRST_COMPLETED)
+                        else:
+                            time.sleep(3)
+                    except Exception as error:
+                        LOGGER.warning('数据集调度暂不可用（%s）。', type(error).__name__)
+                        time.sleep(4)
+
+    threading.Thread(target=run, name='dataset-worker', daemon=True).start()

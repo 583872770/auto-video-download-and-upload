@@ -2,55 +2,66 @@ import { computed, ref, shallowRef, watch } from 'vue';
 import { defineStore } from 'pinia';
 import { api } from '../api';
 import { bootstrap } from '../bootstrap';
+import { useResource } from '../composables/resource';
 import { useInstances } from './instances';
-import type { DiskWaiting, RuntimeAccount, WorkbenchStatus } from '../features/workbench/contracts';
+import type {
+  LiveWorkbench,
+  RuntimeAccount,
+  WorkbenchStatus,
+} from '../features/workbench/contracts';
 import { accountState } from '../features/workbench/accountState';
+import { datasetEndpoint, datasetStatus } from '../features/jobs/datasets';
 
-export interface HeaderStatus extends Omit<WorkbenchStatus, 'active_tasks'> {
-  transfer_summary: { time: number; transferring: number; measured: number; speed: number };
+export interface HeaderStatus extends WorkbenchStatus {
   account_summary?: { sample_time: number | null; accounts: RuntimeAccount[] } | null;
 }
 
-// Idle polling is 15 seconds. Keep the control window wider than one poll
-// cycle so normal request latency does not look like an outage.
+// 操作需要近期确认的状态，显示则允许在短时请求失败时保留上次读数。
 const CONTROL_FRESH_SECONDS = 30;
 const DISPLAY_STALE_SECONDS = 90;
 
 export const useHeaderStatus = defineStore('headerStatus', () => {
   const instances = useInstances();
-  const data = shallowRef<HeaderStatus>();
+  const data = shallowRef<HeaderStatus>(),
+    live = useResource<LiveWorkbench>();
   const selection = ref('');
   const loading = ref(false),
     busy = ref(false),
     error = ref(''),
     message = ref('');
   const receivedAt = ref(0),
-    now = ref(Date.now() / 1000),
-    controlVersion = ref(0);
+    now = ref(Date.now() / 1000);
   let revision = 0,
     controller: AbortController | undefined;
-  let lastSelected: string | null | undefined;
-  const liveDownload = ref<{ speed: number; receivedAt: number; diskWaiting?: DiskWaiting }>();
+  const dataset = computed(() => {
+    const value = data.value?.dataset;
+    return value?.id === selection.value ? value : undefined;
+  });
+  const datasetActive = computed(() =>
+    ['scanning', 'transferring'].includes(dataset.value?.state || ''),
+  );
   const fresh = computed(
     () =>
       !!data.value &&
       !error.value &&
-      !!data.value.online &&
+      (!!dataset.value || !!data.value.online) &&
       now.value - receivedAt.value <= CONTROL_FRESH_SECONDS,
   );
-  // Display freshness deliberately ignores a single failed poll. Controls still
-  // use `fresh`, while readings can keep the last known snapshot visible briefly.
   const displayFresh = computed(
     () =>
       !!data.value && !!data.value.online && now.value - receivedAt.value <= DISPLAY_STALE_SECONDS,
   );
   const chosen = computed(() => (data.value?.job?.id === selection.value ? data.value.job : null));
-  const enabled = computed(
-    () =>
-      !!selection.value &&
-      selection.value === data.value?.selected_job_id &&
-      !data.value.paused &&
-      !data.value.stop_requested,
+  const liveFresh = computed(
+    () => !!live.data.value && !live.error.value && now.value - live.lastSuccessAt.value < 15,
+  );
+  const enabled = computed(() =>
+    dataset.value
+      ? datasetActive.value && !dataset.value.paused
+      : !!selection.value &&
+        selection.value === data.value?.selected_job_id &&
+        !data.value.paused &&
+        !data.value.stop_requested,
   );
   const editable = bootstrap().role !== 'viewer';
   const canStart = computed(
@@ -58,38 +69,51 @@ export const useHeaderStatus = defineStore('headerStatus', () => {
       editable &&
       fresh.value &&
       !busy.value &&
-      !!chosen.value &&
-      !chosen.value.archived &&
-      !chosen.value.deleted &&
-      !!(chosen.value.queued || chosen.value.running || chosen.value.importing) &&
-      !enabled.value &&
-      !data.value?.cleaning_temporary &&
-      !(data.value?.stop_requested && data.value.running),
+      (dataset.value
+        ? ['draft', 'scan_failed'].includes(dataset.value.state) ||
+          (datasetActive.value && !!dataset.value.paused)
+        : !!chosen.value &&
+          !chosen.value.archived &&
+          !chosen.value.deleted &&
+          !!(chosen.value.queued || chosen.value.running || chosen.value.importing) &&
+          !enabled.value &&
+          !data.value?.cleaning_temporary &&
+          !(data.value?.stop_requested && data.value.running)),
   );
   const canPause = computed(
-    () => editable && fresh.value && !busy.value && !!data.value && !data.value.paused,
+    () =>
+      editable &&
+      fresh.value &&
+      !busy.value &&
+      (dataset.value ? enabled.value : !data.value?.paused),
   );
   const canStop = computed(
-    () => editable && fresh.value && !busy.value && !!data.value && !data.value.cleaning_temporary,
+    () =>
+      editable && fresh.value && !busy.value && !dataset.value && !data.value?.cleaning_temporary,
   );
   const download = computed(() => {
-    if (liveDownload.value)
-      return now.value - liveDownload.value.receivedAt < 15 ? liveDownload.value.speed / 1e6 : null;
-    const sample = data.value?.transfer_summary;
-    if (!displayFresh.value || !sample) return null;
-    if (sample.transferring && !sample.measured) return 0;
-    return sample.speed / 1e6;
-  });
-  const output = computed(() =>
-    displayFresh.value && data.value?.session ? (data.value.session.output_mbps ?? 0) / 8 : null,
-  );
-  const diskWaiting = computed(() => {
-    const live = liveDownload.value;
-    if (live?.diskWaiting && now.value - live.receivedAt < 15) return live.diskWaiting;
-    return displayFresh.value && now.value - receivedAt.value <= CONTROL_FRESH_SECONDS
-      ? data.value?.disk_waiting
+    if (dataset.value) {
+      if (now.value - receivedAt.value > DISPLAY_STALE_SECONDS) return null;
+      const speed = data.value?.dataset_metrics?.download_bps;
+      return speed == null ? null : speed / 1e6;
+    }
+    return chosen.value && displayFresh.value && liveFresh.value
+      ? live.data.value!.transfer_summary.speed / 1e6
       : null;
   });
+  const output = computed(() => {
+    if (dataset.value) {
+      if (now.value - receivedAt.value > DISPLAY_STALE_SECONDS) return null;
+      const speed = data.value?.dataset_metrics?.output_mbps;
+      return speed == null ? null : speed / 8;
+    }
+    return displayFresh.value && data.value?.session
+      ? (data.value.session.output_mbps ?? 0) / 8
+      : null;
+  });
+  const diskWaiting = computed(() =>
+    chosen.value && displayFresh.value && liveFresh.value ? live.data.value?.disk_waiting : null,
+  );
   const hlsBuffer = computed(() => {
     const sample = data.value?.hls_buffer;
     if (!displayFresh.value || !sample || sample.limit_bytes <= 0) return null;
@@ -120,6 +144,10 @@ export const useHeaderStatus = defineStore('headerStatus', () => {
   const label = computed(() => {
     if (busy.value) return '处理中';
     if (!data.value) return '读取中';
+    if (dataset.value)
+      return now.value - receivedAt.value > DISPLAY_STALE_SECONDS
+        ? '待更新'
+        : datasetStatus(dataset.value);
     if (!data.value.online) return '实例离线';
     if (data.value.cleaning_temporary) return '清理临时文件中';
     if (data.value.stop_requested && data.value.running) return '停止中';
@@ -129,28 +157,13 @@ export const useHeaderStatus = defineStore('headerStatus', () => {
     return '待启动';
   });
   function clear() {
-    liveDownload.value = undefined;
+    live.clear();
     revision++;
     controller?.abort();
     controller = undefined;
     data.value = undefined;
     receivedAt.value = 0;
     loading.value = false;
-  }
-  function adopt(value: HeaderStatus | WorkbenchStatus) {
-    const header = { ...value } as HeaderStatus & Partial<WorkbenchStatus>;
-    delete header.active_tasks;
-    if (header.account_summary) liveDownload.value = undefined;
-    header.account_summary ||= data.value?.account_summary;
-    data.value = header;
-    error.value = '';
-    receivedAt.value = now.value = Date.now() / 1000;
-  }
-  function adoptLiveDownload(speed: number, received: number, diskWaiting?: DiskWaiting) {
-    liveDownload.value = { speed, receivedAt: received, diskWaiting };
-  }
-  function adoptAccountSummary(summary: HeaderStatus['account_summary']) {
-    if (data.value) data.value = { ...data.value, account_summary: summary };
   }
   async function refresh(signal?: AbortSignal, poll = false): Promise<boolean | undefined> {
     if (busy.value || (bootstrap().fleetEnabled && !instances.selectedId)) return undefined;
@@ -165,29 +178,22 @@ export const useHeaderStatus = defineStore('headerStatus', () => {
     if (signal?.aborted) abort();
     loading.value = true;
     try {
-      const params = new URLSearchParams({ compact: '1' });
+      const params = new URLSearchParams({ summary: '1' });
       if (requested) params.set('job_id', requested);
       if (poll) params.set('poll', '1');
       const result = await api.request<HeaderStatus>('/api/jobs/workbench?' + params, {
         scope,
         signal: current.signal,
-        timeoutMs: 30000,
+        timeoutMs: poll ? 12000 : 30000,
       });
       if (ticket !== revision || current.signal.aborted || !scope.isCurrent()) return undefined;
-      const changed = lastSelected !== undefined && result.selected_job_id !== lastSelected;
-      lastSelected = result.selected_job_id;
-      adopt(result);
-      if (changed && result.selected_job_id !== requested) {
-        selection.value = result.selected_job_id || '';
-        clear();
-        void refresh();
-      } else if (!requested && result.selected_job_id) {
-        // The response already describes the actual selected task.
-        selection.value = result.selected_job_id;
-      } else if (requested && !result.job) {
-        selection.value = '';
-        message.value = '所选任务已删除，请重新选择。';
-      }
+      // 同一实例跨页面共享任务预览，服务端仍优先返回锁定的运行或收尾任务。
+      if (result.job?.id !== data.value?.job?.id) live.clear();
+      selection.value = result.dataset?.id || result.job?.id || '';
+      data.value = result;
+      error.value = '';
+      receivedAt.value = now.value = Date.now() / 1000;
+      if (requested && !selection.value) message.value = '所选任务已删除，请重新选择。';
       return true;
     } catch (failure) {
       if (ticket === revision && !current.signal.aborted && scope.isCurrent()) {
@@ -201,16 +207,22 @@ export const useHeaderStatus = defineStore('headerStatus', () => {
       if (controller === current) controller = undefined;
     }
   }
+  function refreshLive(signal?: AbortSignal) {
+    const scope = instances.scope();
+    return live.load(
+      (signal) => api.request('/api/workbench/live', { scope, signal, timeoutMs: 5000 }),
+      signal,
+    );
+  }
   function choose(id: string) {
     if (busy.value || id === selection.value) return;
     selection.value = id;
     message.value = '';
     error.value = '';
     clear();
-    void refresh();
+    return refresh();
   }
   async function invalidate() {
-    controlVersion.value++;
     clear();
     await refresh();
   }
@@ -221,20 +233,28 @@ export const useHeaderStatus = defineStore('headerStatus', () => {
       return;
     const scope = instances.scope();
     const jobId = selection.value;
+    const datasetJob = dataset.value;
+    const taskAction = datasetActive.value && action === 'start' ? 'resume' : action;
     busy.value = true;
     error.value = '';
     message.value = '';
     clear();
     try {
-      await api.request('/api/jobs/workbench', {
-        method: 'POST',
-        scope,
-        body: { action, job_id: jobId },
-      });
+      await api.request(
+        datasetJob ? `${datasetEndpoint}/${jobId}/control` : '/api/jobs/workbench',
+        {
+          method: 'POST',
+          ...(datasetJob
+            ? { body: { action: taskAction } }
+            : { scope, body: { action, job_id: jobId } }),
+        },
+      );
       if (scope.isCurrent())
         message.value = {
           start: '已启动所选任务。',
-          pause: '已暂停领取新任务，当前下载和本地待处理内容将继续完成。',
+          pause: datasetJob
+            ? '已暂停领取，正在处理的文件会继续完成。'
+            : '已暂停领取新任务，当前下载和本地待处理内容将继续完成。',
           stop: '正在停止实例并清理未完成视频的临时文件。',
         }[action];
     } catch (failure) {
@@ -247,12 +267,12 @@ export const useHeaderStatus = defineStore('headerStatus', () => {
   }
   watch(
     () => instances.epoch,
-    () => {
+    (_epoch, previous) => {
       clear();
-      selection.value = '';
-      lastSelected = undefined;
+      // 首次载入实例时，保留下载工作台链接指定的任务，交由服务端检查锁定状态。
+      if (previous) selection.value = '';
       error.value = message.value = '';
-      if (location.pathname !== '/workbench') void refresh();
+      if (previous) void refresh();
     },
     { flush: 'sync' },
   );
@@ -267,6 +287,7 @@ export const useHeaderStatus = defineStore('headerStatus', () => {
     fresh,
     displayFresh,
     chosen,
+    dataset,
     enabled,
     canStart,
     canPause,
@@ -277,13 +298,14 @@ export const useHeaderStatus = defineStore('headerStatus', () => {
     hlsBuffer,
     cooling,
     label,
-    controlVersion,
+    receivedAt,
+    liveData: live.data,
+    liveReceivedAt: live.lastSuccessAt,
+    liveError: live.error,
     refresh,
+    refreshLive,
     choose,
     invalidate,
-    adopt,
-    adoptLiveDownload,
-    adoptAccountSummary,
     control,
     clear,
   };

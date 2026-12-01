@@ -84,6 +84,9 @@ class WorkbenchFleetTests(unittest.TestCase):
                    side_effect=AssertionError('header must not read credentials')):
             alpha = self.client.get('/api/jobs/workbench?compact=1', headers={'X-Instance-ID': 'alpha'}).json
             beta = self.client.get('/api/jobs/workbench?compact=1', headers={'X-Instance-ID': 'beta'}).json
+            header = self.client.get('/api/jobs/workbench?summary=1', headers={'X-Instance-ID': 'alpha'}).json
+        self.assertEqual(header['account_summary'], alpha['account_summary'])
+        self.assertEqual(header['active_tasks'], [])
         accounts = alpha['account_summary']['accounts']
         self.assertEqual([a['id'] for a in accounts], ['cool', 'ready'])
         self.assertTrue(all(a['known'] for a in accounts))

@@ -1,17 +1,25 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import type { DeliverySpec } from '../delivery/model';
+import { storageNames } from './storageChoices';
 const storage = defineModel<DeliverySpec['storage']>({ required: true });
+const props = defineProps<{ dataset?: boolean; destinationLocked?: boolean }>();
 const modes = [
-  ['local', '本地保存', '保存到执行实例的磁盘'],
-  ['oss', 'OSS 上传', '上传云端，同时保留本地副本'],
-  ['test', '测试处理', '使用测试临时空间，不形成正式交付'],
+  ['local', '保存到执行实例的磁盘'],
+  ['oss', '上传到阿里云 OSS'],
+  ['tos', '上传到火山云 TOS'],
+  ['test', '使用测试临时空间，保留处理结果'],
 ];
+const showLocalPath = computed(
+  () =>
+    storage.value.storage_mode === 'local' ||
+    (!props.dataset && storage.value.storage_mode !== 'test'),
+);
 const directory = computed(() =>
   [
     storage.value.path.replace(/[\\/]+$/, ''),
     storage.value.dir.replace(/^[\\/]+|[\\/]+$/g, ''),
-    storage.value.shard_downloads ? '{视频ID}' : '',
+    props.dataset ? 'huggingface/{任务ID}' : storage.value.shard_downloads ? '{视频ID}' : '',
   ]
     .filter(Boolean)
     .join('/'),
@@ -34,7 +42,7 @@ const cloudFields = [
     </div>
     <div class="storage-mode-options">
       <label
-        v-for="[value, title, help] in modes"
+        v-for="[value, help] in modes"
         :key="value"
         class="choice"
         :class="{ selected: storage.storage_mode === value }"
@@ -43,18 +51,20 @@ const cloudFields = [
           type="radio"
           name="task-storage-mode"
           :value="value"
+          :disabled="destinationLocked"
         /><span
-          ><strong>{{ title }}</strong
+          ><strong>{{ storageNames[value] }}</strong
           ><small>{{ help }}</small></span
         ></label
       >
     </div>
-    <div v-if="storage.storage_mode !== 'test'" class="form-grid">
+    <div v-if="showLocalPath" class="form-grid">
       <label
         >素材根目录<input
           v-model="storage.path"
           name="task-storage-path"
           required
+          :disabled="destinationLocked"
           maxlength="4096"
           placeholder="例如 /data/videos"
         /><small>此路径位于实际执行实例；相对路径以该实例工作目录为基准。</small></label
@@ -63,11 +73,12 @@ const cloudFields = [
         >任务子目录<input
           v-model="storage.dir"
           name="task-storage-dir"
+          :disabled="destinationLocked"
           maxlength="4096"
           placeholder="例如 客户A/素材采集"
         /><small>填写根目录下的相对路径，不包含 ..。</small></label
       >
-      <label
+      <label v-if="!dataset"
         >文件组织方式<select v-model="storage.shard_downloads" name="task-storage-shard">
           <option :value="true">按视频 ID 分目录</option>
           <option :value="false">直接保存到任务目录</option>
@@ -83,6 +94,7 @@ const cloudFields = [
             v-model="storage[key]"
             :name="'task-' + key"
             :required="key !== 'oss_prefix'"
+            :disabled="destinationLocked && key !== 'oss_access_key_id'"
             maxlength="4096"
         /></label>
         <label
@@ -106,7 +118,7 @@ const cloudFields = [
               storage.oss_security_token_configured ? '已配置，留空保留' : '使用临时凭据时填写'
             "
         /></label>
-        <label
+        <label v-if="!dataset"
           >同时上传文件数<input
             v-model.number="storage.oss_upload_limit"
             name="task-oss-limit"
@@ -116,7 +128,7 @@ const cloudFields = [
             required
           /><small>本任务在同一实例上的所有视频共用此额度。</small></label
         >
-        <label
+        <label v-if="!dataset"
           >每文件上传线程<input
             v-model.number="storage.oss_upload_threads"
             name="task-oss-threads"
@@ -136,16 +148,83 @@ const cloudFields = [
         /></label>
       </div>
     </div>
+    <div v-if="storage.storage_mode === 'tos'" class="task-oss-settings">
+      <h4>本任务火山云 TOS 目标</h4>
+      <div class="form-grid">
+        <label
+          >TOS 地域<input
+            v-model="storage.tos_region"
+            required
+            maxlength="64"
+            :disabled="destinationLocked"
+            placeholder="cn-beijing"
+        /></label>
+        <label
+          >TOS 桶<input
+            v-model="storage.tos_bucket"
+            required
+            maxlength="63"
+            :disabled="destinationLocked"
+        /></label>
+        <label
+          >对象前缀<input
+            v-model="storage.tos_prefix"
+            maxlength="512"
+            :disabled="destinationLocked"
+            placeholder="留空使用桶根目录"
+        /></label>
+        <label
+          >Access Key<input
+            v-model="storage.tos_access_key_id"
+            type="password"
+            autocomplete="new-password"
+            :required="!storage.tos_access_key_id_configured"
+            :placeholder="storage.tos_access_key_id_configured ? '已配置，留空保留' : ''"
+        /></label>
+        <label
+          >Secret Key<input
+            v-model="storage.tos_access_key_secret"
+            type="password"
+            autocomplete="new-password"
+            :required="!storage.tos_access_key_secret_configured"
+            :placeholder="storage.tos_access_key_secret_configured ? '已配置，留空保留' : ''"
+        /></label>
+        <label
+          >STS Token（可选）<input
+            v-model="storage.tos_security_token"
+            type="password"
+            autocomplete="new-password"
+            :placeholder="
+              storage.tos_security_token_configured ? '已配置，留空保留' : '使用临时凭据时填写'
+            "
+        /></label>
+      </div>
+    </div>
     <div class="storage-preview" aria-label="任务保存位置预览">
-      <span>保存位置预览</span
-      ><code v-if="storage.storage_mode !== 'test'">{{ directory }}/文件</code
-      ><strong v-else>执行实例的测试临时空间 · 完成后自动清理</strong>
+      <span>保存位置预览</span><code v-if="showLocalPath">{{ directory }}/文件</code
+      ><strong v-if="storage.storage_mode === 'test'"
+        >执行实例的测试临时空间 · 完成后自动清理</strong
+      >
       <code v-if="storage.storage_mode === 'oss'"
         >oss://{{ storage.oss_bucket || '{Bucket}' }}/{{
-          [storage.oss_prefix, storage.shard_downloads ? '{视频ID}' : ''].filter(Boolean).join('/')
+          [storage.oss_prefix, !dataset && storage.shard_downloads ? '{视频ID}' : '']
+            .filter(Boolean)
+            .join('/')
         }}/文件</code
       >
-      <small>视频、音频和各语言字幕共用目录规则。已有文件保留原位置，修改规则不搬迁文件。</small>
+      <code v-if="storage.storage_mode === 'tos'"
+        >tos://{{ storage.tos_bucket || '{Bucket}' }}/{{
+          [storage.tos_prefix, !dataset && storage.shard_downloads ? '{视频ID}' : '']
+            .filter(Boolean)
+            .join('/')
+        }}/文件</code
+      >
+      <small v-if="dataset && storage.storage_mode !== 'test'"
+        >保留源文件的相对路径。本地文件保存在实际处理它的实例。</small
+      >
+      <small v-if="!dataset && ['oss', 'tos'].includes(storage.storage_mode)"
+        >上传云端，同时保留本地副本。</small
+      >
     </div>
   </section>
 </template>
@@ -157,7 +236,7 @@ const cloudFields = [
 }
 .storage-mode-options {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
   margin: 16px 0;
 }

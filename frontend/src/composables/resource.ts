@@ -1,4 +1,4 @@
-import { onUnmounted, ref, shallowRef } from 'vue';
+import { onScopeDispose, ref, shallowRef } from 'vue';
 
 /** A late response must never replace a newer filter, page or task selection. */
 export function useResource<T>() {
@@ -55,7 +55,7 @@ export function useResource<T>() {
     lastAttemptAt.value = 0;
     consecutiveFailures.value = 0;
   }
-  onUnmounted(clear);
+  onScopeDispose(clear);
   return {
     data,
     error,

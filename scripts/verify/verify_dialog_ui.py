@@ -11,7 +11,9 @@ from flask import request, jsonify
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from tests.test_samples import SampleTests
 from tests.test_console_auth import ConsoleAuthTests
+from tests.test_progress_cache import MemoryRedis
 from webapp.browser import browser_options
+from webapp.progress_cache import ProgressCache
 from werkzeug.serving import make_server
 from scripts.verify.support import QuietHandler
 from playwright.sync_api import sync_playwright, expect
@@ -19,6 +21,7 @@ from playwright.sync_api import sync_playwright, expect
 environment = patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': base64.urlsafe_b64encode(b'd' * 32).decode()})
 environment.start()
 fixture = SampleTests();fixture.setUp();fixture.addCleanup(environment.stop);server = None
+fixture.store.progress_cache = ProgressCache(fixture.store.db.url, client=MemoryRedis())
 submit_started = threading.Event();submit_release = threading.Event();block_submit = threading.Event()
 def slow_submit():
     if request.path == '/api/jobs' and request.method == 'POST' and block_submit.is_set():
@@ -53,13 +56,11 @@ try:
         page = context.new_page();page.on('pageerror', lambda error: errors.append(str(error)))
         page.on('dialog', lambda dialog: (native_dialogs.append(dialog.type), dialog.dismiss()))
         page.goto(base + '/jobs?view=videos')
-        page.locator('#header-task').click()
-        picker = page.get_by_role('dialog', name='选择运行任务', exact=True)
-        expect(picker).to_be_visible()
-        picker.get_by_role('textbox').click()
-        expect(picker).to_be_visible()
+        more = page.get_by_role('button', name='更多任务操作', exact=True)
+        more.click()
+        expect(page.locator('.header-more-menu')).to_be_visible()
         page.locator('.header-state').click()
-        expect(picker).to_have_count(0)
+        expect(page.locator('.header-more-menu')).to_have_count(0)
         page.get_by_role('button', name='查看结果 / 文件', exact=True).click()
         result = page.get_by_role('dialog', name='视频结果与文件', exact=True)
         expect(result).to_be_visible()
@@ -84,8 +85,8 @@ try:
         expect(result).to_have_count(0)
 
         page.goto(base + '/jobs')
-        page.get_by_role('button', name='新建任务', exact=True).click()
-        editor = page.get_by_role('dialog', name='新建任务', exact=True)
+        page.get_by_role('button', name='新增任务', exact=True).click()
+        editor = page.get_by_role('dialog', name='新增任务', exact=True)
         editor.locator('[name=name]').fill('Outside draft')
         page.mouse.click(4, 4)
         confirmation = page.locator('.el-message-box')
@@ -97,7 +98,7 @@ try:
         confirmation.get_by_role('button', name='放弃并继续', exact=True).click()
         expect(editor).to_have_count(0)
 
-        page.get_by_role('button', name='新建任务', exact=True).click()
+        page.get_by_role('button', name='新增任务', exact=True).click()
         editor.locator('[name=customer]').fill('Dialog fixture')
         editor.locator('[name=name]').fill('Pending submission')
         editor.locator('[name=price]').fill('0.000001')

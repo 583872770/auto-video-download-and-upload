@@ -1,0 +1,183 @@
+"""数据集目的地与任务配置之间的转换，以及本地和 OSS 发布。"""
+from contextlib import closing
+import errno
+import os
+import shutil
+import tempfile
+from pathlib import Path, PurePosixPath, PureWindowsPath
+
+from webapp import task_storage
+from webapp.datasets.io import MIB, TransferError, download
+
+
+def storage_settings(job, secret):
+    if 'storage' in secret:
+        return secret['storage']
+    return {**task_storage.defaults(), 'storage_mode': job['storage_mode'], 'tos_region': job['region'],
+            'tos_bucket': job['bucket'], 'tos_prefix': job['prefix'],
+            'tos_access_key_id': secret.get('access_key', ''), 'tos_access_key_secret': secret.get('secret_key', ''),
+            'tos_security_token': secret.get('security_token', '')}
+
+
+def publish_local(store, settings, job, item, storage, token, guard, received=None):
+    from Utils.config import video_directory
+    from webapp.disk_budget import DiskBudget, DiskPressure
+
+    raw = item['path']
+    parts = raw.split('/')
+    if ('\\' in raw or any(part in ('', '.', '..') or any(ord(c) < 32 for c in part) for part in parts)
+            or PurePosixPath(raw).is_absolute() or PureWindowsPath(raw).drive
+            or os.name == 'nt' and any(PureWindowsPath(part).is_reserved() or ':' in part
+                                      or part.endswith(('.', ' ')) for part in parts)):
+        raise TransferError('源对象路径无法安全保存在当前实例的文件系统。', retry=False)
+    runtime, base = settings()
+    root = video_directory(storage, base).resolve() / 'huggingface' / job['id']
+    target = root.joinpath(*parts)
+    if target.resolve() != target:
+        raise TransferError('本地目标路径包含符号链接，请检查任务目录。', retry=False)
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    if target.exists():
+        validate_local(target, item)
+        return
+    # 使用实例共享的临时额度，同盘发布不复制内容。跨盘时在目标磁盘上完成副本后再发布。
+    with DiskBudget(store.directory, runtime).lease('downloads', reserve=max(MIB, item['size'])) as lease:
+        lease.check_media_space(target.parent)
+        guard()
+        temporary = lease.path / 'payload'
+        download(job, item, token, temporary, received=received)
+        guard()
+        try:
+            os.link(temporary, target)
+        except FileExistsError:
+            # 旧执行者可能在失去租约前已经发布此清单对象。
+            pass
+        except OSError as error:
+            if error.errno != errno.EXDEV and getattr(error, 'winerror', None) != 17:
+                raise
+            retained = max(int(lease.budget.config.get('min_free_gb', 2)) * 2**30, lease.budget.watermarks[0])
+            if shutil.disk_usage(target.parent).free < retained + item['size']:
+                raise DiskPressure('本地目标磁盘空间不足，无法复制文件。') from None
+            with tempfile.NamedTemporaryFile(dir=target.parent, prefix='.frameflow-', suffix='.partial', delete=False) as output:
+                staged = Path(output.name)
+            try:
+                shutil.copyfile(temporary, staged)
+                guard()
+                try:
+                    os.link(staged, target)
+                except FileExistsError:
+                    pass
+            finally:
+                staged.unlink(missing_ok=True)
+        validate_local(target, item)
+
+
+def validate_local(target, item):
+    if target.is_symlink() or not target.is_file() or target.stat().st_size != item['size']:
+        raise TransferError('本地目标已有同名文件，大小与清单不一致。', retry=False)
+
+
+def oss_existing(bucket, key, item):
+    from oss2.exceptions import NoSuchKey
+    try:
+        result = bucket.head_object(key)
+    except NoSuchKey:
+        return False
+    if (result.content_length == item['size']
+            and result.headers.get('x-oss-meta-hf-xet-hash') == item['content_hash']):
+        return True
+    raise TransferError('OSS 已存在同名对象，内容标识或大小不一致。', retry=False)
+
+
+def publish_oss(bucket, key, job, item, token, guard, store, settings, storage, received=None):
+    import oss2
+    from webapp.datasets import stream
+
+    if len(key.encode('utf-8')) > 1023:
+        raise TransferError('OSS 对象键超过 1023 字节，请缩短前缀。', retry=False)
+    if oss_existing(bucket, key, item):
+        return
+    headers = {'x-oss-meta-hf-xet-hash': item['content_hash'], 'x-oss-forbid-overwrite': 'true'}
+    if item.get('content_type'):
+        headers['Content-Type'] = item['content_type']
+    try:
+        try:
+            stream.transfer_oss(bucket, key, job, item, token, guard, headers, received=received)
+        except stream.RangeUnavailable:
+            from webapp.disk_budget import DiskBudget
+            budget = DiskBudget(store.directory, settings()[0])
+            with budget.lease('downloads', reserve=max(MIB, item['size'])) as lease:
+                temporary = lease.path / 'payload'
+                guard()
+                download(job, item, token, temporary, received=received)
+                guard()
+                with temporary.open('rb') as source:
+                    size = item['size']
+                    if size <= 16 * MIB:
+                        bucket.put_object(key, source, headers=headers)
+                    else:
+                        def read(offset, length):
+                            source.seek(offset)
+                            return oss2.SizedFileAdapter(source, length)
+
+                        # 与内存路径共用禁止覆盖和终止分片逻辑，避免 SDK 续传默认行为覆盖同名对象。
+                        part_size = max(storage['oss_part_size_mb'] * MIB, (size + 9999) // 10000)
+                        stream.upload_oss_parts(bucket, key, size, part_size, read, guard, headers)
+    except oss2.exceptions.OssError:
+        if not oss_existing(bucket, key, item):
+            raise
+    if not oss_existing(bucket, key, item):
+        raise TransferError('上传完成后未找到 OSS 对象。')
+
+
+def publish_to_oss(store, settings, job, item, storage, token, guard, received):
+    from Utils.oss_storage import OSSStorage
+
+    target = OSSStorage({**storage, '_task_storage': True})
+    key = '/'.join(filter(None, (target.prefix, item['path'])))
+    publish_oss(target.bucket, key, job, item, token, guard, store, settings, storage, received)
+
+
+def publish_to_tos(store, settings, job, item, storage, token, guard, received):
+    from webapp.datasets import io, stream
+    from webapp.datasets.transfer import LeaseLost
+    from webapp.disk_budget import DiskBudget, DiskPressure
+
+    def open_client():
+        return io.tos_client(job, {'storage': storage})
+
+    with closing(open_client()) as client:
+        if io.existing(client, job, item):
+            return
+        try:
+            try:
+                stream.transfer(client, job, item, token, guard, open_client, received=received)
+            except stream.RangeUnavailable:
+                # 源站不支持安全分段时才使用受磁盘预算约束的 Xet 临时文件。
+                with DiskBudget(store.directory, settings()[0]).lease(
+                        'downloads', reserve=max(MIB, item['size'])) as lease:
+                    path = lease.path / 'payload'
+                    guard()
+                    io.download(job, item, token, path, received=received)
+
+                    def check_upload():
+                        guard()
+                        lease.check(item['size'])
+
+                    io.upload(client, job, item, path, check_upload)
+        except (TransferError, DiskPressure, LeaseLost):
+            raise
+        except Exception:
+            # 成功提交后的网络中断可通过同名对象的校验恢复结算。
+            if not io.existing(client, job, item):
+                raise
+        else:
+            if not io.existing(client, job, item):
+                raise TransferError('上传完成后未找到目标对象。')
+
+
+DATASET_DESTINATIONS = {
+    'local': publish_local,
+    'oss': publish_to_oss,
+    'tos': publish_to_tos,
+}

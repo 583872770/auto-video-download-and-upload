@@ -13,6 +13,13 @@ export interface RuntimeTask extends VideoTask {
   };
 }
 export interface WorkbenchStatus {
+  dataset?: import('../jobs/datasets').DatasetJob | null;
+  dataset_metrics?: {
+    download_bps: number | null;
+    output_mbps: number | null;
+    session_bytes_exact?: string | null;
+  };
+  selection_lock?: { job_id: string; reason: 'active' | 'draining' | 'cleaning' } | null;
   transfer_summary: {
     time: number;
     transferring: number;
@@ -234,6 +241,7 @@ export const stageLabels: Record<string, string> = {
   processing: '合并 / 后处理',
   cleaning: '清理文件',
   uploading_oss: '上传 OSS',
+  uploading_tos: '上传火山云 TOS',
   preparing: '准备中',
   waiting_cookie: '等待账号',
   waiting_request: '等待请求间隔',

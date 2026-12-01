@@ -4,7 +4,26 @@ from pathlib import PurePosixPath, PureWindowsPath
 from webapp.config.schema import SETTINGS
 
 FIELDS = frozenset(key for key, spec in SETTINGS.items() if spec.scope == 'task')
-SECRETS = frozenset(('oss_access_key_secret', 'oss_security_token'))
+SECRETS = frozenset(key for key in FIELDS if SETTINGS[key].secret)
+
+
+def validate_oss_storage(config):
+    from Utils.oss_storage import validate_oss
+    checked = validate_oss({**config, '_task_storage': True})
+    config.update({key: checked[key] for key in FIELDS})
+
+
+def validate_tos_storage(config):
+    from webapp.tos_storage import validate_tos
+    validate_tos(config)
+
+
+CLOUD_VALIDATORS = {
+    'oss': validate_oss_storage,
+    'tos': validate_tos_storage,
+}
+CLOUD_MODES = tuple(CLOUD_VALIDATORS)
+STORAGE_MODES = ('local', *CLOUD_MODES, 'test')
 
 
 def defaults():
@@ -31,8 +50,8 @@ def normalize(value=None, previous=None):
                 raise ValueError(f'{key} 必须为 {low}～{high} 的整数。')
         elif type(raw) is not spec.value_type or isinstance(raw, str) and (len(raw) > 4096 or any(ord(c) < 32 for c in raw)):
             raise ValueError(f'{key} 格式不正确。')
-    if result['storage_mode'] not in ('local', 'oss', 'test'):
-        raise ValueError('请选择本地保存、OSS 上传或测试处理。')
+    if result['storage_mode'] not in STORAGE_MODES:
+        raise ValueError('请选择本地保存、阿里云 OSS、火山云 TOS 或测试处理。')
     result['path'] = result['path'].strip()
     if not result['path']:
         raise ValueError('请填写本任务的素材根目录。')
@@ -41,10 +60,9 @@ def normalize(value=None, previous=None):
             or any(part in ('.', '..') for part in directory.split('/') if part)):
         raise ValueError('任务子目录必须为根目录下的相对路径，不能包含 . 或 ..。')
     result['dir'] = directory.strip('/')
-    if result['storage_mode'] == 'oss':
-        from Utils.oss_storage import validate_oss
-        checked = validate_oss({**result, '_task_storage': True})
-        result.update({key: checked[key] for key in FIELDS})
+    validate = CLOUD_VALIDATORS.get(result['storage_mode'])
+    if validate:
+        validate(result)
     return result
 
 

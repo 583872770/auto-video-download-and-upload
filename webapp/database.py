@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import threading
 from datetime import datetime
@@ -232,6 +233,75 @@ job_events = Table('job_events', metadata, Column('id', String(32), primary_key=
     Column('seq', BigInteger, nullable=False, unique=True), Column('job_id', String(32), nullable=False),
     Column('created_at', String(40), nullable=False), Column('message', Text, nullable=False))
 Index('ix_job_events_page', job_events.c.job_id, job_events.c.seq)
+# 数据集任务可以使用同一 MySQL 服务上的专用库，视频实例用各自的默认库。
+dataset_schema = os.environ.get('VIDEO_DATASET_MYSQL_SCHEMA', '').strip() or None
+if dataset_schema and not re.fullmatch(r'[A-Za-z0-9_]{1,64}', dataset_schema):
+    raise ValueError('VIDEO_DATASET_MYSQL_SCHEMA 必须是有效的 MySQL 数据库名。')
+
+dataset_jobs = Table('dataset_jobs', metadata,
+    Column('id', String(32), primary_key=True),
+    Column('name', String(100), nullable=False),
+    Column('source', String(256), nullable=False),
+    Column('region', String(64), nullable=False),
+    Column('bucket', String(63), nullable=False),
+    Column('prefix', Text, nullable=False),
+    Column('key_id', String(24), nullable=False),
+    Column('secrets_ciphertext', Text, nullable=False),
+    Column('state', String(24), nullable=False),
+    Column('paused', Integer, nullable=False, server_default='0'),
+    Column('busy', Integer, nullable=False, server_default='0'),
+    Column('created_at', Float, nullable=False),
+    Column('cursor', Text),
+    Column('parallel', Integer, nullable=False, server_default='0'),
+    Column('storage_mode', String(8), nullable=False, server_default='tos'),
+    Column('transfer_started_at', Float),
+    Column('finished_at', Float),
+    Column('scan_owner', String(32)),
+    Column('scan_until', Float, nullable=False, server_default='0'),
+    Column('error', Text),
+    *(Column(key, BigInteger, nullable=False, server_default='0') for key in
+      ('total', 'total_bytes', 'completed', 'completed_bytes', 'failed')), schema=dataset_schema)
+Index('ix_dataset_jobs_created', dataset_jobs.c.created_at, dataset_jobs.c.id)
+# 客户资料由任务中心维护，执行器只读取数据集任务和实例分配。
+dataset_job_profiles = Table('dataset_job_profiles', metadata,
+    Column('job_id', String(32), primary_key=True),
+    Column('customer', String(200), nullable=False),
+    Column('storage', Text, nullable=False), schema=dataset_schema)
+dataset_instances = Table('dataset_instances', metadata,
+    Column('job_id', String(32), primary_key=True),
+    Column('instance_id', String(64), primary_key=True), schema=dataset_schema)
+Index('ix_dataset_instances_worker', dataset_instances.c.instance_id, dataset_instances.c.job_id)
+dataset_objects = Table('dataset_objects', metadata,
+    Column('seq', BigInteger().with_variant(Integer, 'sqlite'), primary_key=True, autoincrement=True),
+    Column('job_id', String(32), nullable=False),
+    Column('path_hash', String(64), nullable=False),
+    Column('path', Text, nullable=False),
+    Column('content_hash', String(64), nullable=False),
+    Column('size', BigInteger, nullable=False),
+    Column('content_type', String(255)),
+    Column('state', String(16), nullable=False, server_default='queued'),
+    Column('available_at', Float, nullable=False, server_default='0'),
+    Column('lease_until', Float, nullable=False, server_default='0'),
+    Column('owner', String(32)),
+    Column('instance_id', String(64)),
+    Column('attempts', Integer, nullable=False, server_default='0'),
+    Column('error', Text), schema=dataset_schema)
+Index('uq_dataset_objects_path', dataset_objects.c.job_id, dataset_objects.c.path_hash, unique=True)
+Index('ix_dataset_objects_claim', dataset_objects.c.job_id, dataset_objects.c.state,
+      dataset_objects.c.available_at, dataset_objects.c.seq)
+Index('ix_dataset_objects_page', dataset_objects.c.job_id, dataset_objects.c.state, dataset_objects.c.seq)
+Index('ix_dataset_objects_lease', dataset_objects.c.job_id, dataset_objects.c.state, dataset_objects.c.lease_until)
+
+# 每个对象成功结算一次。交付图按执行实例和完成时间读取，独立于文件清单。
+dataset_delivery_receipts = Table('dataset_delivery_receipts', metadata,
+    Column('object_seq', BigInteger, primary_key=True, autoincrement=False),
+    Column('instance_id', String(64), nullable=False),
+    Column('completed_at', Float, nullable=False),
+    Column('size', BigInteger, nullable=False), schema=dataset_schema)
+Index('ix_dataset_delivery_receipts_window', dataset_delivery_receipts.c.instance_id,
+      dataset_delivery_receipts.c.completed_at, dataset_delivery_receipts.c.size)
+
+
 workers = Table('workers', metadata, Column('id', String(128), primary_key=True), Column('slot', String(64)),
                 Column('pid', Integer), Column('heartbeat', Float), Column('task_id', String(32)),
                 Column('state', String(24)), Column('message', Text))
@@ -563,14 +633,18 @@ class Database:
             with engine.connect() as connection:
                 return self.validate_schema(connection)
         inspector = inspect(engine)
-        existing = set(inspector.get_table_names())
-        problems = []
-        for name in sorted(existing - set(metadata.tables)):
-            problems.append(f'{name}：不属于当前结构的表')
+        tables = {}
         for table in metadata.tables.values():
-            if table.name not in existing:
+            tables.setdefault(table.schema, set()).add(table.name)
+        existing = {schema: set(inspector.get_table_names(schema=schema)) for schema in tables}
+        problems = []
+        for schema, expected in tables.items():
+            for name in sorted(existing[schema] - expected):
+                problems.append(f'{name}：不属于当前结构的表')
+        for table in metadata.tables.values():
+            if table.name not in existing[table.schema]:
                 continue
-            columns = {column['name']: column for column in inspector.get_columns(table.name)}
+            columns = {column['name']: column for column in inspector.get_columns(table.name, schema=table.schema)}
             if columns.keys() != set(table.c.keys()):
                 problems.append(f'{table.name}：字段集合不匹配')
                 continue
@@ -589,9 +663,9 @@ class Database:
                         or bool(actual.get('computed')) != bool(column.computed)
                         or actual['nullable'] != column.nullable):
                     problems.append(f'{table.name}.{column.name}：类型或约束不匹配')
-            if inspector.get_pk_constraint(table.name)['constrained_columns'] != [c.name for c in table.primary_key]:
+            if inspector.get_pk_constraint(table.name, schema=table.schema)['constrained_columns'] != [c.name for c in table.primary_key]:
                 problems.append(f'{table.name}：主键不匹配')
-            indexes = {index['name']: index for index in inspector.get_indexes(table.name)}
+            indexes = {index['name']: index for index in inspector.get_indexes(table.name, schema=table.schema)}
             for index in table.indexes:
                 if any(isinstance(expression, DownloadedAt) for expression in index.expressions):
                     if not self._has_download_index(inspector.bind, table.name, index):
@@ -614,11 +688,11 @@ class Database:
                                 index.dialect_options['mysql']['with_parser']))):
                     problems.append(f'{table.name}.{index.name}：索引不匹配')
             if engine.dialect.name == 'mysql':
-                options = inspector.get_table_options(table.name)
+                options = inspector.get_table_options(table.name, schema=table.schema)
                 if (options.get('mysql_engine', '').lower() != 'innodb'
                         or options.get('mysql_collate') != 'utf8mb4_0900_bin'):
                     problems.append(f'{table.name}：需要 InnoDB 和 utf8mb4_0900_bin 排序规则')
-            unique = {tuple(item['column_names']) for item in inspector.get_unique_constraints(table.name)}
+            unique = {tuple(item['column_names']) for item in inspector.get_unique_constraints(table.name, schema=table.schema)}
             unique.update(tuple(item['column_names']) for item in indexes.values() if item['unique'])
             for constraint in table.constraints:
                 if constraint.__class__.__name__ == 'UniqueConstraint' and tuple(c.name for c in constraint.columns) not in unique:

@@ -53,15 +53,36 @@ const fresh = computed(
 const displayFresh = computed(
   () => !!props.status?.online && now.value - snapshotAt.value <= DISPLAY_STALE_SECONDS,
 );
+const datasetSource = computed(() => !!props.status?.dataset);
+const datasetMetrics = computed(() => props.status?.dataset_metrics);
+const hasTransferSample = computed(() =>
+  datasetSource.value
+    ? fresh.value && datasetMetrics.value?.download_bps != null
+    : transferFresh.value,
+);
 const total = computed(() =>
-  transferFresh.value
-    ? transfer.value.transferring && !transfer.value.measured
-      ? 0
-      : transfer.value.speed
-    : null,
+  datasetSource.value
+    ? hasTransferSample.value
+      ? datasetMetrics.value!.download_bps
+      : null
+    : transferFresh.value
+      ? transfer.value.transferring && !transfer.value.measured
+        ? 0
+        : transfer.value.speed
+      : null,
 );
 const session = computed(() => props.status?.session);
+const sessionBytes = computed(() =>
+  datasetSource.value
+    ? datasetMetrics.value?.session_bytes_exact
+    : session.value?.downloaded_file_bytes_exact,
+);
+const hasSession = computed(() =>
+  datasetSource.value ? datasetMetrics.value?.output_mbps != null : !!session.value,
+);
 const output = computed(() => {
+  if (datasetSource.value)
+    return displayFresh.value ? (datasetMetrics.value?.output_mbps ?? null) : null;
   if (!displayFresh.value || !session.value) return null;
   return session.value.output_mbps ?? lastOutput.value ?? 0;
 });
@@ -81,10 +102,10 @@ const readState = computed(() =>
     <article class="speed-metric" aria-labelledby="total-download-speed-label">
       <div class="speed-metric-heading">
         <h2 id="total-download-speed-label">实时总下载速度</h2>
-        <span v-if="transferFresh" class="speed-indicator"
+        <span v-if="hasTransferSample && !datasetSource" class="speed-indicator"
           >{{ transfer.transferring }} 个传输任务</span
         >
-        <span v-else class="speed-indicator muted">待更新</span>
+        <span v-else-if="!hasTransferSample" class="speed-indicator muted">待更新</span>
       </div>
       <div class="speed-reading">
         <strong id="workbench-download-speed">{{
@@ -93,8 +114,12 @@ const readState = computed(() =>
         <span>MB/s</span>
         <small>{{ speedNumber(total == null ? null : (total * 8) / 1e6) }} Mbps</small>
       </div>
-      <p v-if="!transferFresh">等待实时采样</p>
-      <p v-else-if="transfer.transferring && transfer.measured < transfer.transferring">
+      <p v-if="!hasTransferSample">等待实时采样</p>
+      <p
+        v-else-if="
+          !datasetSource && transfer.transferring && transfer.measured < transfer.transferring
+        "
+      >
         当前实例 · {{ transfer.measured }} / {{ transfer.transferring }} 个任务有新鲜速度采样{{
           transfer.measured ? '，显示已取得的合计' : ''
         }}
@@ -104,7 +129,7 @@ const readState = computed(() =>
     <article class="speed-metric output-speed-metric" aria-labelledby="session-output-speed-label">
       <div class="speed-metric-heading">
         <h2 id="session-output-speed-label">当前会话产出速度</h2>
-        <span class="speed-indicator" :class="{ muted: !fresh || !session }">会话平均</span>
+        <span class="speed-indicator" :class="{ muted: !fresh || !hasSession }">会话平均</span>
       </div>
       <div class="speed-reading">
         <strong id="workbench-output-speed">{{
@@ -115,11 +140,11 @@ const readState = computed(() =>
       </div>
       <p v-if="!displayFresh">{{ readState }}</p>
       <p v-else-if="!fresh">{{ readState }}</p>
-      <p v-else-if="!session">暂无当前会话，启动下载后统计</p>
+      <p v-else-if="!hasSession">暂无当前会话，启动下载后统计</p>
       <p v-else-if="output == null">会话刚开始，等待有效统计时长</p>
       <p v-else>完成文件量 ÷ 本会话时长 · 含测试产出</p>
-      <small v-if="displayFresh && session" class="speed-session-total"
-        >本会话已产出 {{ formatGB(session.downloaded_file_bytes_exact) }}</small
+      <small v-if="displayFresh && sessionBytes != null" class="speed-session-total"
+        >本会话已产出 {{ formatGB(sessionBytes) }}</small
       >
     </article>
   </section>

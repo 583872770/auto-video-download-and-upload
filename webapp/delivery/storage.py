@@ -1,6 +1,49 @@
 """Stream executor-owned files without exposing its node credentials."""
+from contextlib import contextmanager
 from flask import Response, request, stream_with_context
 import requests
+
+
+@contextmanager
+def cloud_client(config):
+    if config['storage_mode'] == 'oss':
+        from Utils.oss_storage import OSSStorage
+        yield OSSStorage(config).bucket
+    else:
+        from webapp.tos_storage import open_tos
+        client = open_tos(config)
+        try:
+            yield client
+        finally:
+            client.close()
+
+
+def cloud_object_size(config, key):
+    with cloud_client(config) as client:
+        if config['storage_mode'] == 'oss':
+            return client.head_object(key).content_length
+        from webapp.tos_storage import head
+        result = head(client, config['tos_bucket'], key)
+        return result.content_length if result else None
+
+
+def cloud_target(config, key):
+    mode = config['storage_mode']
+    return (mode, config['oss_endpoint'] if mode == 'oss' else config['tos_region'], config[mode + '_bucket'], key)
+
+
+def delete_cloud_object(config, key):
+    with cloud_client(config) as client:
+        if config['storage_mode'] == 'oss':
+            client.delete_object(key)
+            exists = client.object_exists(key)
+        else:
+            from webapp.tos_storage import head
+            bucket = config['tos_bucket']
+            client.delete_object(bucket, key)
+            exists = head(client, bucket, key) is not None
+        if exists:
+            raise RuntimeError('云端交付文件仍存在')
 
 
 def content_type(path):

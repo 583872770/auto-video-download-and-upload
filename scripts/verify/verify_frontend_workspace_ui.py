@@ -94,8 +94,8 @@ def main():
             def slow_search(route):
                 if 'q=slow' in route.request.url: held.append(route)
                 else: route.continue_()
-            page.route('**/api/jobs?**', slow_search)
-            with page.expect_request(lambda request: '/api/jobs?' in request.url and 'q=slow' in request.url):
+            page.route('**/api/jobs/catalog?**', slow_search)
+            with page.expect_request(lambda request: '/api/jobs/catalog?' in request.url and 'q=slow' in request.url):
                 page.locator('#search').fill('slow')
             page.locator('#search').fill('definitely-absent')
             expect(page.locator('#task-table')).to_contain_text('暂无符合条件的任务')
@@ -103,7 +103,7 @@ def main():
                 try: delayed.fulfill(json=original)
                 except BrowserError: pass  # The superseded fetch has already been aborted.
             expect(page.locator('#task-table')).not_to_contain_text('Vue order')
-            page.unroute('**/api/jobs?**')
+            page.unroute('**/api/jobs/catalog?**')
             page.goto(base + '/jobs/' + identity + '?tab=videos')
             expect(page.locator('#detail-heading h1')).to_have_text('Vue order')
 

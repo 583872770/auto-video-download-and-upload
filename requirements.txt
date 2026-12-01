@@ -11,3 +11,5 @@ oss2>=2.19,<3
 SQLAlchemy>=2.0,<3
 PyMySQL[rsa]>=1.1.2,<2
 redis>=5.2.1,<6
+huggingface_hub==2.5.0
+tos==2.9.3

@@ -98,6 +98,12 @@ SETTINGS = MappingProxyType({
     'oss_upload_threads': Setting(2, limits=(1, 8), family='oss', scope='task'),
     'oss_part_size_mb': Setting(8, limits=(4, 64), family='oss', scope='task'),
     'oss_upload_limit': Setting(2, limits=(1, 8), family='oss', scope='task'),
+    'tos_region': Setting(scope='task'),
+    'tos_bucket': Setting(scope='task'),
+    'tos_prefix': Setting(scope='task'),
+    'tos_access_key_id': Setting(scope='task', secret=True),
+    'tos_access_key_secret': Setting(scope='task', secret=True),
+    'tos_security_token': Setting(scope='task', secret=True),
 })
 
 
@@ -123,5 +129,5 @@ DISK_FIELDS = set(DISK_DEFAULTS)
 OSS_DEFAULTS = default_settings(family='oss')
 OSS_FIELDS = set(OSS_DEFAULTS)
 OSS_INTEGER_FIELDS = {key: INTEGER_FIELDS[key] for key in OSS_DEFAULTS if key in INTEGER_FIELDS}
-OSS_SECRETS = {key for key, spec in SETTINGS.items() if spec.secret}
+OSS_SECRETS = {key for key in OSS_FIELDS if SETTINGS[key].secret}
 PACING_FIELDS = {key for key, spec in SETTINGS.items() if spec.family == 'pacing'}

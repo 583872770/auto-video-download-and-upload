@@ -1,6 +1,7 @@
 """Dashboard HTTP endpoints."""
 from flask import jsonify, request
 from webapp.helpers import json_result
+from webapp.task_sources import SOURCES
 from webapp.workbench_live import QUEUE, live_snapshot, queue_details
 
 
@@ -29,7 +30,10 @@ def register_dashboard_routes(context, dashboard):
 
     @app.get('/api/workbench/delivery-speed')
     def workbench_delivery_speed():
-        return jsonify(context.store.statistics.delivery_speed(workbench_instance()))
+        source = request.args.get('source', 'youtube')
+        if source not in SOURCES:
+            raise ValueError('未知的下载来源。')
+        return jsonify(context.store.statistics.delivery_speed(workbench_instance(), source=source))
 
     @app.get('/api/workbench/queue')
     def workbench_queue():

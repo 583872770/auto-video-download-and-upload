@@ -75,8 +75,9 @@ def run(store, task_id, work, report, *, slot=0):
     config.update({key: runtime[key] for key in DISK_FIELDS if key in runtime})
     # OSS credentials are resolved from the pinned task's storage profile.
     payload = store.get(task_id, private=True)['payload']
-    if config.get('storage_mode') == 'oss':
-        config.update({key: value for key, value in payload['config'].items() if key.startswith('oss')})
+    mode = config.get('storage_mode')
+    if mode in ('oss', 'tos'):
+        config.update({key: value for key, value in payload['config'].items() if key.startswith(mode + '_')})
     budget = DiskBudget(store.directory, config)
     lease = budget.adopt(work['disk_lease'], task_id, work['workspace'])
     lease.preserve = True  # Settlement commits before any workspace is deleted.

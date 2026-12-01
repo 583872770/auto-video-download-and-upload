@@ -113,7 +113,6 @@ async function showPacing(target: string) {
 }
 function quickStatus(key: string) {
   filter.status = key;
-  filter.auth = '';
   filter.download = '';
   search();
 }
@@ -284,6 +283,15 @@ usePolling(
               </option>
             </select></label
           >
+          <label>
+            <span>登录状态</span>
+            <select v-model="filter.auth" aria-label="按登录状态筛选" @change="search">
+              <option value="">全部登录状态</option>
+              <option v-for="(label, state) in authLabels" :key="state" :value="state">
+                {{ label }}
+              </option>
+            </select>
+          </label>
           <label
             ><span>参与下载</span
             ><select v-model="filter.pooled" aria-label="账号池筛选" @change="search">
@@ -600,6 +608,7 @@ usePolling(
 }
 .account-search {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-end;
   gap: 14px;
   margin-bottom: 20px;
@@ -613,7 +622,7 @@ usePolling(
   min-width: 155px;
 }
 .account-search .search-field {
-  flex: 1;
+  flex: 1 1 180px;
 }
 .account-search input,
 .account-search select {
@@ -901,9 +910,6 @@ usePolling(
   border-color: #178578;
 }
 @media (max-width: 800px) {
-  .account-search {
-    flex-wrap: wrap;
-  }
   .account-search .search-field {
     flex-basis: 100%;
   }

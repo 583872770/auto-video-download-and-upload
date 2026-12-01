@@ -8,38 +8,58 @@ import { useHeaderStatus } from '../../stores/headerStatus';
 import { useResource } from '../../composables/resource';
 import { usePolling } from '../../composables/polling';
 import { useLeaveGuard } from '../../composables/leaveGuard';
-import InstancePicker from '../../components/InstancePicker.vue';
 import SystemNotice from '../../components/SystemNotice.vue';
 import WorkspaceDialog from '../../components/WorkspaceDialog.vue';
 import CapacityPanel from './CapacityPanel.vue';
 import DeliverySpeedPanel from './DeliverySpeedPanel.vue';
 import ProcessPanel from './ProcessPanel.vue';
 import WorkbenchSpeeds from './WorkbenchSpeeds.vue';
-import type { Capacity, LiveWorkbench, WorkbenchStatus } from './contracts';
-import { jobStates, type Job, type Page } from '../jobs/contracts';
+import DatasetTaskControls from './DatasetTaskControls.vue';
+import type { Capacity } from './contracts';
+import { jobStates, taskSources, type CustomerTask, type Page } from '../jobs/contracts';
 const route = useRoute(),
   router = useRouter(),
   instances = useInstances(),
   headerStatus = useHeaderStatus(),
   editable = bootstrap().role !== 'viewer';
-const ready = ref(false),
-  localBusy = ref(false),
+const ready = computed(() => !bootstrap().fleetEnabled || !!instances.selectedId);
+const localBusy = ref(false),
   message = ref(''),
   failure = ref('');
 const busy = computed(() => localBusy.value || headerStatus.busy);
-const selection = ref(
-  typeof route.query.job === 'string' ? route.query.job : headerStatus.selection,
-);
+const selection = computed({
+  get: () => headerStatus.selection,
+  set: (id) => headerStatus.choose(id),
+});
 const query = ref(''),
-  jobs = useResource<Page<Job>>(),
-  workbench = useResource<WorkbenchStatus>(),
-  status = useResource<Capacity>(),
-  live = useResource<LiveWorkbench>();
+  jobs = useResource<Page<CustomerTask>>(),
+  status = useResource<Capacity>();
 const jobItems = computed(() => jobs.data.value?.items || []),
   stopping = ref(false);
-const job = computed(() => workbench.data.value?.job);
-const queue = computed(() => workbench.data.value);
+const job = computed(() => headerStatus.chosen);
+const dataset = computed(() => headerStatus.dataset);
+const selectedTask = computed(
+  () => dataset.value || (job.value?.id === selection.value ? job.value : undefined),
+);
+const queue = computed(() => headerStatus.data);
 const selectedMatches = computed(() => !!job.value && job.value.id === selection.value);
+const selectedSource = computed(() =>
+  dataset.value ? 'huggingface' : selectedMatches.value ? 'youtube' : null,
+);
+const selectionLock = computed(() => queue.value?.selection_lock);
+const pickerDisabled = computed(() => busy.value || !queue.value || !!selectionLock.value);
+const lockHint = computed(() => {
+  switch (selectionLock.value?.reason) {
+    case 'active':
+      return '任务已启动。暂停领取并等当前处理完成后，可以切换任务。';
+    case 'draining':
+      return '已暂停领取，正在完成已领取的内容。处理完成后可以切换任务。';
+    case 'cleaning':
+      return '正在清理临时文件。清理完成后可以切换任务。';
+    default:
+      return '';
+  }
+});
 const alreadyStarted = computed(
   () =>
     queue.value?.selected_job_id === selection.value && !queue.value?.paused && !!selection.value,
@@ -48,8 +68,8 @@ const canStart = computed(
   () =>
     editable &&
     !busy.value &&
-    !workbench.loading.value &&
-    !workbench.error.value &&
+    !headerStatus.loading &&
+    !headerStatus.error &&
     selectedMatches.value &&
     queue.value?.online &&
     !job.value?.archived &&
@@ -68,96 +88,27 @@ async function loadJobs(more = false) {
   const params = new URLSearchParams({ q: query.value, limit: '50' });
   if (more && jobs.data.value?.next_cursor) params.set('cursor', jobs.data.value.next_cursor);
   await jobs.load(async (signal) => {
-    const result = await api.request<Page<Job>>('/api/jobs?' + params, { signal });
+    const result = await api.request<Page<CustomerTask>>('/api/jobs/catalog?' + params, { signal });
     return { ...result, items: more ? [...previous, ...result.items] : result.items };
   });
 }
 function refreshJobChoices() {
-  if (ready.value && !busy.value) void loadJobs();
+  if (ready.value && !pickerDisabled.value) void loadJobs();
 }
-onMounted(() => window.addEventListener('focus', refreshJobChoices));
-onUnmounted(() => window.removeEventListener('focus', refreshJobChoices));
-let refreshTicket = 0;
-let lastStarted: string | null | undefined;
-async function refresh(signal?: AbortSignal, poll = false): Promise<boolean | undefined> {
-  if (!ready.value || busy.value) return undefined;
-  const scope = instances.scope(),
-    selected = selection.value;
-  const ticket = ++refreshTicket;
-  let received: WorkbenchStatus | undefined;
-  const loaded = await workbench.load(async (signal) => {
-    const params = new URLSearchParams({ summary: '1' });
-    if (selected) params.set('job_id', selected);
-    if (poll) params.set('poll', '1');
-    const value = await api.request<WorkbenchStatus>(
-      '/api/jobs/workbench' + (params.size ? '?' + params : ''),
-      { scope, signal, timeoutMs: poll ? 12000 : 30000 },
-    );
-    received = value;
-    return value;
-  }, signal);
-  if (loaded !== true) return loaded;
-  if (
-    ticket !== refreshTicket ||
-    !scope.isCurrent() ||
-    selected !== selection.value ||
-    workbench.error.value ||
-    !queue.value
-  )
-    return undefined;
-  // Adopt only the response that won the resource race. An older request
-  // must never overwrite the shared top-bar snapshot.
-  if (received && scope.isCurrent()) headerStatus.adopt(received);
-  const previousStarted = lastStarted;
-  lastStarted = queue.value.selected_job_id;
-  if (selected && !job.value) {
-    selection.value = '';
-    message.value = '所选任务已删除或不存在，请重新选择任务。';
-    void clearPreviewLink();
-    await loadJobs();
-    return true;
-  }
-  if (
-    (!selected ||
-      (previousStarted !== undefined && previousStarted !== queue.value.selected_job_id)) &&
-    queue.value.selected_job_id
-  )
-    selection.value = queue.value.selected_job_id;
-  return true;
-}
+onMounted(() => {
+  window.addEventListener('focus', refreshJobChoices);
+  void loadJobs();
+});
+onUnmounted(() => {
+  window.removeEventListener('focus', refreshJobChoices);
+});
 async function refreshCapacity(signal?: AbortSignal, poll = false): Promise<boolean | undefined> {
-  if (!ready.value || busy.value) return undefined;
+  if (!ready.value || busy.value || !selectedMatches.value) return undefined;
   const scope = instances.scope();
-  const result = await status.load(
+  return status.load(
     (signal) => api.request('/api/status', { scope, signal, timeoutMs: poll ? 12000 : 30000 }),
     signal,
   );
-  const capacity = status.data.value?.concurrency;
-  if (result && scope.isCurrent() && capacity?.cookie_allocation) {
-    headerStatus.adoptAccountSummary({
-      sample_time: capacity.sample_time || null,
-      accounts: capacity.cookie_allocation.accounts,
-    });
-  }
-  return result;
-}
-async function instanceChanged() {
-  workbench.clear();
-  status.clear();
-  live.clear();
-  stopping.value = false;
-  message.value = '';
-  failure.value = '';
-  if (ready.value) {
-    selection.value = '';
-    void clearPreviewLink();
-  }
-  lastStarted = undefined;
-  ready.value = !bootstrap().fleetEnabled || !!instances.selectedId;
-  if (ready.value) {
-    if (selection.value) headerStatus.choose(selection.value);
-    await Promise.all([refresh(), refreshCapacity(), loadJobs()]);
-  }
 }
 async function clearPreviewLink() {
   if (!new URLSearchParams(location.search).has('job')) return;
@@ -165,29 +116,33 @@ async function clearPreviewLink() {
   delete query.job;
   await router.replace({ path: route.path, query, hash: route.hash });
 }
-watch(selection, () => {
-  headerStatus.choose(selection.value);
-  workbench.clear();
-  void refresh();
-});
 watch(
-  () => headerStatus.selection,
-  (value) => {
-    if (ready.value && !busy.value) selection.value = value;
+  selection,
+  (id, previous) => {
+    status.clear();
+    message.value = failure.value = '';
+    if (!id && previous) void loadJobs();
   },
+  { flush: 'sync' },
 );
 watch(
-  () => headerStatus.controlVersion,
+  () => instances.selectedId,
   () => {
-    if (!busy.value) void Promise.all([refresh(), refreshCapacity()]);
+    stopping.value = false;
+    message.value = failure.value = '';
   },
 );
 watch(
   () => route.query.job,
   (value) => {
-    if (typeof value === 'string') selection.value = value;
+    if (typeof value === 'string' && !selectionLock.value && !busy.value) selection.value = value;
   },
+  { immediate: true },
 );
+watch(queue, (value) => {
+  if (value && typeof route.query.job === 'string' && route.query.job !== selection.value)
+    void clearPreviewLink();
+});
 async function control(action: 'start' | 'pause' | 'stop') {
   if (!editable || busy.value || !queue.value || (action === 'start' && !canStart.value)) return;
   const scope = instances.scope();
@@ -196,9 +151,7 @@ async function control(action: 'start' | 'pause' | 'stop') {
   headerStatus.busy = true;
   failure.value = '';
   message.value = '';
-  workbench.clear();
   status.clear();
-  live.clear();
   try {
     await api.request('/api/jobs/workbench', {
       method: 'POST',
@@ -219,83 +172,41 @@ async function control(action: 'start' | 'pause' | 'stop') {
     await headerStatus.invalidate();
     localBusy.value = false;
     if (started) await clearPreviewLink();
-    await Promise.all([refresh(), refreshCapacity()]);
   }
 }
 usePolling(
-  computed(() => ready.value && !busy.value),
-  (signal) => refresh(signal, true),
-  computed(() => {
-    if (!queue.value?.online || queue.value.paused) return 30000;
-    return 20000;
-  }),
-);
-usePolling(
-  computed(() => ready.value && !busy.value),
+  computed(() => selectedMatches.value && !busy.value),
   (signal) => refreshCapacity(signal, true),
   30000,
 );
-usePolling(
-  computed(() => ready.value),
-  (signal) =>
-    live.load(
-      (signal) =>
-        api.request<LiveWorkbench>('/api/workbench/live', {
-          scope: instances.scope(),
-          signal,
-          timeoutMs: 5000,
-        }),
-      signal,
-    ),
-  computed(() => (live.data.value?.rows.some((row) => row.id) ? 3000 : 5000)),
-);
-watch([live.lastSuccessAt, live.error], () => {
-  headerStatus.adoptLiveDownload(
-    live.data.value?.transfer_summary.speed || 0,
-    live.error.value ? 0 : live.lastSuccessAt.value,
-    live.data.value?.disk_waiting,
-  );
+watch(selectedMatches, (isVideo) => {
+  if (!isVideo) status.clear();
 });
 </script>
 <template>
   <main class="content">
     <div class="page-heading">
       <div>
-        <span class="eyebrow">DOWNLOAD WORKBENCH</span>
         <h1>下载工作台</h1>
-        <p>为当前实例选择客户任务，查看执行容量与实时等待原因。</p>
       </div>
     </div>
-    <InstancePicker :disabled="busy" purpose="operate" @change="instanceChanged" />
-    <SystemNotice />
-    <WorkbenchSpeeds
-      :status="queue"
-      :received-at="workbench.lastSuccessAt.value"
-      :live="live.data.value"
-      :live-received-at="live.lastSuccessAt.value"
-      :live-error="live.error.value"
-    />
     <p v-if="failure" class="form-error" role="alert">{{ failure }}</p>
     <p v-if="message" class="notice" role="status">{{ message }}</p>
     <section class="card download-console">
-      <h2>
-        当前实例 · {{ instances.name
-        }}<small v-if="instances.selectedId" class="cell-note">{{ instances.selectedId }}</small>
-      </h2>
       <div class="download-picker">
         <form class="toolbar" @submit.prevent="loadJobs()">
           <input
             id="download-job-search"
             v-model="query"
-            :disabled="busy"
+            :disabled="pickerDisabled"
             aria-label="搜索下载任务"
             placeholder="搜索客户或任务名称"
             maxlength="200"
-          /><button :disabled="busy || jobs.loading.value">搜索任务</button
+          /><button :disabled="pickerDisabled || jobs.loading.value">搜索任务</button
           ><button
             id="download-jobs-more"
             type="button"
-            :disabled="!jobs.data.value?.next_cursor || jobs.loading.value || busy"
+            :disabled="!jobs.data.value?.next_cursor || jobs.loading.value || pickerDisabled"
             @click="loadJobs(true)"
           >
             加载更多任务
@@ -306,128 +217,158 @@ watch([live.lastSuccessAt, live.error], () => {
           >下载任务<select
             id="download-job"
             v-model="selection"
-            :disabled="busy"
+            :disabled="pickerDisabled"
+            :aria-describedby="lockHint ? 'download-job-lock' : 'download-job-note'"
             @change="clearPreviewLink"
           >
             <option value="">请选择任务</option>
             <option
-              v-if="selection && job && !jobItems.some((item) => item.id === selection)"
+              v-if="selection && selectedTask && !jobItems.some((item) => item.id === selection)"
               :value="selection"
             >
-              {{ job?.name || selection }}
+              {{ selectedTask.name }}
             </option>
             <option v-for="item in jobItems" :key="item.id" :value="item.id">
-              {{ item.customer }} / {{ item.name }}{{ item.archived ? '（已归档）' : '' }}
+              {{ taskSources[item.task_type] }} · {{ item.customer }} / {{ item.name }}
             </option>
           </select></label
         >
-        <p v-if="workbench.error.value" class="form-error" role="alert">
-          {{ workbench.error.value }} <button @click="refresh()">重试</button>
+        <p v-if="headerStatus.error" class="form-error" role="alert">
+          {{ headerStatus.error }} <button @click="headerStatus.refresh()">重试</button>
         </p>
         <p v-if="busy" role="status">正在检查或控制当前实例，请稍候…</p>
+        <p v-if="lockHint" id="download-job-lock" class="notice" role="status">{{ lockHint }}</p>
         <p id="download-job-note">
           {{
-            job
-              ? job.customer + ' / ' + job.name
+            selectedTask
+              ? selectedTask.customer + ' / ' + selectedTask.name
               : selection
                 ? '正在读取所选任务…'
                 : '请选择任务，选择本身不会开始下载。'
           }}
         </p>
       </div>
-      <div v-if="job && selectedMatches" class="download-preview">
-        <div class="summary-grid">
-          <div class="card">
-            <small>待处理</small><strong>{{ job.queued }}</strong>
+      <DatasetTaskControls
+        v-if="dataset"
+        :key="dataset.id"
+        :job="dataset"
+        :disabled="busy || !editable"
+        @busy="headerStatus.busy = $event"
+        @changed="headerStatus.invalidate()"
+      />
+      <template v-else-if="job && selectedMatches">
+        <div class="download-preview">
+          <div class="summary-grid">
+            <div class="card">
+              <small>待处理</small><strong>{{ job.queued }}</strong>
+            </div>
+            <div class="card">
+              <small>当前实例处理中</small><strong>{{ job.running }}</strong>
+            </div>
+            <div class="card">
+              <small>任务处理成功 / 失败</small
+              ><strong>{{ job.succeeded }} / {{ job.failed }}</strong>
+            </div>
+            <div class="card">
+              <small>任务状态</small
+              ><strong class="metric-state">{{ jobStates[job.state] || job.state }}</strong>
+            </div>
           </div>
-          <div class="card">
-            <small>当前实例处理中</small><strong>{{ job.running }}</strong>
-          </div>
-          <div class="card">
-            <small>任务处理成功 / 失败</small
-            ><strong>{{ job.succeeded }} / {{ job.failed }}</strong>
-          </div>
-          <div class="card">
-            <small>任务状态</small
-            ><strong class="metric-state">{{ jobStates[job.state] || job.state }}</strong>
-          </div>
+          <p v-if="job.delivery?.contract">
+            交付要求版本 {{ job.delivery.contract.version }} · 执行成功后仍需核对正式交付文件。
+          </p>
+          <RouterLink id="download-job-detail" class="text-link" :to="'/jobs/' + job.id"
+            >查看任务与交付要求 ↗</RouterLink
+          >
         </div>
-        <p v-if="job.delivery?.contract">
-          交付要求版本 {{ job.delivery.contract.version }} · 执行成功后仍需核对正式交付文件。
+        <p id="download-selection-status">
+          {{
+            queue?.selected_job_id && queue.selected_job_id !== selection
+              ? '点击启动后，当前实例将切换到所选任务。'
+              : job?.waiting_reason ||
+                (alreadyStarted
+                  ? '已启动，按当前资源条件领取视频。'
+                  : '选择任务后点击启动开始处理。')
+          }}
         </p>
-        <RouterLink id="download-job-detail" class="text-link" :to="'/jobs/' + job.id"
-          >查看任务与交付要求 ↗</RouterLink
-        >
-      </div>
-      <p id="download-selection-status">
-        {{
-          queue?.selected_job_id && queue.selected_job_id !== selection
-            ? '点击启动后，当前实例将切换到所选任务。'
-            : job?.waiting_reason ||
-              (alreadyStarted ? '已启动，按当前资源条件领取视频。' : '选择任务后点击启动开始处理。')
-        }}
-      </p>
-      <div class="actions">
-        <button
-          id="download-queue-start"
-          class="primary"
-          :disabled="!canStart"
-          @click="control('start')"
-        >
-          {{ busy ? '处理中…' : alreadyStarted ? '已启动' : '启动' }}</button
-        ><button
-          id="download-job-pause"
-          :disabled="!editable || busy || !queue || queue.paused"
-          @click="control('pause')"
-        >
-          暂停领取</button
-        ><button
-          id="download-job-stop"
-          class="danger"
-          :disabled="!editable || busy || !queue || queue.cleaning_temporary"
-          @click="stopping = true"
-        >
-          立即停止</button
-        ><RouterLink
-          class="text-link"
-          :to="{ path: '/settings', query: instanceQuery, hash: '#download' }"
-          >修改当前实例策略 ↗</RouterLink
-        >
-      </div>
-      <p id="download-queue-status">
-        {{
-          queue
-            ? (queue.online
-                ? queue.cleaning_temporary
-                  ? '正在停止并清理临时文件'
-                  : queue.paused
-                    ? '已暂停领取'
-                    : '允许领取任务'
-                : '实例离线') +
-              ' · 当前实例处理中视频 ' +
-              queue.running +
-              ' 个'
-            : '正在读取当前实例状态…'
-        }}
-      </p>
-      <p v-if="queue?.error" class="form-error">{{ queue.error }}</p>
+        <div class="actions">
+          <button
+            id="download-queue-start"
+            class="primary"
+            :disabled="!canStart"
+            @click="control('start')"
+          >
+            {{ busy ? '处理中…' : alreadyStarted ? '已启动' : '启动' }}</button
+          ><button
+            id="download-job-pause"
+            :disabled="!editable || busy || !queue || queue.paused"
+            @click="control('pause')"
+          >
+            暂停领取</button
+          ><button
+            id="download-job-stop"
+            class="danger"
+            :disabled="!editable || busy || !queue || queue.cleaning_temporary"
+            @click="stopping = true"
+          >
+            立即停止</button
+          ><RouterLink
+            class="text-link"
+            :to="{ path: '/settings', query: instanceQuery, hash: '#download' }"
+            >修改当前实例策略 ↗</RouterLink
+          >
+        </div>
+        <p id="download-queue-status">
+          {{
+            queue
+              ? (queue.online
+                  ? queue.cleaning_temporary
+                    ? '正在停止并清理临时文件'
+                    : queue.paused
+                      ? '已暂停领取'
+                      : '允许领取任务'
+                  : '实例离线') +
+                ' · 当前实例处理中视频 ' +
+                queue.running +
+                ' 个'
+              : '正在读取当前实例状态…'
+          }}
+        </p>
+        <p v-if="queue?.error" class="form-error">{{ queue.error }}</p>
+      </template>
     </section>
-    <DeliverySpeedPanel v-if="ready" :key="instances.epoch" />
-    <p v-if="status.error.value" class="form-error" role="alert">
-      执行容量读取失败：{{ status.error.value }} <button @click="refresh()">重试</button>
-    </p>
-    <CapacityPanel
-      v-if="status.data.value"
-      :key="instances.epoch"
-      :status="status.data.value"
-      :received-at="status.lastSuccessAt.value"
+    <SystemNotice v-if="selectedMatches" />
+    <WorkbenchSpeeds
+      v-if="selectedSource"
+      :key="'speeds:' + instances.epoch + ':' + selectedSource"
+      :status="queue"
+      :received-at="headerStatus.receivedAt"
+      :live="headerStatus.liveData"
+      :live-received-at="headerStatus.liveReceivedAt"
+      :live-error="headerStatus.liveError"
     />
-    <ProcessPanel
-      :key="'processes-' + instances.epoch"
-      :snapshot="live.data.value"
-      :received-at="live.lastSuccessAt.value"
-      :error="live.error.value"
+    <DeliverySpeedPanel
+      v-if="selectedSource"
+      :key="'history:' + instances.epoch + ':' + selectedSource"
+      :source="selectedSource"
     />
+    <template v-if="selectedMatches">
+      <p v-if="status.error.value" class="form-error" role="alert">
+        执行容量读取失败：{{ status.error.value }} <button @click="refreshCapacity()">重试</button>
+      </p>
+      <CapacityPanel
+        v-if="status.data.value"
+        :key="instances.epoch"
+        :status="status.data.value"
+        :received-at="status.lastSuccessAt.value"
+      />
+      <ProcessPanel
+        :key="'processes-' + instances.epoch"
+        :snapshot="headerStatus.liveData"
+        :received-at="headerStatus.liveReceivedAt"
+        :error="headerStatus.liveError"
+      />
+    </template>
     <WorkspaceDialog
       v-if="stopping"
       :open="true"

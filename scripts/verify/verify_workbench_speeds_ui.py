@@ -3,6 +3,7 @@ from copy import deepcopy
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import threading
@@ -31,7 +32,7 @@ def main():
         server = make_server('127.0.0.1', 0, app, threaded=True, request_handler=QuietHandler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         base = f'http://127.0.0.1:{server.server_port}'
-        state = {'mode': 'normal'}
+        state = {'mode': 'normal', 'source': 'youtube'}
         errors, writes = [], []
         try:
             with sync_playwright() as pw:
@@ -62,16 +63,39 @@ def main():
                         id=identity + '-session', started_at='2026-11-14T00:00:00+00:00', elapsed_seconds=1000,
                         file_bytes_exact='1000000000', test_file_bytes_exact='1000000000', downloaded_file_bytes_exact='2000000000',
                         file_count=10, output_mbps=16 if identity == 'alpha' else 48)
-                    route.fulfill(json=dict(selected_job_id=None, job=None, online=state['mode'] != 'offline',
+                    job = dict(id=identity + '-job', name='速度图测试任务', customer='测试客户',
+                               queued=1, running=len(active), succeeded=0, failed=0, state='queued')
+                    if state['source'] == 'huggingface':
+                        preview = 'job_id=fixture-hf' in route.request.url
+                        paused = state['mode'] == 'paused'
+                        if paused and not preview:
+                            route.fulfill(json=dict(selected_job_id=None, job=None, online=True,
+                                                    paused=True, running=0, queued=0, error='', session=None))
+                            return
+                        dataset = dict(id='fixture-hf', task_type='huggingface', customer='测试客户',
+                                       name='数据集速度图', source='fixture/bucket', state='transferring',
+                                       storage_mode='test', instances=['alpha', 'beta'],
+                                       total=0, busy=0, completed=0, failed=0, completed_bytes=0, paused=int(paused))
+                        dataset_metrics = dict(download_bps=None, output_mbps=None) if paused else dict(
+                            download_bps=12_000_000, output_mbps=24, session_bytes_exact='1200000000')
+                        lock = None if paused else dict(job_id=dataset['id'], reason='active')
+                        route.fulfill(json=dict(selected_job_id=None, job=None, dataset=dataset,
+                                                selection_lock=lock, dataset_metrics=dataset_metrics, online=True,
+                                                paused=True, running=0, queued=0, error='', session=None))
+                        return
+                    route.fulfill(json=dict(selected_job_id=job['id'], job=job, online=state['mode'] != 'offline',
                         paused=False, running=len(active), queued=0, active_tasks=active, error='', session=session))
 
                 def delivery_speed(route):
+                    assert 'source=' + state['source'] in route.request.url
                     identity = route.request.headers.get('x-instance-id')
                     end = int(time.time() // 600) * 600
                     start = end - 86400
                     points = [dict(start_at=begin, end_at=begin + 600, file_bytes_exact='0',
                                    file_count=0, mbps=0, partial=False) for begin in range(start, end, 600)]
-                    if identity == 'alpha':
+                    if state['source'] == 'huggingface' and identity == 'beta':
+                        points[-1].update(file_bytes_exact='900000000', file_count=2, mbps=12)
+                    elif identity == 'alpha':
                         points[-1].update(file_bytes_exact='1800000000', file_count=4, mbps=24)
                     route.fulfill(json=dict(start_at=start, end_at=end, interval_seconds=600, points=points))
 
@@ -96,7 +120,7 @@ def main():
 
                 page.route('**/api/jobs/workbench*', status)
                 page.route('**/api/workbench/live', live)
-                page.route('**/api/workbench/delivery-speed', delivery_speed)
+                page.route('**/api/workbench/delivery-speed?source=*', delivery_speed)
                 page.goto(base + '/workbench?instance_id=alpha')
                 expect(page.get_by_role('heading', name='近 24 小时平均交付速度')).to_be_visible()
                 expect(page.locator('.delivery-column')).to_have_count(144)
@@ -110,9 +134,23 @@ def main():
                 expect(produced).to_have_text('2.00')
                 expect(panel).to_contain_text('160.00 Mbps')
                 expect(panel).to_contain_text('16.00 Mbps')
-                assert panel.bounding_box()['y'] < page.locator('.download-console').bounding_box()['y']
+                assert panel.bounding_box()['y'] > page.locator('.download-console').bounding_box()['y']
                 page.screenshot(path=str(output / 'speeds-1440.png'), full_page=True)
-                page.get_by_label('当前实例', exact=True).select_option('beta')
+                nav = page.get_by_role('navigation', name='主导航')
+                header_task = page.locator('#header-task')
+                header_download = page.locator('#header-download')
+                header_output = page.locator('#header-output')
+                power = page.locator('#header-power')
+                for target in ('任务中心', '下载工作台'):
+                    nav.get_by_role('link', name=target, exact=True).click()
+                    expect(page.get_by_role('heading', name=target, exact=True)).to_be_visible()
+                    expect(header_task).to_have_text('速度图测试任务')
+                    expect(header_download).to_have_text('20.00 MB/s')
+                    expect(header_output).to_have_text('2.00 MB/s')
+                    expect(power).to_have_attribute('aria-checked', 'true')
+                    expect(page.locator('#header-cooling')).to_be_visible()
+                    expect(page.locator('.buffer-meter')).to_be_visible()
+                page.locator('#header-instance').select_option('beta')
                 expect(page.get_by_text('近 24 小时暂无交付。')).to_be_visible()
                 expect(download).to_have_text('3.00')
                 expect(produced).to_have_text('6.00')
@@ -138,6 +176,35 @@ def main():
                     page.set_viewport_size({'width': width, 'height': 844})
                     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), width
                     page.screenshot(path=str(output / f'speeds-{width}.png'), full_page=True)
+                state['source'] = 'huggingface'
+                page.reload()
+                expect(page.get_by_role('heading', name='数据集处理进度')).to_be_visible()
+                chart = page.locator('section').filter(
+                    has=page.get_by_role('heading', name='近 24 小时平均交付速度', exact=True))
+                expect(chart).to_contain_text('beta · Hugging Face')
+                expect(page.locator('.delivery-column').last).to_have_attribute(
+                    'title', re.compile('12 Mbps.*2 个文件'))
+                expect(panel).to_be_visible()
+                expect(download).to_have_text('12.00')
+                expect(produced).to_have_text('3.00')
+                expect(panel).to_contain_text('本会话已产出 1.200000 GB')
+                page.set_viewport_size({'width': 1440, 'height': 1050})
+                for target in ('任务中心', '下载工作台'):
+                    nav.get_by_role('link', name=target, exact=True).click()
+                    expect(page.get_by_role('heading', name=target, exact=True)).to_be_visible()
+                    expect(header_task).to_have_text('数据集速度图')
+                    expect(header_download).to_have_text('12.00 MB/s')
+                    expect(header_output).to_have_text('3.00 MB/s')
+                    expect(power).to_have_attribute('aria-checked', 'true')
+                    expect(page.locator('#header-cooling')).to_have_count(0)
+                    expect(page.locator('.buffer-meter')).to_have_count(0)
+                nav.get_by_role('link', name='任务中心', exact=True).click()
+                update_mode('paused')
+                expect(power).to_have_attribute('aria-checked', 'false')
+                expect(power).to_be_enabled()
+                expect(header_task).to_have_text('数据集速度图')
+                nav.get_by_role('link', name='下载工作台', exact=True).click()
+                expect(page.locator('#download-job')).to_have_value('fixture-hf')
                 assert not errors, errors
                 assert not writes, writes
                 browser.close()

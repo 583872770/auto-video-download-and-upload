@@ -185,7 +185,7 @@ def storage_config(db, artifact):
     """Resolve the immutable destination used to publish this particular file."""
     raw = db.execute(select(contracts.c.spec).where(contracts.c.job_id == artifact['job_id'],
         contracts.c.version == artifact['contract_version'])).scalar_one()
-    return {**json.loads(raw)['storage'], '_task_storage': True}
+    return {**json.loads(raw)['storage'], 'storage_mode': artifact['storage'], '_task_storage': True}
 
 
 def describe(db, jobs):

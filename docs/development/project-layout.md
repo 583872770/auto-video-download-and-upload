@@ -35,6 +35,14 @@
 
 根目录 `app.py` 是有效入口，业务包名为 `webapp`，不再使用根目录 `app/` 包。容器内的 `/app` 是安装路径，与已移除的本地 `app/` 残留目录不同。
 
+## 下载来源与保存方式
+
+- 在 `webapp/task_sources.py` 登记来源的任务查询、详情定位和交付回执。在 `frontend/src/features/jobs/taskSourceUi.ts` 登记表单与详情组件，共用 `/jobs/<id>` 路由和详情布局。
+- `GET /api/jobs/catalog` 返回任务目录，`GET /api/jobs/<id>` 返回带 `task_type` 的完整任务详情。工作台的 `GET /api/workbench/delivery-speed?source=<来源>` 按来源和实例查询交付速度。
+- 数据集的清单读取、传输、目标发布和计量位于 `webapp/datasets/`。数据集专用的创建、源桶检查、文件清单和控制接口位于 `webapp/routes/datasets.py`。
+- 保存配置由 `webapp/task_storage.py` 校验。视频产物按保存方式派发已核验的本地文件，数据集则由目标发布函数处理分段流及回退。测试处理按来源核验实际内容后结算。
+- 来源执行器用共享 MySQL 租约保护认领和幂等结算，按实际执行实例登记回执。工作台按所选实例显示实时下载、当前会话平均产出和近 24 小时平均交付速度。实时速度从 Redis 读取短期采样，产出由成功结算的字节数计算。
+
 ## 本地目录与清理范围
 
 | 路径 | 用途与处理方式 |

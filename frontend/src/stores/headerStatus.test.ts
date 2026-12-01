@@ -4,6 +4,7 @@ import { api } from '../api';
 import { useInstances } from './instances';
 import { useHeaderStatus, type HeaderStatus } from './headerStatus';
 import type { InstanceInfo } from '../api/types';
+import type { LiveWorkbench } from '../features/workbench/contracts';
 
 vi.mock('../api', () => ({ api: { request: vi.fn() } }));
 vi.mock('../bootstrap', () => ({ bootstrap: () => ({ fleetEnabled: true, role: 'admin' }) }));
@@ -16,6 +17,7 @@ function snapshot(overrides: Partial<HeaderStatus> = {}): HeaderStatus {
     online: true,
     running: 1,
     queued: 3,
+    active_tasks: [],
     job: { id: 'job-a', name: 'A', queued: 3, running: 1, archived: false, deleted: false },
     error: '',
     session: { output_mbps: 19.2 },
@@ -23,6 +25,17 @@ function snapshot(overrides: Partial<HeaderStatus> = {}): HeaderStatus {
     account_summary: { sample_time: time, accounts: [] },
     ...overrides,
   } as HeaderStatus;
+}
+function liveSnapshot(speed = 38600000): LiveWorkbench {
+  return {
+    time,
+    paused: false,
+    rows: [],
+    counts: { downloading: 1, pending_transfer: 0, pending_start: 0, disk_wait: 0, idle: 0 },
+    disk_waiting: { download: 1, processing: 0 },
+    queue: { processing: 0, retry: 0, ready: 0 },
+    transfer_summary: { time, transferring: 1, measured: speed ? 1 : 0, speed },
+  };
 }
 beforeEach(() => {
   setActivePinia(createPinia());
@@ -38,10 +51,55 @@ beforeEach(() => {
   instances.select('alpha');
 });
 describe('shared header execution state', () => {
+  it('uses the current dataset selection for the switch and resumes a paused dataset', async () => {
+    location.pathname = '/workbench';
+    const store = useHeaderStatus();
+    const dataset = { id: 'dataset-a', name: 'Dataset', paused: 0, state: 'draft' } as NonNullable<
+      HeaderStatus['dataset']
+    >;
+    request.mockResolvedValueOnce(snapshot({ dataset, job: null }));
+    await store.refresh();
+    expect(store.canStart).toBe(true);
+    expect(store.canStop).toBe(false);
+    request
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce(
+        snapshot({ dataset: { ...dataset, state: 'transferring' }, job: null }),
+      );
+    await store.control('start');
+    expect(store.enabled).toBe(true);
+    request
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce(
+        snapshot({ dataset: { ...dataset, state: 'transferring', paused: 1 }, job: null }),
+      );
+    await store.control('pause');
+    location.pathname = '/jobs';
+    request.mockResolvedValueOnce(
+      snapshot({ dataset: { ...dataset, state: 'transferring', paused: 1 }, job: null }),
+    );
+    await store.refresh();
+    expect(store.selection).toBe(dataset.id);
+    expect(request.mock.lastCall?.[0]).toBe('/api/jobs/workbench?summary=1&job_id=dataset-a');
+    request
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce(
+        snapshot({ dataset: { ...dataset, state: 'transferring' }, job: null }),
+      );
+    await store.control('start');
+    expect(request.mock.calls.filter(([, options]) => options?.method === 'POST')).toEqual(
+      ['start', 'pause', 'resume'].map((action) => [
+        '/api/jobs/datasets/dataset-a/control',
+        { method: 'POST', body: { action } },
+      ]),
+    );
+  });
   it('shows selected-instance rates in MB/s and pauses via the existing workbench API', async () => {
     request.mockResolvedValueOnce(snapshot());
     const store = useHeaderStatus();
     await store.refresh();
+    request.mockResolvedValueOnce(liveSnapshot());
+    await store.refreshLive();
     expect(store.enabled).toBe(true);
     expect(store.download).toBe(38.6);
     expect(store.output).toBe(2.4);
@@ -58,6 +116,40 @@ describe('shared header execution state', () => {
     expect(store.enabled).toBe(false);
     expect(store.label).toBe('收尾中');
   });
+  it('uses dataset metrics from the selected instance and clears them on an instance switch', async () => {
+    location.pathname = '/workbench';
+    const store = useHeaderStatus();
+    const dataset = {
+      id: 'dataset-a',
+      state: 'scanning',
+      completed_bytes: 0,
+      transfer_started_at: null,
+      finished_at: null,
+    } as NonNullable<HeaderStatus['dataset']>;
+    request.mockResolvedValueOnce(snapshot({ dataset, job: null }));
+    await store.refresh();
+    expect(store.download).toBeNull();
+    expect(store.output).toBeNull();
+    request.mockResolvedValueOnce(
+      snapshot({
+        job: null,
+        dataset,
+        dataset_metrics: { download_bps: 2000000, output_mbps: 3.2 },
+      }),
+    );
+    await store.refresh();
+    expect(store.download).toBe(2);
+    expect(store.output).toBe(0.4);
+    request.mockResolvedValueOnce(
+      snapshot({ job: null, dataset, dataset_metrics: { download_bps: 0, output_mbps: 0 } }),
+    );
+    useInstances().select('beta');
+    expect(store.download).toBeNull();
+    expect(store.output).toBeNull();
+    await vi.waitFor(() => expect(store.selection).toBe(dataset.id));
+    expect(store.download).toBe(0);
+    expect(store.output).toBe(0);
+  });
   it('selecting a task only previews it; empty, offline and stale states cannot start', async () => {
     const store = useHeaderStatus();
     request.mockResolvedValue(snapshot({ selected_job_id: null, job: null, paused: true }));
@@ -69,14 +161,12 @@ describe('shared header execution state', () => {
     request.mockResolvedValue(
       snapshot({ selected_job_id: 'job-a', job: { ...snapshot().job!, id: 'job-b' } }),
     );
-    store.choose('job-b');
-    await store.refresh();
+    await store.choose('job-b');
     expect(store.enabled).toBe(false);
     expect(store.canStart).toBe(true);
     expect(request.mock.calls.every(([, options]) => options?.method !== 'POST')).toBe(true);
     store.now = time + 31;
     expect(store.canStart).toBe(false);
-    expect(store.download).toBe(38.6);
     request.mockResolvedValue(snapshot({ online: false }));
     await store.refresh();
     expect(store.canPause).toBe(false);
@@ -102,11 +192,11 @@ describe('shared header execution state', () => {
       }),
     );
     useInstances().select('beta');
-    await vi.waitFor(() => expect(store.download).toBe(0));
+    await vi.waitFor(() => expect(store.data?.job).toBeNull());
     old(snapshot());
     await pending;
     expect(store.selection).toBe('');
-    expect(store.download).toBe(0);
+    expect(store.download).toBeNull();
     expect(store.enabled).toBe(false);
   });
   it('uses account-state rules for cooldowns, excludes aliases and expires old samples', async () => {
@@ -137,13 +227,15 @@ describe('shared header execution state', () => {
     );
     const store = useHeaderStatus();
     await store.refresh();
+    request.mockResolvedValueOnce(liveSnapshot());
+    await store.refreshLive();
     expect(store.cooling).toBe(1);
     store.now = time + 21;
     expect(store.cooling).toBe(1);
     request.mockRejectedValueOnce(new Error('读取超时'));
     await store.refresh();
     expect(store.label).toBe('已启动');
-    expect(store.download).toBe(38.6);
+    expect(store.download).toBeNull();
     expect(store.output).toBe(2.4);
     expect(store.canPause).toBe(false);
     store.now = time + 91;
@@ -154,11 +246,10 @@ describe('shared header execution state', () => {
   });
 
   it('shows zero while a transfer has no measured sample yet', async () => {
-    request.mockResolvedValueOnce(
-      snapshot({ transfer_summary: { time, transferring: 2, measured: 0, speed: 0 } }),
-    );
+    request.mockResolvedValueOnce(snapshot()).mockResolvedValueOnce(liveSnapshot(0));
     const store = useHeaderStatus();
     await store.refresh();
+    await store.refreshLive();
     expect(store.download).toBe(0);
   });
 
@@ -171,6 +262,6 @@ describe('shared header execution state', () => {
     const store = useHeaderStatus();
     await store.refresh();
     expect(store.fresh).toBe(true);
-    expect(store.download).toBe(38.6);
+    expect(store.download).toBeNull();
   });
 });

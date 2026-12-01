@@ -4,9 +4,10 @@ import { api } from '../../api';
 import { usePolling } from '../../composables/polling';
 import { useResource } from '../../composables/resource';
 import { useInstances } from '../../stores/instances';
-import { formatGB } from '../jobs/contracts';
+import { formatGB, taskSources, type CustomerTask } from '../jobs/contracts';
 import type { DeliverySpeed } from './contracts';
 
+const props = defineProps<{ source: CustomerTask['task_type'] }>();
 const instances = useInstances();
 const history = useResource<DeliverySpeed>();
 const data = history.data;
@@ -35,8 +36,13 @@ function span(point: DeliverySpeed['points'][number]) {
 
 function load(signal?: AbortSignal) {
   const scope = instances.scope();
+  const source = props.source;
   return history.load(
-    (signal) => api.request<DeliverySpeed>('/api/workbench/delivery-speed', { scope, signal }),
+    (signal) =>
+      api.request<DeliverySpeed>('/api/workbench/delivery-speed?source=' + source, {
+        scope,
+        signal,
+      }),
     signal,
   );
 }
@@ -47,7 +53,10 @@ usePolling(ref(true), load, 30000);
 <template>
   <section class="card">
     <h2>近 24 小时平均交付速度</h2>
-    <p class="muted">每 10 分钟合计正式与测试交付，计算平均速度（Mbps）。不足 10 分钟按实际时长计算。</p>
+    <p class="muted">
+      {{ instances.name }} · {{ taskSources[source] }}。每 10
+      分钟合计正式与测试交付，按实际时长计算平均速度（Mbps）。
+    </p>
     <p v-if="history.error.value" class="form-error" role="alert">
       交付速度读取失败：{{ history.error.value }} <button @click="load()">重试</button>
     </p>

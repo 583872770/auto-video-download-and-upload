@@ -35,6 +35,11 @@ TABLE_COMMENTS = {
     'job_imports': '任务导入记录表',
     'job_removed': '已移除任务恢复信息表',
     'job_events': '客户任务操作事件表',
+    'dataset_jobs': '数据集交付任务、目标与汇总表',
+    'dataset_job_profiles': '数据集客户任务资料表',
+    'dataset_instances': '数据集任务与执行实例关联表',
+    'dataset_objects': '数据集对象清单、执行租约及交付结果表',
+    'dataset_delivery_receipts': '数据集正式交付及测试核验回执表',
     'workers': '实例工作进程心跳表',
     'download_instances': '下载实例注册与运行状态表',
     'imports': '批量导入作业表',
@@ -58,6 +63,15 @@ TABLE_COMMENTS = {
 }
 
 COMMON_COLUMN_COMMENTS = {
+    'dataset_jobs': {'source': 'Hugging Face 源桶', 'region': 'TOS 地域', 'bucket': 'TOS 目标桶',
+                     'prefix': '目标对象键前缀', 'cursor': '已提交分页的后续地址',
+                     'scan_owner': '清单扫描租约标识', 'scan_until': '清单扫描租约到期时间戳',
+                     'total': '已登记文件数', 'total_bytes': '已登记文件字节数',
+                     'completed': '已核验交付文件数', 'completed_bytes': '已核验交付字节数',
+                     'busy': '已领取对象数，包含等待回收的租约', 'failed': '最终失败文件数'},
+    'dataset_objects': {'path_hash': '对象路径的 SHA-256 去重键', 'path': '源对象原始路径',
+                        'content_hash': '清单记录的 Xet 内容标识', 'content_type': '对象 MIME 类型',
+                        'owner': '当前文件执行租约标识'},
     'id': '记录唯一标识', 'seq': '全局递增序号', 'key': '业务键', 'scope': '作用域',
     'status': '当前状态', 'state': '当前状态或状态快照', 'action': '任务动作类型',
     'created_at': '创建时间', 'updated_at': '最后更新时间', 'started_at': '开始时间',
@@ -110,6 +124,18 @@ COMMON_COLUMN_COMMENTS = {
 # Ambiguous fields get a table-specific explanation where the common label is
 # too broad for an operator reading the schema in DataGrip.
 COLUMN_COMMENTS = {
+    'dataset_delivery_receipts': {'object_seq': '成功结算对象的全局序号',
+                                  'completed_at': '成功结算时间戳',
+                                  'instance_id': '实际执行交付或测试核验的实例'},
+    'dataset_jobs': {'source': 'Hugging Face 源桶', 'region': 'TOS 地域', 'bucket': 'TOS 目标桶',
+                     'prefix': '目标对象键前缀', 'cursor': '已提交分页的后续地址',
+                     'scan_owner': '清单扫描租约标识', 'scan_until': '清单扫描租约到期时间戳',
+                     'total': '已登记文件数', 'total_bytes': '已登记文件字节数',
+                     'completed': '已核验交付文件数', 'completed_bytes': '已核验交付字节数',
+                     'busy': '已领取对象数，包含等待回收的租约', 'failed': '最终失败文件数'},
+    'dataset_objects': {'path_hash': '对象路径的 SHA-256 去重键', 'path': '源对象原始路径',
+                        'content_hash': '清单记录的 Xet 内容标识', 'content_type': '对象 MIME 类型',
+                        'owner': '当前文件执行租约标识'},
     'tasks': {'payload': '任务输入及执行配置 JSON', 'result': '任务最终结果 JSON', 'progress': '实时/最近持久化进度 JSON',
               'logs_pruned': '是否已清理过期执行日志',
               'action': '操作类型（download、import 等）', 'status': '队列状态', 'seq': '任务队列顺序号'},
@@ -144,7 +170,7 @@ COLUMN_COMMENTS = {
 
 def apply_schema_comments(metadata):
     """Attach comments to every declared table and column."""
-    missing_tables = set(metadata.tables) - set(TABLE_COMMENTS)
+    missing_tables = {table.name for table in metadata.tables.values()} - set(TABLE_COMMENTS)
     if missing_tables:
         raise RuntimeError('缺少数据库表注释：' + ','.join(sorted(missing_tables)))
     for table in metadata.tables.values():

@@ -25,7 +25,8 @@ def render():
     for key, spec in SETTINGS.items():
         if spec.scope == 'task':
             lines.append(f'  {key}: ' + {str: 'string', int: 'number', bool: 'boolean'}[spec.value_type] + ';')
-    lines += ['  oss_access_key_secret_configured?: boolean;', '  oss_security_token_configured?: boolean;', '}',
+    lines += [f'  {key}_configured?: boolean;' for key, spec in SETTINGS.items() if spec.scope == 'task' and spec.secret]
+    lines += ['}',
               'export const defaultTaskStorage: TaskStorage = ' + json.dumps({key: spec.default_value() for key, spec in SETTINGS.items() if spec.scope == 'task'}, ensure_ascii=False, indent=2) + ';',
               'export const constraints: Partial<Record<ConfigKey, readonly [number, number]>> = ' +
               json.dumps({key: spec.limits for key, spec in SETTINGS.items() if spec.limits and spec.scope != 'task'}, indent=2) + ';',

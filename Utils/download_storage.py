@@ -6,11 +6,10 @@ import uuid
 
 
 def storage_mode(config):
+    from webapp.task_storage import STORAGE_MODES
     mode = config.get('storage_mode', 'local')
-    if mode == 'cloud':
-        raise ValueError('指定网盘保存暂未开发，请选择指定目录、阿里云 OSS 或测试模式。')
-    if mode not in ('local', 'test', 'oss'):
-        raise ValueError('请选择有效的视频保存方式。')
+    if mode not in STORAGE_MODES:
+        raise ValueError('请选择有效的文件保存方式。')
     return mode
 
 

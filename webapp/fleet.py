@@ -364,6 +364,8 @@ class Fleet:
                     raise ValueError('不支持的实例操作。')
                 values.update(paused=int(action != 'resume'), stop_requested=int(action == 'stop'))
                 if action == 'resume':
+                    from webapp.source_admission import require_dataset_idle
+                    require_dataset_idle(db, self.store, [identity])
                     if self.store.pending_stop_cleanup(db, identity):
                         from werkzeug.exceptions import Conflict
                         raise Conflict('正在清理停止任务的临时文件，请稍后启动实例。')

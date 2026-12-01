@@ -74,7 +74,7 @@ export function validateDelivery(spec: DeliverySpec): string {
   )
     return '任务子目录必须为相对路径，不能包含 . 或 ..。';
   if (!spec.storage.path.trim()) return '请填写本任务的素材根目录。';
-  if (!['local', 'oss', 'test'].includes(spec.storage.storage_mode))
+  if (!['local', 'oss', 'tos', 'test'].includes(spec.storage.storage_mode))
     return '请选择有效的文件保存方式。';
   if (!spec.outputs.length || spec.outputs.some((kind) => !(kind in outputLabels)))
     return '请至少选择一种有效交付内容。';

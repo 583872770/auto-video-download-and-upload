@@ -1,0 +1,429 @@
+from concurrent.futures import ThreadPoolExecutor
+import os
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+from sqlalchemy import select
+
+from tests import test_fleet, test_mysql, test_scale
+from webapp.database import dataset_delivery_receipts, dataset_jobs, dataset_objects
+from webapp.datasets.io import TransferError, source_page
+from webapp.datasets.stream import RangeUnavailable, read_range
+from webapp.datasets.transfer import LeaseLost, claim, run_one, save_page, settle, worker_capacity
+
+
+def object_row(job, number, size=100):
+    return dict(job_id=job, path=f'data/{number}.tar', path_hash=f'{number:064x}',
+                content_hash='a' * 64, size=size)
+
+
+TOS = dict(storage_mode='tos', tos_region='cn-beijing', tos_bucket='customer-bucket',
+           tos_prefix='delivery', tos_access_key_id='private-access', tos_access_key_secret='private-secret')
+
+
+class DatasetPageTests(unittest.TestCase):
+    setUp = test_scale.ScaleTests.setUp
+
+    def test_catalog_lists_both_types_and_workbench_switch_waits_for_active_files(self):
+        from webapp.jobs import Jobs
+
+        jobs = Jobs(self.store)
+        youtube = jobs.create(dict(customer='共同客户', name='视频', urls='npNnbj46_ik'), {}, self.root)['id']
+        with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
+            response = self.client.post('/api/jobs/datasets', json=dict(source='nvidia/fixture',
+                customer='共同客户', name='数据集', storage={'storage_mode': 'test'}, instances=['local']),
+                headers=self.headers)
+        self.assertEqual(response.status_code, 201, response.json)
+        dataset = response.json['id']
+        rows = self.client.get('/api/jobs/catalog', query_string={'q': '共同客户'}).json['items']
+        self.assertEqual([(row['id'], row['task_type']) for row in rows],
+                         [(dataset, 'huggingface'), (youtube, 'youtube')])
+        for identity, source in ((dataset, 'huggingface'), (youtube, 'youtube')):
+            self.assertEqual(self.client.get(f'/api/jobs/{identity}').json['task_type'], source)
+        self.assertEqual(self.client.get('/api/jobs/' + 'a' * 32).status_code, 404)
+        preview = self.client.get('/api/jobs/workbench', query_string={'job_id': dataset, 'summary': '1'})
+        self.assertEqual(preview.json['dataset']['id'], dataset)
+        self.assertIsNone(claim(self.store, dataset))
+
+        def action(name):
+            return self.client.post(f'/api/jobs/datasets/{dataset}/control', json={'action': name}, headers=self.headers)
+
+        def summary(preview):
+            return self.client.get('/api/jobs/workbench', query_string={'job_id': preview, 'summary': '1'}).json
+
+        jobs.control(youtube, 'start', {}, {'resume_system': True})
+        self.assertEqual(summary(dataset)['selection_lock'], {'job_id': youtube, 'reason': 'active'})
+        self.assertEqual(action('start').status_code, 409)
+        jobs.control(youtube, 'pause', {}, {})
+        self.assertEqual(action('start').status_code, 200)
+        self.assertEqual(summary(youtube)['selection_lock'], {'job_id': dataset, 'reason': 'active'})
+        scan, _, owner = claim(self.store, dataset)
+        self.assertEqual(action('pause').status_code, 200)
+        self.assertEqual(summary(youtube)['selection_lock'], {'job_id': dataset, 'reason': 'draining'})
+        self.assertEqual(action('resume').status_code, 200)
+        save_page(self.store, scan, owner, [object_row(dataset, 1)], None)
+        item = claim(self.store, dataset)
+        self.assertEqual(action('pause').status_code, 200)
+        from werkzeug.exceptions import Conflict
+        with self.assertRaises(Conflict):
+            jobs.control(youtube, 'start', {}, {'resume_system': True})
+        self.assertEqual(summary(youtube)['selection_lock'], {'job_id': dataset, 'reason': 'draining'})
+        settle(self.store, *item)
+        self.assertIsNone(summary(youtube)['selection_lock'])
+        jobs.control(youtube, 'start', {}, {'resume_system': True})
+
+    def test_http_configuration_encrypted_then_explicitly_started(self):
+        data = dict(source='https://huggingface.co/buckets/nvidia/human-1m-100k-oss',
+                    customer='测试客户', name='数据集交付',
+                    storage=TOS, instances=['local'], parallel=32)
+        url = '/api/jobs/datasets'
+        with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
+            rejected = self.client.post(url, json={**data, 'instances': ['forged']}, headers=self.headers)
+            self.assertEqual(rejected.status_code, 400)
+            created = self.client.post(url, json=data, headers=self.headers)
+        self.assertEqual(created.status_code, 201, created.json)
+        identity = created.json['id']
+        catalog = '/api/jobs/catalog'
+        listing = self.client.get(catalog)
+        self.assertEqual(listing.json['items'][0]['state'], 'draft')
+        self.assertNotIn('private-', listing.text)
+        self.assertEqual(self.client.get(catalog, query_string={'q': '测试客户'}).json['items'][0]['id'], identity)
+        self.assertEqual(self.client.get(catalog, query_string={'q': '其他客户'}).json['items'], [])
+        self.assertEqual(self.client.get(f'/api/jobs/{identity}').json['customer'], data['customer'])
+        self.assertEqual(self.client.get(f'/api/jobs/{identity}').json['parallel'], 32)
+        self.assertEqual(self.client.get(f'{url}/instances').json['items'][0]['id'], 'local')
+        with self.store.connect() as db:
+            cipher = db.execute(select(dataset_jobs.c.secrets_ciphertext)).scalar_one()
+        self.assertNotIn('private-', cipher)
+        with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
+            edited = self.client.post(f'{url}/{identity}/control', json={
+                'action': 'configure', 'instances': ['local'], 'customer': '更新客户', 'name': '更新任务', 'parallel': 48,
+            }, headers=self.headers)
+            self.assertEqual(edited.status_code, 200, edited.json)
+            invalid = self.client.post(f'{url}/{identity}/control', json={
+                'action': 'configure', 'instances': ['local'], 'parallel': 2**31,
+            }, headers=self.headers)
+            self.assertEqual(invalid.status_code, 400, invalid.json)
+        edited_job = self.client.get(f'/api/jobs/{identity}').json
+        self.assertEqual((edited_job['customer'], edited_job['parallel']), ('更新客户', 48))
+        self.assertIsNone(claim(self.store, identity))
+        action = self.client.post(f'{url}/{identity}/control', json={'action': 'start'}, headers=self.headers)
+        self.assertEqual(action.status_code, 200, action.json)
+        scan, item, owner = claim(self.store, identity)
+        self.assertIsNone(item)
+        save_page(self.store, scan, owner, [object_row(identity, 1)], None)
+        claimed = claim(self.store, identity)
+        self.assertIsNotNone(claimed)
+        settle(self.store, *claimed)
+        result = self.client.get(f'/api/jobs/{identity}').json
+        self.assertEqual((result['state'], result['completed'], result['completed_bytes']), ('complete', 1, 100))
+        row = self.client.get(f'{url}/{identity}/objects?state=complete').json['items'][0]
+        self.assertEqual(row['path'], 'data/1.tar')
+
+    def test_pagination_rejects_off_origin_forwarding(self):
+        job = {'source': 'nvidia/human-1m-100k-oss', 'cursor': None, 'id': 'test', 'prefix': ''}
+        with patch('webapp.datasets.io.source_request', return_value=([], 'https://other.invalid/tree')):
+            with self.assertRaisesRegex(TransferError, '分页'):
+                source_page(job, 'fixture-token')
+
+    def test_task_storage_mode_processes_entire_manifest_without_cloud_upload(self):
+        data = dict(source='nvidia/fixture', customer='测试客户', name='测试处理',
+                    storage={'storage_mode': 'test'}, instances=['local'], parallel=4)
+        url = '/api/jobs/datasets'
+        with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
+            created = self.client.post(url, json=data, headers=self.headers)
+            self.assertEqual(created.status_code, 201, created.json)
+            identity = created.json['id']
+            job = self.client.get(f'/api/jobs/{identity}').json
+            self.assertEqual((job['storage_mode'], job['bucket'], job['state']), ('test', '', 'draft'))
+            path = f'{url}/{identity}/control'
+            self.assertEqual(self.client.post(path, json={'action': 'start'}, headers=self.headers).status_code, 200)
+            change = self.client.post(path, json={**data, 'action': 'configure', 'storage': TOS}, headers=self.headers)
+            self.assertEqual(change.status_code, 409)
+            with patch('webapp.datasets.io.tos_client') as tos, \
+                 patch('webapp.datasets.io.source_page', side_effect=[
+                    ([object_row(identity, 1, 2**20+1)], 'next'),
+                    ([object_row(identity, 2, 100)], None),
+                 ]), patch('webapp.datasets.stream.verify_source') as verify, \
+                 patch('webapp.datasets.transfer.DiskBudget') as disk:
+                settings = lambda: ({}, None)
+                run_one(self.store, settings, claim(self.store, identity))
+                run_one(self.store, settings, claim(self.store, identity))
+                run_one(self.store, settings, claim(self.store, identity))
+                run_one(self.store, settings, claim(self.store, identity))
+                self.assertEqual(verify.call_count, 2)
+                disk.assert_not_called()
+                tos.assert_not_called()
+        result = self.client.get(f'/api/jobs/{identity}').json
+        self.assertEqual((result['state'], result['total'], result['completed'], result['completed_bytes']),
+                         ('complete', 2, 2, 2**20 + 101))
+
+    def test_test_mode_falls_back_to_test_workspace_and_reclaims_it(self):
+        from webapp.datasets.transfer import verify_source
+
+        workspaces = []
+        def download(job, item, token, path, *, received=None):
+            path.write_bytes(b'data')
+            workspaces.append(path.parent)
+        with patch('webapp.datasets.stream.verify_source', side_effect=RangeUnavailable), \
+             patch('webapp.datasets.io.download', side_effect=download):
+            verify_source(self.store, lambda: ({'disk_min_free_gb': 0, 'disk_resume_free_gb': 0}, None),
+                          {}, {'size': 4}, '', lambda: None)
+        self.assertTrue(workspaces[0].is_relative_to(self.store.directory / 'test-downloads'))
+        self.assertFalse(workspaces[0].exists())
+
+    def test_local_dataset_publishes_into_the_selected_instance_directory(self):
+        key = {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}
+        target = self.root / 'dataset-output'
+        with patch.dict(os.environ, key):
+            response = self.client.post('/api/jobs/datasets', json=dict(source='nvidia/fixture',
+                customer='测试客户', name='本地保存', instances=['local'],
+                storage=dict(storage_mode='local', path=str(target), dir='customer')), headers=self.headers)
+            self.assertEqual(response.status_code, 201, response.json)
+            identity = response.json['id']
+            endpoint = '/api/jobs/datasets/' + identity
+            self.assertEqual(self.client.post(endpoint + '/control', json={'action': 'start'},
+                                              headers=self.headers).status_code, 200)
+            item = object_row(identity, 1, 4)
+            settings = lambda: ({'disk_min_free_gb': 0, 'disk_resume_free_gb': 0, 'min_free_gb': 0}, self.root)
+            with patch('webapp.datasets.io.source_page', return_value=([item], None)), \
+                 patch('webapp.datasets.destination.download', side_effect=lambda *args, **kwargs: args[-1].write_bytes(b'data')):
+                run_one(self.store, settings, claim(self.store, identity))
+                run_one(self.store, settings, claim(self.store, identity))
+            self.assertEqual((target / 'customer' / 'huggingface' / identity / item['path']).read_bytes(), b'data')
+            self.assertEqual(self.client.get(f'/api/jobs/{identity}').json['state'], 'complete')
+
+    def test_oss_dataset_streams_verified_bytes_without_staging(self):
+        from oss2.exceptions import NoSuchKey
+
+        key = {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}
+        storage = dict(storage_mode='oss', oss_endpoint='oss-cn-hangzhou.aliyuncs.com',
+                       oss_bucket='customer-bucket', oss_prefix='incoming', oss_access_key_id='fixture',
+                       oss_access_key_secret='fixture-secret')
+        with patch.dict(os.environ, key):
+            response = self.client.post('/api/jobs/datasets', json=dict(source='nvidia/fixture',
+                customer='测试客户', name='OSS 交付', instances=['local'], storage=storage), headers=self.headers)
+            self.assertEqual(response.status_code, 201, response.json)
+            identity = response.json['id']
+            endpoint = '/api/jobs/datasets/' + identity
+            self.assertEqual(self.client.post(endpoint + '/control', json={'action': 'start'},
+                                              headers=self.headers).status_code, 200)
+            item = dict(object_row(identity, 1, 4), content_type='application/octet-stream')
+            bucket = Mock()
+            bucket.head_object.side_effect = [NoSuchKey(404, {}, b'', {}), SimpleNamespace(content_length=4,
+                headers={'x-oss-meta-hf-xet-hash': item['content_hash']})]
+            settings = lambda: ({}, self.root)
+            with patch('webapp.datasets.io.source_page', return_value=([item], None)), \
+                 patch('webapp.datasets.stream.resolve', return_value='fixture-url'), \
+                 patch('webapp.datasets.stream.read_range', return_value=b'data'), \
+                 patch('Utils.oss_storage.OSSStorage', return_value=SimpleNamespace(bucket=bucket, prefix='incoming')), \
+                 patch('webapp.datasets.destination.download') as download:
+                run_one(self.store, settings, claim(self.store, identity))
+                run_one(self.store, settings, claim(self.store, identity))
+                download.assert_not_called()
+            self.assertEqual(bucket.put_object.call_args.args, ('incoming/data/1.tar', b'data'))
+            self.assertEqual(self.client.get(f'/api/jobs/{identity}').json['state'], 'complete')
+
+    def test_oss_multipart_aborts_on_incomplete_source_read(self):
+        from webapp.datasets.stream import upload_oss_parts
+
+        bucket = Mock()
+        bucket.init_multipart_upload.return_value.upload_id = 'fixture-upload'
+        bucket.upload_part.return_value = SimpleNamespace(etag='part-1', crc=123)
+        read = Mock(side_effect=[b'ab', TransferError('源文件分段内容不完整。')])
+        with self.assertRaisesRegex(TransferError, '不完整'):
+            upload_oss_parts(bucket, 'data/file', 4, 2, read, lambda: None, {})
+        bucket.complete_multipart_upload.assert_not_called()
+        bucket.abort_multipart_upload.assert_called_once_with('data/file', 'fixture-upload')
+
+    def test_range_read_checks_identity_and_exact_length(self):
+        source = Mock(status_code=206, headers={'ETag': '"fixture"', 'Content-Range': 'bytes 2-4/7'})
+        source.__enter__ = Mock(return_value=source)
+        source.__exit__ = Mock(return_value=False)
+        source.iter_content.return_value = iter([b'ab', b'c'])
+        guard = Mock()
+        item = {'content_hash': 'fixture', 'size': 7}
+        received = Mock()
+        with patch('webapp.datasets.stream.requests.get', return_value=source) as opened:
+            self.assertEqual(read_range('https://test.invalid/object', item, 2, 3, guard, received=received), b'abc')
+            self.assertEqual([call.args[0] for call in received.call_args_list], [2, 1])
+            self.assertEqual(opened.call_args.kwargs['headers']['Range'], 'bytes=2-4')
+            source.iter_content.return_value = iter([b'ab'])
+            with self.assertRaisesRegex(TransferError, '不完整'):
+                read_range('https://test.invalid/object', item, 2, 3, guard)
+            source.headers['ETag'] = 'changed'
+            with self.assertRaisesRegex(TransferError, '内容标识'):
+                read_range('https://test.invalid/object', item, 2, 3, guard)
+            source.status_code = 200
+            with self.assertRaises(RangeUnavailable):
+                read_range('https://test.invalid/object', item, 2, 3, guard)
+
+    def test_xet_download_reports_network_bytes_and_preserves_content_identity(self):
+        from webapp.datasets.io import download
+
+        path = self.root / 'dataset-tmp'
+        entry = object_row('fixture', 1, 4)
+        received = Mock()
+        with patch('huggingface_hub.HfApi.get_bucket_file_metadata', return_value=SimpleNamespace(
+                xet_file_data=SimpleNamespace(refresh_route='https://example.invalid/refresh'))), \
+             patch('huggingface_hub.utils._xet.get_xet_session') as open_session:
+            start = open_session.return_value.new_file_download_group
+            group = start.return_value.__enter__()
+
+            def transfer(file, destination):
+                self.assertEqual((file.hash, file.file_size, destination),
+                                 (entry['content_hash'], entry['size'], str(path.absolute())))
+                callback = start.call_args.kwargs['progress_callback']
+                for total in (0, 2, 2, 3):
+                    callback(SimpleNamespace(total_transfer_bytes_completed=total, total_bytes_completed=4))
+                path.write_bytes(b'data')
+
+            group.start_download_file.side_effect = transfer
+            download({'source': 'nvidia/fixture'}, entry, 'fixture-token', path, received=received)
+            self.assertEqual([call.args[0] for call in received.call_args_list], [2, 1])
+            self.assertNotIn('authorization', start.call_args.kwargs['custom_headers'])
+
+    def test_resource_admission_scales_and_bounds_transfer_memory(self):
+        gib = 2**30
+        self.assertEqual(worker_capacity({'cpu_cores': 4, 'memory_total': 12*gib, 'memory_available': 8*gib}), (34, 8))
+        self.assertEqual(worker_capacity({'cpu_cores': 24, 'memory_total': 32*gib, 'memory_available': 24*gib}), (102, 16))
+        self.assertEqual(worker_capacity({'cpu_cores': 12, 'memory_total': gib, 'memory_available': gib // 2}), (2, 2))
+
+
+class DatasetFleetTests(unittest.TestCase):
+    setUp = test_fleet.FleetTests.setUp
+    setup_fleet = test_fleet.FleetTests.setup_fleet
+
+    def test_header_reports_each_instance_session_and_discards_previous_session_after_resume(self):
+        from webapp.datasets.metrics import read_session
+        from webapp.fleet import database_time
+        from webapp.progress_cache import ProgressCache
+        from tests.test_progress_cache import MemoryRedis
+
+        cache = ProgressCache(self.manager.db.url, client=MemoryRedis())
+        self.manager.progress_cache = cache
+        with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
+            response = self.client.post('/api/jobs/datasets', json=dict(source='nvidia/fixture',
+                customer='Fixture', name='Dataset rates', storage={'storage_mode': 'test'},
+                instances=['alpha', 'beta']), headers=self.headers)
+        self.assertEqual(response.status_code, 201, response.json)
+        job = response.json['id']
+        endpoint = f'/api/jobs/datasets/{job}/control'
+
+        def control(action):
+            result = self.client.post(endpoint, json={'action': action}, headers=self.headers)
+            self.assertEqual(result.status_code, 200, result.json)
+
+        def readings(instance, *, preview=False):
+            query = {'summary': '1', **({'job_id': job} if preview else {})}
+            response = self.client.get('/api/jobs/workbench', query_string=query,
+                                       headers={'X-Instance-ID': instance})
+            self.assertEqual(response.status_code, 200, response.json)
+            self.assertEqual(response.json['dataset']['id'], job)
+            return response.json['dataset_metrics']
+
+        control('start')
+        scan, _, owner = claim(self.a, job)
+        save_page(self.a, scan, owner, [object_row(job, n, n * 1_000_000) for n in range(1, 6)], None)
+        settle(self.a, *claim(self.a, job))
+        settle(self.b, *claim(self.b, job))
+        old = claim(self.a, job)
+        cache.publish_dataset_speed('alpha', 8_000_000)
+        cache.publish_dataset_speed('beta', 2_000_000)
+        with self.manager.connect() as db:
+            now = database_time(db, self.manager.db.mysql)
+        with patch('webapp.workbench.database_time', return_value=now + 10):
+            alpha, beta = readings('alpha'), readings('beta')
+        self.assertEqual((alpha['download_bps'], beta['download_bps']), (8_000_000, 2_000_000))
+        self.assertGreater(alpha['output_mbps'], 0)
+        self.assertGreater(beta['output_mbps'], alpha['output_mbps'])
+        control('pause')
+        self.assertIsNotNone(readings('alpha')['output_mbps'])
+        self.assertIsNone(readings('beta', preview=True)['output_mbps'])
+        control('resume')
+        settle(self.a, *old)
+        with self.manager.connect() as db:
+            self.assertEqual(read_session(db, job, 'alpha')['bytes'], 0)
+            self.assertEqual(read_session(db, job, 'beta')['bytes'], 0)
+        settle(self.b, *claim(self.b, job))
+        self.assertGreater(readings('beta')['output_mbps'], 0)
+
+    def test_concurrent_video_and_dataset_starts_share_instance_admission(self):
+        from threading import Barrier
+        from werkzeug.exceptions import Conflict
+        from webapp.jobs import Jobs
+        from webapp.workbench import Workbench
+
+        video = Jobs(self.manager).create(dict(customer='Fixture', name='Video', urls='npNnbj46_ik'),
+                                          {}, self.root)['id']
+        with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
+            response = self.client.post('/api/jobs/datasets', json=dict(source='nvidia/fixture',
+                customer='Fixture', name='Dataset', storage={'storage_mode': 'test'}, instances=['alpha']),
+                headers=self.headers)
+        self.assertEqual(response.status_code, 201, response.json)
+        dataset = response.json['id']
+        self.assertEqual([r['task_type'] for r in self.client.get('/api/jobs/catalog').json['items']],
+                         ['huggingface', 'youtube'])
+        gate = Barrier(2, timeout=10)
+
+        def start_video():
+            gate.wait()
+            try:
+                Workbench(self.manager).control('alpha', 'start', video)
+                return 200
+            except Conflict:
+                return 409
+
+        def start_dataset():
+            gate.wait()
+            return self.client.post(f'/api/jobs/datasets/{dataset}/control',
+                                    json={'action': 'start'}, headers=self.headers).status_code
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a, b = pool.submit(start_video), pool.submit(start_dataset)
+            self.assertCountEqual([a.result(timeout=20), b.result(timeout=20)], [200, 409])
+
+    def test_two_instances_claim_different_objects_and_recover_expired_lease(self):
+        with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
+            r = self.client.post('/api/jobs/datasets', json=dict(source='nvidia/fixture',
+                customer='测试客户', name='多实例任务', storage=TOS, instances=['alpha','beta']),
+                headers=self.headers)
+        self.assertEqual(r.status_code, 201, r.json)
+        identity = r.json['id']
+        with self.manager.connect() as db:
+            db.execute(dataset_jobs.update().where(dataset_jobs.c.id == identity).values(state='scanning'))
+        scan = claim(self.a, identity)
+        save_page(self.a, scan[0], scan[2], [object_row(identity, 1)], 'next-page')
+        scan = claim(self.b, identity)
+        self.assertEqual(scan[0]['cursor'], 'next-page')
+        save_page(self.b, scan[0], scan[2], [object_row(identity, 1), object_row(identity, 2)], None)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a, b = list(pool.map(lambda store: claim(store, identity), (self.a, self.b)))
+        self.assertNotEqual(a[1]['seq'], b[1]['seq'])
+        settle(self.b, *b)
+        with self.manager.connect() as db:
+            db.execute(dataset_objects.update().where(dataset_objects.c.seq == a[1]['seq']).values(lease_until=0))
+        reassigned = claim(self.b, identity)
+        self.assertEqual(reassigned[1]['seq'], a[1]['seq'])
+        self.assertNotEqual(reassigned[2], a[2])
+        with self.assertRaises(LeaseLost):
+            settle(self.a, *a)
+        settle(self.b, *reassigned)
+        with self.assertRaises(LeaseLost):
+            settle(self.b, *reassigned)
+        with self.manager.connect() as db:
+            result = db.execute(select(dataset_jobs).where(dataset_jobs.c.id == identity)).mappings().one()
+            receipts = db.execute(select(dataset_delivery_receipts.c.instance_id,
+                dataset_delivery_receipts.c.size).order_by(dataset_delivery_receipts.c.object_seq)).all()
+        self.assertEqual((result['state'], result['total'], result['busy'], result['completed_bytes']), ('complete', 2, 0, 200))
+        self.assertEqual(receipts, [('beta', 100), ('beta', 100)])
+
+
+class MySQLDatasetFleetTests(test_mysql.MySQLFixture, DatasetFleetTests):
+    def setUp(self):
+        test_mysql.MySQLFixture.setUp(self)
+        self.url = self.store.db.url
+        self.setup_fleet()
+        for app in self.apps.values():
+            self.addCleanup(app.extensions['task_store'].db.engine.dispose)

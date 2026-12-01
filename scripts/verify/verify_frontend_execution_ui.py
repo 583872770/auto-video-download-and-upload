@@ -5,6 +5,7 @@ import re
 import sys
 import tempfile
 import threading
+import time
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -14,9 +15,12 @@ from playwright.sync_api import expect, sync_playwright
 from werkzeug.serving import make_server
 from app import create_app
 from scripts.verify.support import QuietHandler
+from tests.test_progress_cache import MemoryRedis
 from webapp.browser import browser_options
 from webapp.database import instances
 from webapp.fleet_routes import rpc as instance_rpc
+from webapp.progress_cache import ProgressCache
+from webapp.workbench_live import publish_queue
 
 
 def main():
@@ -26,6 +30,7 @@ def main():
         root = Path(temporary)
         database_url = 'sqlite:///' + (root / 'shared.db').as_posix()
         apps, stores, servers = [], [], []
+        cache = MemoryRedis()
         for identity, role in [('alpha', 'hybrid'), ('beta', 'hybrid')]:
             config = root / (identity + '.yaml')
             config.write_text(f'path: videos-{identity}\nproxy_mode: direct\nmin_free_gb: 0\n', encoding='utf-8')
@@ -34,6 +39,7 @@ def main():
                              instance_url='http://127.0.0.1:1', database_url=database_url)
             apps.append(app)
             stores.append(app.extensions['task_store'])
+            stores[-1].progress_cache = ProgressCache(database_url, client=cache)
             stores[-1].fleet.control(identity, {'action': 'resume'})
             server = make_server('127.0.0.1', 0, app, threaded=True, request_handler=QuietHandler)
             threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -70,43 +76,58 @@ def main():
                 page.on('request',lambda request: controls.append(request) if request.method=='POST' and '/api/jobs/workbench' in request.url else None)
                 page.on('request',lambda request: global_reads.append(request) if request.method=='GET' and ('/api/jobs?' in request.url or '/api/tasks?' in request.url) else None)
                 page.goto(base+'/workbench?job='+jobs[0]+'&instance_id=alpha')
+                expect(page.locator('.instance-picker-container')).to_have_count(0)
                 expect(page.locator('#download-job')).to_have_value(jobs[0])
                 expect(page.locator('#download-queue-start')).to_be_enabled()
                 assert not controls, 'Preview started execution'
                 page.locator('#download-queue-start').click()
                 expect(page.locator('#download-queue-start')).to_have_text('已启动')
                 assert 'job=' not in page.url, 'A completed start kept a stale preview link'
-                page.locator('#download-job').select_option(jobs[1])
-                expect(page.locator('#download-queue-start')).to_be_enabled()
-                assert len(controls)==1, 'Selecting another job started it'
-                page.reload()
+                power = page.locator('#header-power')
+                expect(power).to_have_attribute('aria-checked', 'true')
+                power.click()
+                expect(power).to_have_attribute('aria-checked', 'false')
+                expect(power).to_be_enabled()
+                expect(page.locator('#download-job')).to_be_enabled()
+                power.click()
+                expect(power).to_have_attribute('aria-checked', 'true')
+                expect(page.locator('#download-job')).to_be_disabled()
+                assert len(controls)==3
+                page.goto(base+'/workbench?job='+jobs[1]+'&instance_id=alpha')
                 expect(page.locator('#download-job')).to_have_value(jobs[0])
+                expect(page.locator('#download-job')).to_be_disabled()
                 response = client.post('/api/jobs/workbench',json={'action':'start','job_id':jobs[1]},headers={**headers,'X-Instance-ID':'beta'})
                 assert response.status_code==200,response.json
                 claimed = [store.claim(store.owner) for store in stores]
                 assert all(claimed)
                 for index,store in enumerate(stores):
-                    store.update_progress(claimed[index]['id'],{'stage':'downloading','percent':25,'speed':1024},store.owner)
+                    task = claimed[index]
+                    store.progress_cache.publish(task, {'stage': 'downloading', 'network_phase': 'transferring',
+                        'percent': 25, 'speed': 1024, 'last_bytes_at': time.time()})
+                    store.worker_status(store.owner, 0, 'downloading', task['id'], task=task)
+                    publish_queue(store)
                     store.log_path(claimed[index]['id']).write_text(f'origin {store.fleet.id}\n<script>window.__unsafeLog=true</script>\n',encoding='utf-8')
 
                 # Capacity polling may hang; workbench progress must continue independently.
                 status_gate.clear()
                 page.reload()
-                expect(page.locator('#workbench-tasks')).to_contain_text('25.0%',timeout=12000)
+                expect(page.get_by_role('table', name='下载进程')).to_contain_text('25.0%', timeout=12000)
                 assert status_entered.wait(5)
                 status_gate.set()
 
                 # Old executor responses cannot repaint a newly selected instance.
                 workbench_gate.clear()
                 page.reload()
-                expect(page.get_by_label('当前实例',exact=True)).to_have_value('alpha')
+                expect(page.locator('#header-instance')).to_have_value('alpha')
                 assert workbench_entered.wait(5)
-                page.get_by_label('当前实例',exact=True).select_option('beta')
+                page.locator('#header-instance').select_option('beta')
                 expect(page.locator('#download-job')).to_have_value(jobs[1])
                 workbench_gate.set()
                 expect(page.locator('#download-job')).to_have_value(jobs[1])
                 page.locator('#download-job-pause').click()
                 expect(page.locator('#download-queue-start')).to_be_enabled()
+                expect(page.locator('#download-job')).to_be_disabled()
+                expect(page.locator('#download-job-lock')).to_contain_text('正在完成已领取的内容')
                 assert stores[1].heartbeat(claimed[1]['id'],stores[1].owner), 'Pause revoked an active lease'
                 assert stores[0].heartbeat(claimed[0]['id'],stores[0].owner), 'Pause affected another instance'
                 assert controls[-1].headers.get('x-instance-id')=='beta'
@@ -118,10 +139,15 @@ def main():
                 page.locator('#download-job-stop').click()
                 page.get_by_role('button',name='确认立即停止',exact=True).click()
                 expect(page.get_by_role('dialog')).to_have_count(0)
-                assert not stores[1].heartbeat(claimed[1]['id'],stores[1].owner)
+                assert stores[1].fleet.should_stop(), 'Stop did not signal the selected instance'
+                expect(page.locator('#download-job-lock')).to_contain_text('正在清理临时文件')
+                assert stores[1].heartbeat(claimed[1]['id'], stores[1].owner), 'Stop released the lease before cleanup'
                 assert stores[0].heartbeat(claimed[0]['id'],stores[0].owner)
-                # Stop revokes a lease and requeues; create a settled history record separately.
+                # 测试环境没有执行器，手动记录停止后生成的历史日志。
                 assert stores[1].finish(claimed[1]['id'],error='fixture settled failure')
+                from webapp.disk_budget import DiskBudget
+                assert DiskBudget(stores[1].directory, stores[1].runtime()).cleanup_stopped_downloads(stores[1])
+                expect(page.locator('#download-job')).to_be_enabled(timeout=12000)
 
                 # Global history keeps task origin when fetching logs, with incremental offsets.
                 nav=page.get_by_role('navigation',name='主导航')

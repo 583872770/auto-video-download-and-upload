@@ -56,11 +56,11 @@ def register_delivery(app, store):
                 abort(403)
             from webapp.delivery.storage import remote_content
             return remote_content(store.fleet, row['instance_id'])
-        if row['storage'] == 'oss':
-            from Utils.oss_storage import OSSStorage
+        if row['storage'] in ('oss', 'tos'):
+            from contextlib import ExitStack
+            from webapp.delivery.storage import cloud_client
             with store.connect() as db:
                 config = ledger.storage_config(db, row)
-            storage = OSSStorage(config)
             size = row['size']
             start, stop = 0, size
             status = 200
@@ -78,11 +78,21 @@ def register_delivery(app, store):
             headers['Content-Disposition'] = ('attachment' if request.args.get('download') == '1' else 'inline') + '; filename="' + row['id'] + Path(row['path']).suffix + '"'
             from webapp.delivery.storage import content_type
             mime = content_type(row['path'])
-            if request.method == 'HEAD':
-                return Response(status=status, mimetype=mime, headers=headers)
+            opened = ExitStack()
             try:
-                obj = storage.bucket.get_object(row['object_key'], byte_range=(start, stop - 1))
+                client = opened.enter_context(cloud_client(config))
+                if request.method == 'HEAD' or size == 0:
+                    opened.close()
+                    return Response(status=status, mimetype=mime, headers=headers)
+                if row['storage'] == 'oss':
+                    obj = client.get_object(row['object_key'], byte_range=(start, stop - 1))
+                else:
+                    obj = client.get_object(config['tos_bucket'], row['object_key'], range_start=start, range_end=stop - 1)
+                    opened.callback(obj.resp.resp.close)
+                if callable(getattr(obj, 'close', None)):
+                    opened.callback(obj.close)
             except Exception:
+                opened.close()
                 abort(404, description='云端交付文件不可用。')
             def stream():
                 try:
@@ -92,9 +102,9 @@ def register_delivery(app, store):
                             break
                         yield chunk
                 finally:
-                    obj.close()
+                    opened.close()
             result = Response(stream_with_context(stream()), status=status, mimetype=mime, headers=headers)
-            result.call_on_close(obj.close)
+            result.call_on_close(opened.close)
             return result
         path = Path(row['path'])
         if path.resolve() != path.absolute() or path.is_symlink() or not path.is_file():

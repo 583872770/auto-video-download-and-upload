@@ -19,6 +19,7 @@ from webapp.delivery.verify import verify, LocalDeliveryError
 from webapp.database import delivery_requirements as requirements, delivery_artifacts as artifacts
 from webapp.parallel_http import ParallelYoutubeDL
 from webapp.subtitle_tracks import SubtitleSession, caption_plan, translated, provider_options
+from webapp.task_storage import CLOUD_MODES
 
 
 class DeliveryDownloader(ParallelYoutubeDL):
@@ -115,7 +116,7 @@ def ready(session, kind, language=''):
             return True
     if artifact and artifact['available'] and not artifact['test_mode']:
         local = artifact['instance_id'] == (session.store.fleet.id if session.store.fleet else 'local')
-        if local and artifact['storage'] != 'oss' and Path(artifact['path']).is_file():
+        if local and artifact['storage'] not in CLOUD_MODES and Path(artifact['path']).is_file():
             try:
                 verify(artifact['path'], kind)
             except LocalDeliveryError:
@@ -126,12 +127,12 @@ def ready(session, kind, language=''):
                 ledger.refresh(session.store, db, session.payload['_task_id'])
             session.output_files[artifact['path']] = artifact['size']
             return True
-        if artifact['storage'] == 'oss':
-            from Utils.oss_storage import OSSStorage
+        if artifact['storage'] in CLOUD_MODES:
+            from webapp.delivery.storage import cloud_object_size
             with session.store.connect() as db:
-                storage = OSSStorage(ledger.storage_config(db, artifact))
+                storage_config = ledger.storage_config(db, artifact)
             try:
-                exists = storage.bucket.head_object(artifact['object_key']).content_length == artifact['size']
+                exists = cloud_object_size(storage_config, artifact['object_key']) == artifact['size']
             except Exception:
                 exists = False
             if exists:
@@ -178,6 +179,42 @@ def commit_publications(session, items):
         session.meter.verified(item['size'])
 
 
+def publish_to_oss(session, target, root, subdirectory, kind, _task_id, _identity):
+    from Utils.oss_storage import OSSStorage
+    # upload_files uses root-relative names. Keep the same video directory
+    # in the object key even when reusing a file from a previous attempt.
+    storage_config = session.config
+    if subdirectory.parts:
+        storage_config = {**storage_config, '_oss_namespace': '/'.join(filter(None,
+            (storage_config.get('_oss_namespace', ''), subdirectory.as_posix())))}
+    session.progress.state.update(stage='uploading_oss', output_kind=kind)
+    session.progress.save(force=True)
+    uploaded = OSSStorage(storage_config).upload_files([target], root,
+        lambda value: (session.progress.state.update(value), session.progress.save(force=True)))
+    return uploaded[0]['key']
+
+
+def publish_to_tos(session, target, _root, subdirectory, kind, task_id, identity):
+    from webapp.delivery.storage import content_type
+    from webapp.local_processing import local_processing
+    from webapp.tos_storage import publish as upload_tos
+    key = '/'.join(filter(None, (session.config['tos_prefix'], subdirectory.as_posix() if subdirectory.parts else '', target.name)))
+    def guard():
+        with session.store.connect() as db:
+            ledger.fenced_run(session.store, db, task_id)
+
+    # 后处理可能已持有本地处理额度，上传使用独立槽位，避免进程互相等锁。
+    with local_processing(session.store.directory, session.config, session.progress, 'tos_upload',
+                          size=target.stat().st_size, resource='tos-upload-slots'):
+        session.progress.state.update(stage='uploading_tos', output_kind=kind)
+        session.progress.save(force=True)
+        upload_tos(session.config, key, target, identity, content_type(target), guard)
+    return key
+
+
+VIDEO_CLOUD_DESTINATIONS = {'oss': publish_to_oss, 'tos': publish_to_tos}
+
+
 def publish(session, source, kind, language='', *, retained=False, subtitle_source='', verified=False, destination=None, batch=None):
     spec = session.config['_delivery_contract']
     task_id = session.payload['_task_id']
@@ -201,22 +238,13 @@ def publish(session, source, kind, language='', *, retained=False, subtitle_sour
         move_output(source, target)
     artifact = dict(id=identity, kind=kind, language=language, variant=variant(spec, kind),
                     subtitle_source=subtitle_source,
-                    title=session.current_video.get('title', ''), storage='oss' if session.oss_mode else 'local')
+                    title=session.current_video.get('title', ''), storage=session.config.get('storage_mode', 'local')
+                    if not session.test_mode else 'local')
     if not session.test_mode:
         ledger.pending(session.store, task_id, artifact, target)
-    if session.oss_mode:
-        from Utils.oss_storage import OSSStorage
-        # upload_files uses root-relative names. Keep the same video directory
-        # in the object key even when reusing a file from a previous attempt.
-        storage_config = session.config
-        if subdirectory.parts:
-            storage_config = {**storage_config, '_oss_namespace': '/'.join(filter(None,
-                (storage_config.get('_oss_namespace', ''), subdirectory.as_posix())))}
-        session.progress.state.update(stage='uploading_oss', output_kind=kind)
-        session.progress.save(force=True)
-        uploaded = OSSStorage(storage_config).upload_files([target], root,
-            lambda value: (session.progress.state.update(value), session.progress.save(force=True)))
-        artifact['object_key'] = uploaded[0]['key']
+    upload = VIDEO_CLOUD_DESTINATIONS.get(artifact['storage'])
+    if upload:
+        artifact['object_key'] = upload(session, target, root, subdirectory, kind, task_id, identity)
     item = dict(path=str(target), size=target.stat().st_size, video_id=task['video_id'],
                 title=artifact['title'], artifact=artifact)
     if batch is None:

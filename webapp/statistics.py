@@ -10,6 +10,7 @@ import uuid
 from sqlalchemy import func, literal, or_, select
 
 from webapp.database import deliveries, delivery_artifacts, download_sessions as sessions, session_tasks, settings, tasks, test_files, test_totals
+from webapp.task_sources import SOURCES
 
 
 COUNTERS = ('attempted', 'running', 'succeeded', 'failed', 'skipped', 'test_succeeded', 'file_count', 'file_bytes')
@@ -87,11 +88,11 @@ class DownloadStatistics:
     def _active_key(cls, instance_id=None):
         return 'download_statistics_active:' + cls._scope(instance_id)
 
-    def _active(self, db, instance_id=None):
+    def _active(self, db, instance_id=None, *, lock=True):
         """Return the active session for one executor scope."""
         key = self._active_key(instance_id)
-        value = db.execute(self.store._locked(select(settings.c.value).where(
-            settings.c.key == key))).scalar_one_or_none()
+        statement = select(settings.c.value).where(settings.c.key == key)
+        value = db.execute(self.store._locked(statement) if lock else statement).scalar_one_or_none()
         return value or ''
 
     def defaults(self, db):
@@ -112,7 +113,8 @@ class DownloadStatistics:
 
     def current_session(self, db, instance_id=None):
         """Workbench output rate uses this executor's session ledger and wall time."""
-        identity = self._active(db, instance_id)
+        # 页面读已提交的会话。启停和交付结算才需要互斥更新活动会话。
+        identity = self._active(db, instance_id, lock=False)
         if not identity:
             return None
         row = db.execute(session_select().where(sessions.c.id == identity,
@@ -145,28 +147,18 @@ class DownloadStatistics:
         return dict(output_recent_mbps=round(recent_bytes * 8 / recent_seconds / 1e6, 2) if recent_seconds else None,
                     output_recent_seconds=round(recent_seconds, 3), output_recent_file_bytes_exact=str(recent_bytes))
 
-    def delivery_speed(self, instance_id=None):
+    def delivery_speed(self, instance_id=None, *, source='youtube'):
         scope = self._scope(instance_id)
-        return self._delivery_speed_cache.read(scope, lambda: self._delivery_speed(scope))
+        return self._delivery_speed_cache.read((scope, source), lambda: self._delivery_speed(scope, source))
 
-    def _delivery_speed(self, scope):
+    def _delivery_speed(self, scope, source):
         from webapp.fleet import database_time
         interval = DELIVERY_INTERVAL_SECONDS
         with self.store.connect() as db:
             end = database_time(db, self.db.mysql)
             start = end - DELIVERY_WINDOW_SECONDS
-            identities = self._delivery_sessions(db, scope, start, end)
-            totals = {}
-            # 会话已确定归属，按会话和完成时间的联合索引扫描账本，无需逐条查询产物。
-            for ledger in (deliveries, test_files) if identities else ():
-                bucket = func.floor(ledger.c.created_epoch / interval)
-                rows = db.execute(select(bucket, func.sum(ledger.c.size), func.count()).where(
-                    ledger.c.session_id.in_(identities), ledger.c.created_epoch >= start, ledger.c.created_epoch < end
-                ).group_by(bucket))
-                for index, size, count in rows:
-                    index = int(index)
-                    previous_size, previous_count = totals.get(index, (0, 0))
-                    totals[index] = previous_size + int(size), previous_count + count
+            receipts = SOURCES[source].delivery_receipts(self, db, scope, start, end)
+            totals = self._delivery_buckets(db, receipts, start, end)
         points = []
         for aligned_start in range(int(start // interval) * interval, int(end) + 1, interval):
             # 首尾按滚动窗口截断，未满十分钟的区间按实际覆盖时长计算。
@@ -179,6 +171,20 @@ class DownloadStatistics:
             points.append(dict(start_at=begin, end_at=finish, file_bytes_exact=str(size), file_count=count,
                                mbps=round(size * 8 / elapsed / 1e6, 2), partial=elapsed < interval))
         return dict(start_at=start, end_at=end, interval_seconds=interval, points=points)
+
+    @staticmethod
+    def _delivery_buckets(db, ledgers, start, end):
+        totals = {}
+        # 在数据库内按实例或会话缩小范围，再按时间分桶，只向页面返回合计。
+        for size, completed_at, scope in ledgers:
+            bucket = func.floor(completed_at / DELIVERY_INTERVAL_SECONDS)
+            rows = db.execute(select(bucket, func.sum(size), func.count()).where(
+                scope, completed_at >= start, completed_at < end).group_by(bucket))
+            for index, value, count in rows:
+                index = int(index)
+                previous_size, previous_count = totals.get(index, (0, 0))
+                totals[index] = previous_size + int(value), previous_count + count
+        return totals
 
     def _delivery_sessions(self, db, scope, start, end):
         def window(ledger):

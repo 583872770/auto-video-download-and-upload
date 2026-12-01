@@ -90,6 +90,8 @@ class QueueControl:
                 db.execute(select(settings.c.key).where(settings.c.key == 'fleet_budget').with_for_update()).first()
             db.execute(settings.update().where(settings.c.key == 'downloads_paused').values(value='true' if paused else 'false'))
             if not paused and not self.fleet:
+                from webapp.source_admission import require_dataset_idle
+                require_dataset_idle(db, self, ['local'])
                 from webapp.download_policy import execution_decision
                 execution_decision(self, db, 'local')
             if paused:
@@ -105,7 +107,10 @@ class QueueControl:
         with self.connect() as db:
             if self.db.sqlite:
                 db.exec_driver_sql('BEGIN IMMEDIATE')
-            db.execute(select(settings.c.key).where(settings.c.key == 'downloads_paused').with_for_update())
+            from webapp.source_admission import lock_selection, require_dataset_idle
+            lock_selection(db, self)
+            if not self.fleet:
+                require_dataset_idle(db, self, ['local'])
             if self.media_clear_busy(db):
                 raise ValueError('素材库正在清空，请完成后再开始下载。')
             if self.fleet:
