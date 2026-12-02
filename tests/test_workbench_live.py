@@ -7,7 +7,8 @@ from unittest.mock import patch
 
 from app import create_app
 from tests.test_progress_cache import MemoryRedis
-from webapp.database import settings, tasks
+from webapp.database import tasks
+from webapp.instance_tasks import assign
 from webapp.progress_cache import ProgressCache
 from webapp.workbench_live import live_snapshot, publish_queue, queue_details
 from webapp.wait_diagnostics import start_wait
@@ -99,7 +100,7 @@ class WorkbenchLiveTests(unittest.TestCase):
         stamp = time.time()
         batch = 'fixture-batch'
         with self.store.connect() as db:
-            db.execute(self.store.db.upsert(settings, {'key': 'selected_download_job', 'value': batch}, ['key']))
+            assign(db, self.store, 'local', batch, 'youtube')
         for index in range(23):
             task = self.store.create('download', {'batch_id': batch, 'urls': [f'https://youtu.be/{index:011d}']})
             with self.store.connect() as db:

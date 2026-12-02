@@ -1,16 +1,17 @@
 from sqlalchemy import select
 from werkzeug.exceptions import Conflict
 
-from webapp.database import dataset_instances as assignments, dataset_jobs as jobs, dataset_objects as objects
+from webapp.database import download_instance_tasks as assignments, dataset_jobs as jobs, dataset_objects as objects
 from webapp.database import instances, settings
 from webapp.datasets.metrics import start_session
 from webapp.fleet import DOWNLOAD_ROLES, ONLINE_SECONDS, database_time
+from webapp.instance_tasks import assign, selection
 from webapp.source_admission import DATASET_ACTIVE_STATES, dataset_in_flight, require_dataset_idle, require_video_idle
 
 
 def selected_dataset(db, instance, *, lock=False):
     identity = db.execute(select(assignments.c.job_id)
-        .where(assignments.c.instance_id == instance)).scalar_one_or_none()
+        .where(assignments.c.instance_id == instance, assignments.c.task_type == 'huggingface')).scalar_one_or_none()
     statement = select(jobs).where(jobs.c.id == identity)
     if not identity:
         return None
@@ -20,19 +21,19 @@ def selected_dataset(db, instance, *, lock=False):
 def control(db, store, job, instance, action):
     # 调用方先取得来源切换锁，再锁任务行。领取和结算都先锁任务行，切换时不会漏过在途租约。
     identity = job['id']
-    selected = db.execute(select(assignments).where(assignments.c.instance_id == instance)).mappings().first()
-    same = selected and selected['job_id'] == identity
+    selected = selection(db, instance)
+    same = selected and selected['task_type'] == 'huggingface' and selected['job_id'] == identity
     state = job['state']
     now = database_time(db, store.db.mysql)
     if action in ('pause', 'stop'):
         if not same or state not in DATASET_ACTIVE_STATES:
             raise Conflict('当前实例没有在执行此 Hugging Face 任务。')
-        if selected['state'] != 'stopping' or action == 'stop':
+        if selected['dataset_state'] != 'stopping' or action == 'stop':
             db.execute(assignments.update().where(assignments.c.instance_id == instance)
-                       .values(state='stopping' if action == 'stop' else 'paused'))
+                       .values(dataset_state='stopping' if action == 'stop' else 'paused'))
         if store.fleet:
             db.execute(instances.update().where(instances.c.id == instance)
-                       .values(paused=1, stop_requested=int(action == 'stop' or selected['state'] == 'stopping')))
+                       .values(paused=1, stop_requested=int(action == 'stop' or selected['dataset_state'] == 'stopping')))
         return
 
     retry = action == 'retry' and state in ('failed', 'transferring') and job['failed']
@@ -48,7 +49,7 @@ def control(db, store, job, instance, action):
         raise Conflict('正在清理临时文件，请稍后启动。')
     require_video_idle(db, store, [instance])
     require_dataset_idle(db, store, [instance], except_job=identity)
-    if same and selected['state'] == 'stopping' and db.execute(select(jobs.c.id).where(
+    if same and selected['dataset_state'] == 'stopping' and db.execute(select(jobs.c.id).where(
             jobs.c.id == identity, dataset_in_flight(now, [instance]))).first():
         raise Conflict('正在清理当前实例的 Hugging Face 临时文件，请稍后启动。')
 
@@ -60,11 +61,10 @@ def control(db, store, job, instance, action):
     elif state in ('draft', 'scan_failed'):
         changes.update(state='scanning', scan_until=0)
     db.execute(jobs.update().where(jobs.c.id == identity).values(**changes))
-    db.execute(store.db.upsert(assignments, dict(instance_id=instance, job_id=identity, state='running'), ['instance_id']))
-    if not same or selected['state'] != 'running' or job['paused'] or state not in DATASET_ACTIVE_STATES:
+    assign(db, store, instance, identity, 'huggingface', dataset_state='running')
+    if not same or selected['dataset_state'] != 'running' or job['paused'] or state not in DATASET_ACTIVE_STATES:
         start_session(db, store, identity, instance, now)
     if node:
-        db.execute(settings.delete().where(settings.c.key == 'workbench_job:' + instance))
         db.execute(instances.update().where(instances.c.id == instance).values(paused=1, stop_requested=0, error=''))
     else:
         db.execute(settings.update().where(settings.c.key == 'downloads_paused').values(value='true'))

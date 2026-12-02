@@ -160,8 +160,8 @@ def publish(budget, store, snapshot):
             paused = bool(node['paused'] or node['stop_requested'])
         else:
             paused = store.downloads_paused(db)
-        selected = db.execute(select(settings.c.value).where(settings.c.key == (
-            'workbench_job:'+identity if store.fleet else 'selected_download_job'))).scalar_one_or_none()
+        from webapp.instance_tasks import video_selection
+        selected = db.execute(video_selection(identity)).scalar_one_or_none()
         affected = snapshot['waiting_tasks']
         if blocked and selected:
             affected = max(affected, db.execute(select(counters.c.value).where(

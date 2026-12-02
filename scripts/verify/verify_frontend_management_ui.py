@@ -201,6 +201,41 @@ def main(*, settings_only=False):
                     print('Instance settings navigation, scoped save and capacity messages passed.')
                     return
 
+                dataset = client.post('/api/jobs/datasets', headers=headers, json={
+                    'source': 'nvidia/fixture', 'customer': 'Fixture', 'name': 'Dataset selection',
+                    'storage': {'storage_mode': 'test'},
+                })
+                assert dataset.status_code == 201, dataset.json
+                dataset_id = dataset.json['id']
+                video = client.post('/api/jobs', headers=headers, json={
+                    'customer': 'Fixture', 'name': 'Video selection', 'urls': 'npNnbj46_ik',
+                })
+                assert video.status_code == 201, video.json
+                video_id = video.json['id']
+                page.goto(base + f'/jobs/{dataset_id}?tab=settings')
+                expect(page.get_by_label('执行实例', exact=False)).to_have_count(0)
+                page.get_by_label('任务名称', exact=False).fill('Dataset fixture')
+                page.get_by_role('button', name='保存任务设置').click()
+                expect(page.get_by_role('heading', name='Dataset fixture')).to_be_visible()
+
+                page.goto(base + '/instances?instance_id=alpha')
+                alpha_card = page.locator('section').filter(has=page.get_by_role('heading', name=re.compile('^alpha')))
+                beta_card = page.locator('section').filter(has=page.get_by_role('heading', name=re.compile('^beta')))
+                beta_card.get_by_role('button', name='选择任务', exact=True).click()
+                beta_card.get_by_label('下载任务', exact=True).select_option(dataset_id)
+                expect(beta_card.get_by_text('Fixture / Dataset fixture', exact=False)).to_be_visible()
+                expect(alpha_card.get_by_text('尚未选择任务')).to_be_visible()
+                beta_card.get_by_role('link', name='工作台', exact=True).click()
+                workbench_task = page.get_by_label('下载任务', exact=True)
+                expect(workbench_task).to_have_value(dataset_id)
+                workbench_task.select_option(video_id)
+                expect(workbench_task).to_have_value(video_id)
+                page.reload()
+                expect(workbench_task).to_have_value(video_id)
+                page.goto(base + '/instances?instance_id=alpha')
+                expect(beta_card.get_by_text('Fixture / Video selection', exact=False)).to_be_visible()
+                expect(alpha_card.get_by_text('尚未选择任务')).to_be_visible()
+
                 page.goto(base + '/accounts?instance_id=alpha')
                 expect(page.get_by_role('heading', name='账号管理', exact=True)).to_be_visible()
                 expect(page.get_by_role('row').filter(has_text='account0@example.com')).to_be_visible()

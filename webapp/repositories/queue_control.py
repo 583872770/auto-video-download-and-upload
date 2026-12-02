@@ -6,6 +6,7 @@ import uuid
 from sqlalchemy import and_, func, or_, select
 
 from webapp.database import counters, download_lists, imports, rotations, settings, tasks, workers, job_profiles, job_imports
+from webapp.instance_tasks import video_selection
 
 
 class QueueControl:
@@ -39,8 +40,7 @@ class QueueControl:
     def workbench_job(self, db):
         if not self.fleet:
             return None
-        return db.execute(select(settings.c.value).where(
-            settings.c.key == 'workbench_job:' + self.fleet.id)).scalar_one_or_none()
+        return db.execute(video_selection(self.fleet.id)).scalar_one_or_none()
 
     def downloads_stopped(self, db=None, *, lock=False):
         """A scoped instance drains on pause and terminates only on stop."""
@@ -62,9 +62,9 @@ class QueueControl:
         return self.downloads_paused(db, lock=lock) or bool(self.pending_stop_cleanup(db))
 
     def released_condition(self):
-        selected = select(settings.c.value).where(settings.c.key == 'selected_download_job').scalar_subquery()
+        selected = video_selection('local').scalar_subquery()
         if self.fleet:
-            own = select(settings.c.value).where(settings.c.key == 'workbench_job:' + self.fleet.id).scalar_subquery()
+            own = video_selection(self.fleet.id).scalar_subquery()
             valid = select(job_profiles.c.id).where(job_profiles.c.id == tasks.c.batch_id,
                 job_profiles.c.archived == 0, job_profiles.c.deleted == 0).exists()
             return or_(tasks.c.action != 'download', tasks.c.batch_id.is_(None),
@@ -78,8 +78,7 @@ class QueueControl:
         if db is None:
             with self.connect() as connection:
                 return self.selected_download_job(connection)
-        return db.execute(select(settings.c.value).where(
-            settings.c.key == 'selected_download_job')).scalar_one_or_none() or None
+        return db.execute(video_selection('local')).scalar_one_or_none()
 
     def set_downloads_paused(self, paused, *, discard_temporary=False):
         with self.connect() as db:

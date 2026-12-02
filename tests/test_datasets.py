@@ -304,6 +304,47 @@ class DatasetFleetTests(unittest.TestCase):
     setUp = test_fleet.FleetTests.setUp
     setup_fleet = test_fleet.FleetTests.setup_fleet
 
+    def test_saved_selection_is_shared_by_both_views_and_scoped_to_the_instance(self):
+        from webapp.instance_tasks import selection
+        from webapp.jobs import Jobs
+
+        video = Jobs(self.manager).create(dict(customer='Fixture', name='Video', urls='npNnbj46_ik'), {}, self.root)['id']
+        with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
+            created = self.client.post('/api/jobs/datasets', json=dict(source='nvidia/fixture',
+                customer='Fixture', name='Dataset', storage={'storage_mode': 'test'}), headers=self.headers)
+        self.assertEqual(created.status_code, 201, created.json)
+        dataset = created.json['id']
+
+        def choose(instance, job_id, previous):
+            return self.client.put('/api/jobs/workbench/selection', headers={**self.headers, 'X-Instance-ID': instance},
+                                   json={'job_id': job_id, 'expected_job_id': previous})
+
+        self.assertEqual(choose('alpha', dataset, None).status_code, 200)
+        self.assertEqual(choose('beta', video, None).status_code, 200)
+        self.assertEqual(choose('alpha', video, None).status_code, 409)
+        self.assertIsNone(claim(self.a, dataset))
+        self.assertIsNone(self.b.claim('beta-owner'))
+        cards = {item['id']: item for item in self.client.get('/api/instances').json['items']}
+        for instance, job, source in (('alpha', dataset, 'huggingface'), ('beta', video, 'youtube')):
+            self.assertEqual(cards[instance]['selected_job']['id'], job)
+            self.assertEqual(cards[instance]['selected_job']['task_type'], source)
+            self.assertTrue(cards[instance]['paused'])
+            summary = self.client.get('/api/jobs/workbench?summary=1', headers={'X-Instance-ID': instance}).json
+            self.assertEqual(summary['selected_job_id'], job)
+        endpoint = f'/api/jobs/datasets/{dataset}/control'
+        headers = {**self.headers, 'X-Instance-ID': 'alpha'}
+        self.assertEqual(self.client.post(endpoint, json={'action': 'start'}, headers=headers).status_code, 200)
+        scan, _, owner = claim(self.a, dataset)
+        self.assertEqual(choose('alpha', video, dataset).status_code, 409)
+        self.assertEqual(self.client.post(endpoint, json={'action': 'pause'}, headers=headers).status_code, 200)
+        self.assertEqual(choose('alpha', video, dataset).status_code, 409)
+        save_page(self.a, scan, owner, [object_row(dataset, 1)], None)
+        self.assertEqual(choose('alpha', video, dataset).status_code, 200)
+        self.assertEqual(choose('beta', None, video).status_code, 200)
+        with self.manager.connect() as db:
+            self.assertEqual(selection(db, 'alpha')['task_type'], 'youtube')
+            self.assertIsNone(selection(db, 'beta'))
+
     def test_instance_card_stop_releases_only_its_unfinished_files(self):
         with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
             created = self.client.post('/api/jobs/datasets', json=dict(source='nvidia/fixture',

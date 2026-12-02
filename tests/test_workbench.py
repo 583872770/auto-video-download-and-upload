@@ -9,6 +9,7 @@ from sqlalchemy import event, select
 
 from tests import test_fleet, test_jobs
 from webapp.database import instances, settings, job_profiles, download_lists, download_sessions
+from webapp.instance_tasks import assign, video_selection
 
 
 class WorkbenchFleetTests(unittest.TestCase):
@@ -379,7 +380,7 @@ class WorkbenchFleetTests(unittest.TestCase):
 
         check(2, 3)
         with self.manager.connect() as db:
-            db.execute(settings.update().where(settings.c.key == 'workbench_job:alpha').values(value=b))
+            assign(db, self.manager, 'alpha', b, 'youtube')
         check(3, 3)
         with self.manager.connect() as db:
             db.execute(job_profiles.update().where(job_profiles.c.id == b).values(deleted=1))
@@ -547,10 +548,8 @@ class WorkbenchFleetTests(unittest.TestCase):
         self.assertEqual(self.manager.counts(batch_id=a).get('cancelled'), 3)
         self.assertEqual(self.manager.download_queue()['queued'], 2)
         with self.manager.connect() as db:
-            self.assertIsNone(db.execute(select(settings.c.value).where(
-                settings.c.key == 'workbench_job:alpha')).scalar_one_or_none())
-            self.assertEqual(db.execute(select(settings.c.value).where(
-                settings.c.key == 'workbench_job:beta')).scalar_one(), b)
+            self.assertIsNone(db.execute(video_selection('alpha')).scalar_one_or_none())
+            self.assertEqual(db.execute(video_selection('beta')).scalar_one(), b)
 
     def test_offline_or_unknown_instance_cannot_start(self):
         a = self.create()

@@ -8,10 +8,13 @@ from flask import jsonify, request
 from sqlalchemy import func, select
 from werkzeug.exceptions import Conflict
 
-from webapp.database import dataset_instances, dataset_jobs, delivery_work, download_resources, instances, settings, tasks
+from webapp.database import download_instance_tasks as assignments
+from webapp.database import dataset_jobs, delivery_work, download_resources, instances, settings, tasks
 from webapp.fleet import DOWNLOAD_ROLES, ONLINE_SECONDS, database_time
 from webapp.jobs import Jobs
-from webapp.source_admission import DATASET_ACTIVE_STATES, dataset_in_flight, video_postprocessing
+from webapp.instance_tasks import assign, selection, video_selection
+from webapp.source_admission import (DATASET_ACTIVE_STATES, dataset_in_flight, lock_selection,
+                                     require_dataset_idle, require_video_idle, video_postprocessing)
 
 
 def transfer_summary(tasks, stamp=None):
@@ -70,10 +73,6 @@ class Workbench:
         self.store = store
         self.jobs = Jobs(store)
 
-    @staticmethod
-    def selection(db, key):
-        return db.execute(select(settings.c.value).where(settings.c.key == key)).scalar_one_or_none()
-
     def visible_job(self, identity, *, compact=False):
         job = self.jobs.detail(identity, details=not compact) if identity else None
         return job if job and not job['deleted'] else None
@@ -122,7 +121,7 @@ class Workbench:
             row = self.node(identity, db)
             from webapp.disk_diagnostics import summary
             disk_summary = summary(db, identity)
-            selected = self.selection(db, 'workbench_job:' + identity)
+            selected = db.execute(video_selection(identity)).scalar_one_or_none()
             from webapp.repositories.task_codec import LIST_FIELDS
             active_query = select(*LIST_FIELDS).where(
                 tasks.c.instance_id == identity, tasks.c.action == 'download',
@@ -198,6 +197,36 @@ class Workbench:
                     return None, current
         return None, self.visible_job(preview or selected, compact=compact or summary_only)
 
+    def choose(self, instance, job_id, expected_job):
+        from webapp.datasets.transfer import transaction
+        if job_id is not None and (not isinstance(job_id, str) or not 0 < len(job_id) <= 32):
+            raise ValueError('请选择一个有效的下载任务。')
+        with transaction(self.store) as db:
+            lock_selection(db, self.store)
+            if self.store.fleet:
+                self.node(instance, db, lock=True)
+            current = selection(db, instance)
+            current_job = current['job_id'] if current else None
+            if current_job == job_id:
+                return
+            if current_job != expected_job:
+                raise Conflict('实例任务已变更，请刷新后重新选择。')
+            if self.store.pending_stop_cleanup(db, instance):
+                raise Conflict('正在清理临时文件，清理完成后可以切换任务。')
+            require_dataset_idle(db, self.store, [instance])
+            require_video_idle(db, self.store, [instance])
+            if job_id is None:
+                db.execute(assignments.delete().where(assignments.c.instance_id == instance))
+            elif db.execute(select(dataset_jobs.c.id).where(dataset_jobs.c.id == job_id)).scalar_one_or_none():
+                assign(db, self.store, instance, job_id, 'huggingface', dataset_state='paused')
+            else:
+                self.jobs.require(db, job_id)
+                assign(db, self.store, instance, job_id, 'youtube')
+            if self.store.fleet:
+                db.execute(instances.update().where(instances.c.id == instance).values(paused=1, stop_requested=0, error=''))
+            else:
+                db.execute(settings.update().where(settings.c.key == 'downloads_paused').values(value='true'))
+
     def control(self, identity, action, job_id=None, expected=None):
         if action not in ('start', 'pause', 'stop'):
             raise ValueError('不支持的工作台操作。')
@@ -207,13 +236,11 @@ class Workbench:
             if self.store.db.sqlite:
                 db.exec_driver_sql('BEGIN IMMEDIATE')
             # Share admission's lock order so no claim can slip past a stop or job switch.
-            db.execute(select(settings.c.value).where(settings.c.key == 'fleet_budget').with_for_update()).first()
-            db.execute(select(settings.c.key).where(settings.c.key == 'downloads_paused').with_for_update()).first()
+            lock_selection(db, self.store)
             row = self.node(identity, db, lock=True)
-            key = 'workbench_job:' + identity
-            selected = db.execute(select(settings.c.value).where(settings.c.key == key)).scalar_one_or_none()
+            current = selection(db, identity)
+            selected = current['job_id'] if current else None
             if action == 'start':
-                from webapp.source_admission import require_dataset_idle
                 require_dataset_idle(db, self.store, [identity])
                 if self.store.pending_stop_cleanup(db, identity):
                     raise Conflict('正在清理停止任务的临时文件，请稍后开始下载。')
@@ -234,12 +261,13 @@ class Workbench:
                     raise ValueError('任务没有待处理视频，请先追加视频或重试失败条目。')
                 self.jobs.stop_running(db, (tasks.c.instance_id == identity) &
                     ((tasks.c.batch_id != job_id) | tasks.c.batch_id.is_(None)))
-                db.execute(dataset_instances.delete().where(dataset_instances.c.instance_id == identity))
-                db.execute(self.store.db.upsert(settings, {'key': key, 'value': job_id}, ['key']))
+                assign(db, self.store, identity, job_id, 'youtube')
                 db.execute(instances.update().where(instances.c.id == identity).values(
                     paused=0, stop_requested=0, error=''))
                 self.store.statistics.start_session(db, identity)
             else:
+                if current and (current['task_type'] != 'youtube' or (job_id and selected != job_id)):
+                    raise Conflict('实例任务已变更，请刷新后重新操作。')
                 db.execute(instances.update().where(instances.c.id == identity).values(
                     paused=1, stop_requested=int(action == 'stop')))
                 if action == 'stop':
@@ -253,6 +281,17 @@ def register_workbench(app, store, configuration, preflight):
     workbench = Workbench(store)
     from webapp.display_cache import display_cache
     views = display_cache(app)
+
+    @app.put('/api/jobs/workbench/selection')
+    def choose_download_task():
+        from webapp.fleet_routes import selected_id
+        if store.fleet and not store.fleet.can_manage:
+            return jsonify(error='此接口仅供管理端使用。'), 403
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or not {'job_id', 'expected_job_id'} <= data.keys():
+            raise ValueError('请提交任务选择和当前实例任务。')
+        workbench.choose(selected_id() if store.fleet else 'local', data['job_id'], data['expected_job_id'])
+        return jsonify(selected_job_id=data['job_id'])
 
     @app.route('/api/jobs/workbench', methods=['GET', 'POST'])
     def download_workbench():
@@ -284,7 +323,7 @@ def register_workbench(app, store, configuration, preflight):
                 with store.connect() as db:
                     active = attach_tasks(db, active)
             with store.connect() as db:
-                identity = workbench.selection(db, 'selected_download_job')
+                identity = store.selected_download_job(db)
                 pending = summary_only and bool(identity) and not queue['running'] and video_postprocessing(db)
                 session = store.statistics.current_session(db)
                 from webapp.disk_diagnostics import summary
@@ -318,8 +357,8 @@ def register_workbench(app, store, configuration, preflight):
             if data.get('action') == 'start':
                 with store.connect() as db:
                     expected = dict(workbench.node(identity, db))
-                    expected['selected_job_id'] = db.execute(select(settings.c.value).where(
-                        settings.c.key == 'workbench_job:' + identity)).scalar_one_or_none()
+                    current = selection(db, identity)
+                    expected['selected_job_id'] = current['job_id'] if current else None
                 rpc(fleet, identity, '/api/fleet/preflight', method='POST', data={})
             workbench.control(identity, data.get('action'), data.get('job_id'), expected)
         preview = request.args.get('job_id')
@@ -337,15 +376,19 @@ def register_workbench(app, store, configuration, preflight):
 
 
 def attach_dataset(store, value, preview, instance, *, summary_only=False):
-    if value['selection_lock'] or (not summary_only and preview and value['job']):
+    if value['selection_lock']:
         return
     from webapp.datasets.catalog import catalog_rows
     with store.connect() as db:
         now = database_time(db, store.db.mysql)
         selected = db.execute(select(dataset_jobs.c.id, dataset_jobs.c.state, dataset_jobs.c.paused,
-            dataset_instances.c.state.label('selection_state'), dataset_in_flight(now, [instance]).label('in_flight'))
-            .join(dataset_instances, dataset_instances.c.job_id == dataset_jobs.c.id)
-            .where(dataset_instances.c.instance_id == instance)).first()
+            assignments.c.dataset_state.label('selection_state'), dataset_in_flight(now, [instance]).label('in_flight'))
+            .join(assignments, assignments.c.job_id == dataset_jobs.c.id)
+            .where(assignments.c.instance_id == instance, assignments.c.task_type == 'huggingface')).first()
+        if selected:
+            value['selected_job_id'] = selected.id
+        if not summary_only and preview and value['job']:
+            return
         active = bool(selected and selected.state in DATASET_ACTIVE_STATES and not selected.paused
                       and selected.selection_state == 'running')
         draining = bool(selected and selected.in_flight)

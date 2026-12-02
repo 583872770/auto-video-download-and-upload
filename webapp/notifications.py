@@ -7,7 +7,7 @@ from flask import abort, jsonify, request
 from sqlalchemy import and_, func, or_, select
 
 from webapp.database import (notifications as groups, notification_tasks as members,
-    tasks, download_lists, instances, counters, settings,
+    tasks, download_lists, instances, counters,
     delivery_runs, delivery_requirements)
 from webapp.diagnostics import safe_text
 from webapp.delivery.contracts import LABELS
@@ -124,8 +124,8 @@ def retry_task(store, db, row):
             if store.fleet:
                 node_id = row.get('target_instance_id') or row.get('instance_id')
                 node = db.execute(select(instances).where(instances.c.id == node_id)).mappings().first() if node_id else None
-                selected = db.execute(select(settings.c.value).where(
-                    settings.c.key == 'workbench_job:' + node_id)).scalar_one_or_none() if node_id else None
+                from webapp.instance_tasks import video_selection
+                selected = db.execute(video_selection(node_id)).scalar_one_or_none() if node_id else None
                 if not node or node['paused'] or node['stop_requested'] or node['error'] or selected != row.get('batch_id'):
                     blocked = '已加入重试队列；请在对应实例选择此任务并开启任务启动。'
             else:
@@ -262,7 +262,8 @@ def reconcile(store, db):
     from webapp.fleet import DOWNLOAD_ROLES, ONLINE_SECONDS
     for node in db.execute(select(instances.c.id, instances.c.heartbeat, instances.c.paused,
             instances.c.error).where(instances.c.role.in_(DOWNLOAD_ROLES))).mappings():
-        job = db.execute(select(settings.c.value).where(settings.c.key == 'workbench_job:' + node['id'])).scalar_one_or_none()
+        from webapp.instance_tasks import video_selection
+        job = db.execute(video_selection(node['id'])).scalar_one_or_none()
         pending = 0
         if job:
             pending = db.execute(select(func.sum(counters.c.value)).where(counters.c.scope == 'batch:' + job,

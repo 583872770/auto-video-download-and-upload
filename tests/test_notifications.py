@@ -8,7 +8,8 @@ from sqlalchemy import event, select
 
 from tests import test_scale
 from webapp.database import (notifications, notification_tasks, tasks, instances,
-    settings, delivery_requirements, delivery_runs)
+    delivery_requirements, delivery_runs)
+from webapp.instance_tasks import assign
 from webapp.notifications import settle_task
 
 
@@ -230,7 +231,7 @@ class NotificationTests(unittest.TestCase):
         self.assertEqual(response.status_code, 201, response.json)
         job = response.json['id']
         with fixture.manager.connect() as db:
-            db.execute(fixture.manager.db.upsert(settings, {'key': 'workbench_job:alpha', 'value': job}, ['key']))
+            assign(db, fixture.manager, 'alpha', job, 'youtube')
             db.execute(instances.update().where(instances.c.id.in_(('alpha', 'beta'))).values(heartbeat=1))
         page = fixture.client.get('/api/notifications').json
         self.assertEqual(page['counts']['action'], 1, 'idle offline beta should not alert')

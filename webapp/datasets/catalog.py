@@ -4,7 +4,7 @@ import json
 from sqlalchemy import func, select
 
 from webapp import task_storage
-from webapp.database import (dataset_instances as assignments, dataset_jobs as jobs,
+from webapp.database import (download_instance_tasks as assignments, dataset_jobs as jobs,
                              dataset_job_profiles as profiles, dataset_objects as objects)
 from webapp.datasets.destination import storage_settings
 from webapp.source_admission import DATASET_ACTIVE_STATES
@@ -30,7 +30,8 @@ def catalog_rows(db, ids):
     if not ids:
         return []
     assigned = {}
-    for job_id, state in db.execute(select(assignments.c.job_id, assignments.c.state).where(assignments.c.job_id.in_(ids)).distinct()):
+    for job_id, state in db.execute(select(assignments.c.job_id, assignments.c.dataset_state).where(
+            assignments.c.task_type == 'huggingface', assignments.c.job_id.in_(ids)).distinct()):
         assigned.setdefault(job_id, set()).add(state)
     return [public(row, assigned.get(row['id'], set())) for row in
             db.execute(display_jobs.where(jobs.c.id.in_(ids))).mappings()]
@@ -39,11 +40,13 @@ def catalog_rows(db, ids):
 def instance_rows(db, now):
     running = dict(db.execute(select(objects.c.instance_id, func.count()).join(assignments,
         (objects.c.instance_id == assignments.c.instance_id) & (objects.c.job_id == assignments.c.job_id))
-        .where(objects.c.state == 'running', objects.c.lease_until > now).group_by(objects.c.instance_id)).all())
-    rows = db.execute(select(assignments.c.instance_id, assignments.c.state.label('selection_state'), jobs.c.id,
+        .where(assignments.c.task_type == 'huggingface', objects.c.state == 'running', objects.c.lease_until > now)
+        .group_by(objects.c.instance_id)).all())
+    rows = db.execute(select(assignments.c.instance_id, assignments.c.dataset_state.label('selection_state'), jobs.c.id,
         jobs.c.name, jobs.c.state, jobs.c.paused, jobs.c.error, jobs.c.scan_instance_id, jobs.c.scan_until,
         func.coalesce(profiles.c.customer, '').label('customer')).join(jobs, jobs.c.id == assignments.c.job_id)
-        .outerjoin(profiles, profiles.c.job_id == jobs.c.id)).mappings()
+        .outerjoin(profiles, profiles.c.job_id == jobs.c.id)
+        .where(assignments.c.task_type == 'huggingface')).mappings()
     result = {}
     for row in rows:
         identity = row['instance_id']

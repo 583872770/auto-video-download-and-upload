@@ -40,6 +40,11 @@ def destination(storage):
                 prefix=storage[mode + '_prefix'] if mode in task_storage.CLOUD_MODES else '')
 
 
+def validate_task_settings(data):
+    if {'instance_id', 'instances', 'parallel', 'dataset_file_concurrency'} & data.keys():
+        raise ValueError('请在下载工作台或下载实例选择任务，并在实例设置中配置文件并发。')
+
+
 def register_datasets(app, store):
     def choices(db):
         if not store.fleet:
@@ -72,8 +77,7 @@ def register_datasets(app, store):
     def dataset_create():
         administrator()
         data = form()
-        if {'instances', 'parallel'} & data.keys():
-            raise ValueError('请在下载工作台启动所选实例，并在实例设置中配置文件并发。')
+        validate_task_settings(data)
         identity = uuid.uuid4().hex
         source = io.source_id(field(data, 'source', 400, required=True))
         storage = task_storage.normalize(data.get('storage'))
@@ -119,8 +123,7 @@ def register_datasets(app, store):
                 abort(404)
             if action == 'configure':
                 administrator()
-                if {'instances', 'parallel'} & data.keys():
-                    raise ValueError('请在下载工作台启动所选实例，并在实例设置中配置文件并发。')
+                validate_task_settings(data)
                 change = dict(name=field({**row, **data}, 'name', 100, required=True))
                 previous_customer = db.execute(select(profiles.c.customer).where(profiles.c.job_id == identity)).scalar()
                 customer = field({'customer': previous_customer or '', **data}, 'customer', 200, required=True)

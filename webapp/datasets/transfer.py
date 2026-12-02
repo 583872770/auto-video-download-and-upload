@@ -10,7 +10,7 @@ from sqlalchemy import and_, or_, select
 from webapp.datasets import io, metrics, stream
 from webapp.account_secrets import AccountSecrets
 from webapp.database import dataset_delivery_receipts
-from webapp.database import dataset_instances as assignments, dataset_jobs as jobs, dataset_objects as objects
+from webapp.database import download_instance_tasks as assignments, dataset_jobs as jobs, dataset_objects as objects
 from webapp.disk_budget import DiskBudget, DiskPressure, file_lock, is_disk_full
 from webapp.fleet import database_time
 from webapp.datasets.destination import DATASET_DESTINATIONS, storage_settings
@@ -45,9 +45,9 @@ def transaction(store):
 
 def selection(store, instance):
     with store.connect() as db:
-        return db.execute(select(jobs.c.id, jobs.c.state, jobs.c.paused, assignments.c.state.label('selection_state'))
+        return db.execute(select(jobs.c.id, jobs.c.state, jobs.c.paused, assignments.c.dataset_state.label('selection_state'))
             .join(assignments, assignments.c.job_id == jobs.c.id)
-            .where(assignments.c.instance_id == instance)).first()
+            .where(assignments.c.instance_id == instance, assignments.c.task_type == 'huggingface')).first()
 
 
 def current_instance(db, store):
@@ -64,7 +64,7 @@ def claim(store, job_id):
         # 所有对象结算与认领都先锁任务行。分页、下载和上传均在事务外执行。
         job = db.execute(select(jobs).where(jobs.c.id == job_id).with_for_update()).mappings().first()
         instance = current_instance(db, store)
-        assigned = db.execute(select(assignments.c.state).where(
+        assigned = db.execute(select(assignments.c.dataset_state).where(assignments.c.task_type == 'huggingface',
             assignments.c.job_id == job_id, assignments.c.instance_id == instance)).scalar()
         if not job or job['paused'] or assigned != 'running':
             return None
@@ -202,7 +202,8 @@ def settle(store, job, item, owner, error=None, *, space=False, destination_bloc
             parent = 'failed' if failed else 'complete'
         if destination_blocked:
             db.execute(assignments.update().where(assignments.c.job_id == job['id'],
-                assignments.c.state == 'running').values(state='paused'))
+                assignments.c.task_type == 'huggingface', assignments.c.dataset_state == 'running')
+                .values(dataset_state='paused'))
         db.execute(target.values(state=parent, busy=saved['busy'] - 1,
             completed=completed, failed=failed,
             completed_bytes=saved['completed_bytes'] + (item['size'] if state == 'complete' else 0),

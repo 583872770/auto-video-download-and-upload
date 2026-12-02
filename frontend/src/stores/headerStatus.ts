@@ -25,6 +25,7 @@ export const useHeaderStatus = defineStore('headerStatus', () => {
   const data = shallowRef<HeaderStatus>(),
     live = useResource<LiveWorkbench>();
   const selection = ref('');
+  const preview = ref('');
   const loading = ref(false),
     busy = ref(false),
     error = ref(''),
@@ -177,7 +178,7 @@ export const useHeaderStatus = defineStore('headerStatus', () => {
     const current = new AbortController(),
       ticket = ++revision,
       scope = instances.scope();
-    const requested = selection.value;
+    const requested = preview.value;
     controller = current;
     const abort = () => current.abort();
     signal?.addEventListener('abort', abort, { once: true });
@@ -196,6 +197,7 @@ export const useHeaderStatus = defineStore('headerStatus', () => {
       // 同一实例跨页面共享任务预览，服务端仍优先返回锁定的运行或收尾任务。
       if (result.job?.id !== data.value?.job?.id) live.clear();
       selection.value = result.dataset?.id || result.job?.id || '';
+      if (requested && requested !== selection.value) preview.value = '';
       data.value = result;
       error.value = '';
       receivedAt.value = now.value = Date.now() / 1000;
@@ -221,14 +223,16 @@ export const useHeaderStatus = defineStore('headerStatus', () => {
     );
   }
   function choose(id: string) {
-    if (busy.value || id === selection.value) return;
+    if (busy.value || id === preview.value) return;
+    preview.value = id;
     selection.value = id;
     message.value = '';
     error.value = '';
     clear();
     return refresh();
   }
-  async function invalidate() {
+  async function invalidate(resetPreview = false) {
+    if (resetPreview) preview.value = '';
     clear();
     await refresh();
   }
@@ -274,7 +278,7 @@ export const useHeaderStatus = defineStore('headerStatus', () => {
     (_epoch, previous) => {
       clear();
       // 首次载入实例时，保留下载工作台链接指定的任务，交由服务端检查锁定状态。
-      if (previous) selection.value = '';
+      if (previous) selection.value = preview.value = '';
       error.value = message.value = '';
       if (previous) void refresh();
     },

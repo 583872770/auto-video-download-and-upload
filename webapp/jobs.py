@@ -11,7 +11,7 @@ from flask import Response, abort, jsonify, request, stream_with_context
 from sqlalchemy import and_, func, or_, select
 from werkzeug.exceptions import Conflict, PreconditionRequired
 
-from webapp.database import (batches, counters, download_lists, imports, job_events,
+from webapp.database import (batches, counters, download_instance_tasks as assignments, download_lists, imports, job_events,
     job_imports, job_profiles, job_removed, tasks, instances, settings as schema_settings)
 from webapp.fleet import POLICY_FIELDS
 from webapp.config.settings import DEFAULTS, urls_from, validate_settings
@@ -224,14 +224,14 @@ class Jobs:
         from webapp.fleet import DOWNLOAD_ROLES, ONLINE_SECONDS
         nodes = db.execute(select(instances.c.id, instances.c.paused, instances.c.stop_requested,
             instances.c.heartbeat).where(instances.c.role.in_(DOWNLOAD_ROLES))).mappings().all()
-        choices = dict(db.execute(select(schema_settings.c.key, schema_settings.c.value).where(
-            schema_settings.c.key.in_(['workbench_job:' + node['id'] for node in nodes]))).all())
+        choices = dict(db.execute(select(assignments.c.instance_id, assignments.c.job_id).where(
+            assignments.c.task_type == 'youtube', assignments.c.instance_id.in_([node['id'] for node in nodes]))).all())
         online_after = self.store.fleet.clock(db) - ONLINE_SECONDS
         blocked = resource_blocks(db, [node['id'] for node in nodes
             if not node['paused'] and not node['stop_requested'] and node['heartbeat'] > online_after])
         execution = {}
         for row in rows:
-            scoped = [node for node in nodes if choices.get('workbench_job:' + node['id']) == row['id']
+            scoped = [node for node in nodes if choices.get(node['id']) == row['id']
                       and not node['paused'] and not node['stop_requested']]
             live = [node for node in scoped if node['heartbeat'] > online_after]
             desired = bool(scoped)
@@ -354,10 +354,9 @@ class Jobs:
             value = old or self.ensure(db, identity, config)
             session_scope = self.store.fleet.id if self.store.fleet else 'local'
             if action == 'start':
-                from webapp.database import dataset_instances
+                from webapp.instance_tasks import assign
                 from webapp.source_admission import require_dataset_idle
                 require_dataset_idle(db, self.store, [session_scope])
-                db.execute(dataset_instances.delete().where(dataset_instances.c.instance_id == session_scope))
                 resume = data.get('resume_system', False)
                 paused = self.store.downloads_paused(db)
                 if resume and paused and self.store._counts(db, ['action:download']).get('running', 0):
@@ -369,8 +368,6 @@ class Jobs:
                     raise ValueError('任务没有待处理视频，请先追加视频或重试失败条目。')
                 if self.store.fleet:
                     self.store.fleet.activate(db)
-                    db.execute(self.store.db.upsert(schema_settings,
-                        {'key': 'workbench_job:' + self.store.fleet.id, 'value': identity}, ['key']))
                     db.execute(instances.update().where(instances.c.id == self.store.fleet.id).values(
                         paused=0, stop_requested=0))
                 if resume:
@@ -382,8 +379,8 @@ class Jobs:
                         db.execute(download_lists.update().where(download_lists.c.id == other).values(released=0))
                         event(self.store, db, other, '已停止：下载工作台选择了其他任务开始。')
                     self.stop_running(db, or_(tasks.c.batch_id != identity, tasks.c.batch_id.is_(None)))
-                    db.execute(self.store.db.upsert(schema_settings,
-                        {'key': 'selected_download_job', 'value': identity}, ['key']))
+                if self.store.fleet or resume:
+                    assign(db, self.store, session_scope, identity, 'youtube')
                 db.execute(download_lists.update().where(download_lists.c.id == identity).values(released=1))
                 if resume:
                     db.execute(schema_settings.update().where(
@@ -446,15 +443,13 @@ class Jobs:
                     self.store.statistics.transition(db, task, 'paused')
 
     def clear_workbench_selection(self, db, identity):
-        keys = db.execute(select(schema_settings.c.key).where(schema_settings.c.value == identity,
-            or_(schema_settings.c.key == 'selected_download_job',
-                schema_settings.c.key.startswith('workbench_job:')))).scalars().all()
-        if not keys:
+        scope = (assignments.c.job_id == identity) & (assignments.c.task_type == 'youtube')
+        nodes = db.execute(select(assignments.c.instance_id).where(scope)).scalars().all()
+        if not nodes:
             return
-        db.execute(schema_settings.delete().where(schema_settings.c.key.in_(keys)))
-        for key in keys:
-            node = key.removeprefix('workbench_job:') if key.startswith('workbench_job:') else 'local'
-            if key == 'selected_download_job':
+        db.execute(assignments.delete().where(scope))
+        for node in nodes:
+            if not self.store.fleet:
                 # Removing a selection must not release unrelated queues.
                 db.execute(schema_settings.update().where(schema_settings.c.key == 'downloads_paused').values(value='true'))
             self.store.statistics.stop_session(db, node)
@@ -472,8 +467,8 @@ class Jobs:
     def pause_instances(self, db, identity, *, stop=False):
         if self.store.fleet:
             from webapp.database import instances
-            selected = select(schema_settings.c.key).where(schema_settings.c.value == identity,
-                schema_settings.c.key == 'workbench_job:' + instances.c.id).exists()
+            from webapp.instance_tasks import video_selection
+            selected = video_selection(instances.c.id).where(assignments.c.job_id == identity).exists()
             db.execute(instances.update().where(selected).values(paused=1, stop_requested=int(stop)))
 
     def cancel_imports(self, db, identity):

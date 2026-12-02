@@ -11,6 +11,7 @@ import uuid
 from sqlalchemy import and_, func, select, text
 
 from webapp.database import instances, settings, tasks, counters, download_lists, cookie_profiles, job_profiles
+from webapp.database import download_instance_tasks as assignments
 from webapp.config.schema import POLICY_FIELDS, LOCAL_FIELDS, RESOURCE_LIMITS, DEFAULTS
 from webapp.service_role import normalize_role
 
@@ -257,11 +258,11 @@ class Fleet:
             for scope, status, value in db.execute(select(counters).where(counters.c.scope.startswith('instance:'))):
                 totals.setdefault(scope.removeprefix('instance:'), {})[status] = int(value)
             result = []
-            selections = dict(db.execute(select(settings.c.key, settings.c.value).where(
-                settings.c.key.startswith('workbench_job:'))).all())
+            selections = dict(db.execute(select(assignments.c.instance_id, assignments.c.job_id).where(
+                assignments.c.task_type == 'youtube')).all())
             cleaning = set(db.execute(select(settings.c.key).where(
                 settings.c.key.in_([self.store.stop_cleanup_key(row['id']) for row in rows]))).scalars())
-            jobs = {job['id']: dict(job) for job in db.execute(select(
+            jobs = {job['id']: {**job, 'task_type': 'youtube'} for job in db.execute(select(
                 download_lists.c.id, download_lists.c.name, download_lists.c.customer).where(
                     download_lists.c.id.in_(list(selections.values())),
                     ~select(job_profiles.c.id).where(job_profiles.c.id == download_lists.c.id,
@@ -279,6 +280,7 @@ class Fleet:
                 result.append({k: row[k] for k in ('id', 'name', 'role', 'host', 'url', 'heartbeat', 'paused', 'stop_requested', 'error', 'boot_id')} | {
                     'delivery_schema_version': local.get('delivery_schema_version', 0),
                     'cleaning_temporary': self.store.stop_cleanup_key(row['id']) in cleaning,
+                    'postprocessing': bool(local_counts.get(row['id'])),
                     'online': heartbeat > stamp - ONLINE_SECONDS, 'running': counts.get(row['id'], 0),
                     'transferring': sum(p.get('stage') == 'downloading' for p in progress),
                     'speed': sum(p.get('speed') or 0 for p in progress if p.get('stage') == 'downloading' and
@@ -295,7 +297,7 @@ class Fleet:
                     ('download_task_limit', 'youtube_cookie_session_limit', 'youtube_cookie_pool_start_interval')}
                 result[-1]['cookie_count'] = len(config.get('youtube_cookie_pool', []))
                 result[-1]['current_tasks'] = current_tasks.get(row['id'], [])
-                result[-1]['selected_job'] = jobs.get(selections.get('workbench_job:' + row['id']))
+                result[-1]['selected_job'] = jobs.get(selections.get(row['id']))
             budget = int(db.execute(select(settings.c.value).where(settings.c.key == 'fleet_budget')).scalar_one())
             from webapp.concurrency_diagnostics import diagnose, read_context
             configurations = [(row['id'], {**json.loads(row['config']).get('config', {}), **self.resource_limits(row)})
@@ -323,7 +325,7 @@ class Fleet:
                         item['throughput'], context, stamp, global_limit=budget, global_running=sum(counts.values()),
                         paused=item['paused'], online=item['online'], current_tasks=item['current_tasks'],
                         cookie_profiles=profile_names.get(item['id'], []),
-                        pending_count=pending.get('batch:' + (selections.get('workbench_job:' + item['id']) or ''), 0))
+                        pending_count=pending.get('batch:' + (selections.get(item['id']) or ''), 0))
                     item['concurrency']['risks'] = observed(configs[item['id']], item['concurrency'],
                         auths.get(item['id']), stamp, error=item['error'])
                     item['concurrency']['auth_checked_at'] = auths.get(item['id'], {}).get('checked_at')
@@ -341,8 +343,7 @@ class Fleet:
                 datasets = instance_rows(db, stamp)
                 for item in result:
                     dataset = datasets.get(item['id'])
-                    if dataset and (not dataset['paused'] or dataset['running'] or
-                                    (not item['selected_job'] and not item['running'])):
+                    if dataset:
                         speed = (self.store.progress_cache.read_dataset_speed(item['id'])
                                  if dataset['transferring'] and item['online'] else None)
                         item.update(dataset, speed=speed)

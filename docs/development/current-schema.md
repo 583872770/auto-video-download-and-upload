@@ -12,7 +12,7 @@
 
 ## 本次结构整理
 
-- Hugging Face 任务移除任务级 `parallel`，使用实例的 `dataset_file_concurrency`。`dataset_instances` 以实例 ID 为主键记录工作台选定的任务和启停状态，清单扫描的租约在 `dataset_jobs.scan_instance_id` 记录实际实例。已有旧结构的测试库按本页说明备份并安排重建。
+- YouTube 和 Hugging Face 的任务绑定统一保存在主库的 `download_instance_tasks`，以实例 ID 为主键。下载工作台和下载实例共用同一个选择接口，保存选择后需单独启动。Hugging Face 的单实例领取状态使用 `dataset_state`，YouTube 使用视频执行器开关。文件并发由实例的 `dataset_file_concurrency` 提供，清单租约、文件租约和交付回执分别记录实际执行实例。旧结构测试库按本页说明备份并安排重建。
 - 视频清单通过下载时间复合函数索引分页。索引取成功完成时间并统一换算为 UTC。没有下载时间的条目排在末尾。现有共享测试库可在备份后单独添加这两个索引。手工建索引时先执行 `SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci`，使表达式中的字符串与应用连接一致，再用 `EXPLAIN` 核对清单首屏和游标页的执行计划。
 - ISO 时间字段统一为 `VARCHAR(40)`，任务历史直接按 `finished_at` 和序号排序，移除 `finished_order` 生成列及重复的状态时间索引。
 - 将实例租约索引写入当前建表定义，避免新库依赖旧迁移程序才具备完整索引。
@@ -25,7 +25,7 @@
 
 ## 当前业务格式
 
-- 服务角色仅接受 `hybrid`。实例只执行自己在工作台明确选择的客户任务，不继承全局旧选择。
+- 服务角色仅接受 `hybrid`。实例只执行在下载工作台或下载实例为其明确选择的客户任务。
 - YouTube 使用 yt-dlp，Hugging Face 使用数据集文件执行器。统计按任务与会话记录实际传输和交付。
 - 账号 Cookie 使用 32 位 ID 和 `Cookies/profiles/<ID>.txt` 缓存路径。读取账号列表不会自动修改账号选择和配置。
 - Cookie 分组不再解析旧浏览器导入名称中的时间后缀；人工停止状态使用当前版本保存的原因和事件编号，不回退旧记录格式。

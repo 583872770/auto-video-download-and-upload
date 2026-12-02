@@ -84,7 +84,7 @@ describe('shared header execution state', () => {
     );
     await store.refresh();
     expect(store.selection).toBe(dataset.id);
-    expect(request.mock.lastCall?.[0]).toBe('/api/jobs/workbench?summary=1&job_id=dataset-a');
+    expect(request.mock.lastCall?.[0]).toBe('/api/jobs/workbench?summary=1');
     request
       .mockResolvedValueOnce({})
       .mockResolvedValueOnce(

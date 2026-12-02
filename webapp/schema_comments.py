@@ -36,7 +36,7 @@ TABLE_COMMENTS = {
     'job_events': '客户任务操作事件表',
     'dataset_jobs': '数据集交付任务、目标与汇总表',
     'dataset_job_profiles': '数据集客户任务资料表',
-    'dataset_instances': '下载实例在工作台选定的数据集任务及启停状态',
+    'download_instance_tasks': '下载实例选定的任务，每个实例最多一条',
     'dataset_objects': '数据集对象清单、执行租约及交付结果表',
     'dataset_delivery_receipts': '数据集正式交付及测试核验回执表',
     'workers': '实例工作进程心跳表',

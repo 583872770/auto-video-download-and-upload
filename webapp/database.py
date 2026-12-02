@@ -7,7 +7,7 @@ from pathlib import Path
 import threading
 from datetime import datetime
 
-from sqlalchemy import (BigInteger, Column, Float as SAFloat, Index, Integer, MetaData, String,
+from sqlalchemy import (BigInteger, CheckConstraint, Column, Float as SAFloat, Index, Integer, MetaData, String,
                         Table, Text as SAText, create_engine, event, func, inspect, select, text)
 from sqlalchemy.dialects.mysql import DOUBLE, LONGTEXT, insert as mysql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -259,16 +259,19 @@ dataset_jobs = Table('dataset_jobs', metadata,
     *(Column(key, BigInteger, nullable=False, server_default='0') for key in
       ('total', 'total_bytes', 'completed', 'completed_bytes', 'failed')), schema=dataset_schema)
 Index('ix_dataset_jobs_created', dataset_jobs.c.created_at, dataset_jobs.c.id)
-# 客户资料由任务中心维护。实例在工作台启动时绑定任务，暂停后保留选择。
 dataset_job_profiles = Table('dataset_job_profiles', metadata,
     Column('job_id', String(32), primary_key=True),
     Column('customer', String(200), nullable=False),
     Column('storage', Text, nullable=False), schema=dataset_schema)
-dataset_instances = Table('dataset_instances', metadata,
+download_instance_tasks = Table('download_instance_tasks', metadata,
     Column('job_id', String(32), nullable=False),
     Column('instance_id', String(64), primary_key=True),
-    Column('state', String(16), nullable=False), schema=dataset_schema)
-Index('ix_dataset_instances_job', dataset_instances.c.job_id, dataset_instances.c.state)
+    Column('task_type', String(16), nullable=False),
+    Column('dataset_state', String(16)),
+    CheckConstraint("(task_type = 'youtube' AND dataset_state IS NULL) OR "
+                    "(task_type = 'huggingface' AND dataset_state IS NOT NULL AND "
+                    "dataset_state IN ('paused', 'running', 'stopping'))", name='ck_download_instance_task_source'))
+Index('ix_download_instance_tasks_job', download_instance_tasks.c.job_id, download_instance_tasks.c.task_type)
 dataset_objects = Table('dataset_objects', metadata,
     Column('seq', BigInteger().with_variant(Integer, 'sqlite'), primary_key=True, autoincrement=True),
     Column('job_id', String(32), nullable=False),

@@ -2,7 +2,9 @@
 from sqlalchemy import or_, select
 from werkzeug.exceptions import Conflict
 
-from webapp.database import dataset_instances, dataset_jobs, dataset_objects, delivery_work, instances, settings, tasks
+from webapp.database import download_instance_tasks as assignments
+from webapp.database import dataset_jobs, dataset_objects, delivery_work, download_lists, instances, settings, tasks
+from webapp.instance_tasks import video_selection
 from webapp.fleet import database_time
 
 
@@ -33,9 +35,10 @@ def dataset_in_flight(now, instance_ids):
 
 def active_datasets(now, instance_ids):
     return select(dataset_jobs.c.id, dataset_jobs.c.name, dataset_jobs.c.paused).join(
-        dataset_instances, dataset_instances.c.job_id == dataset_jobs.c.id).where(
-        dataset_instances.c.instance_id.in_(instance_ids), dataset_jobs.c.state.in_(DATASET_ACTIVE_STATES),
-        or_((dataset_jobs.c.paused == 0) & (dataset_instances.c.state == 'running'),
+        assignments, assignments.c.job_id == dataset_jobs.c.id).where(
+        assignments.c.task_type == 'huggingface', assignments.c.instance_id.in_(instance_ids),
+        dataset_jobs.c.state.in_(DATASET_ACTIVE_STATES),
+        or_((dataset_jobs.c.paused == 0) & (assignments.c.dataset_state == 'running'),
             dataset_in_flight(now, instance_ids)))
 
 
@@ -61,12 +64,15 @@ def video_postprocessing(db, instance_ids=None):
 
 def require_video_idle(db, store, instance_ids):
     if store.fleet:
-        enabled = db.execute(select(instances.c.id).join(settings,
-            settings.c.key == 'workbench_job:' + instances.c.id).where(instances.c.id.in_(instance_ids),
-            instances.c.paused == 0, instances.c.stop_requested == 0, settings.c.value != '').limit(1)).first()
+        enabled = db.execute(select(instances.c.id).join(assignments,
+            assignments.c.instance_id == instances.c.id).where(instances.c.id.in_(instance_ids),
+            instances.c.paused == 0, instances.c.stop_requested == 0,
+            assignments.c.task_type == 'youtube').limit(1)).first()
         running = tasks.c.instance_id.in_(instance_ids)
     else:
-        enabled = not store.downloads_paused(db) and store._released_queued_count(db)
+        enabled = not store.downloads_paused(db) and (db.execute(select(download_lists.c.id).where(
+            download_lists.c.id == video_selection('local').scalar_subquery(), download_lists.c.released == 1)
+            ).first() or store._released_queued_count(db))
         running = True
     if (enabled or db.execute(select(tasks.c.id).where(running, tasks.c.action == 'download',
             tasks.c.status == 'running').limit(1)).first()

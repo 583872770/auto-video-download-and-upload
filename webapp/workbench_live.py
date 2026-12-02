@@ -6,7 +6,8 @@ import time
 from sqlalchemy import func, select
 from sqlalchemy.exc import OperationalError
 
-from webapp.database import counters, delivery_work, settings, tasks
+from webapp.database import counters, delivery_work, tasks
+from webapp.instance_tasks import video_selection
 from webapp.diagnostics import safe_text
 from webapp.wait_diagnostics import task_wait
 
@@ -119,11 +120,6 @@ def live_snapshot(cache, identity):
                 measured=len(measured), speed=sum(measured)))
 
 
-def selected_job(store, db, identity):
-    key = 'workbench_job:' + identity if store.fleet else 'selected_download_job'
-    return db.execute(select(settings.c.value).where(settings.c.key == key)).scalar_one_or_none()
-
-
 def queue_queries(identity, batch, stamp):
     pending = (tasks.c.status == 'queued', tasks.c.action == 'download')
     processing = delivery_work.join(tasks, tasks.c.id == delivery_work.c.task_id)
@@ -146,7 +142,7 @@ def publish_queue(store):
     stamp = time.time()
     counts = dict.fromkeys(QUEUE, 0)
     with store.connect() as db:
-        batch = selected_job(store, db, identity)
+        batch = db.execute(video_selection(identity)).scalar_one_or_none()
         paused = store.claims_paused(db)
         queries = queue_queries(identity, batch, stamp)
         def count(statement):
@@ -173,7 +169,7 @@ def publish_queue(store):
 def queue_details(store, identity, kind, cursor):
     stamp = time.time()
     with store.connect() as db:
-        batch = selected_job(store, db, identity)
+        batch = db.execute(video_selection(identity)).scalar_one_or_none()
         queries = queue_queries(identity, batch, stamp)
         if kind != 'processing' and not batch:
             return dict(items=[], next_cursor=None)

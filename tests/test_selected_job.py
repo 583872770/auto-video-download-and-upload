@@ -210,14 +210,13 @@ class SelectedJobFleetTests(unittest.TestCase):
             self.assertEqual(task['batch_id'], b)
             worker.update_progress(task['id'], {'stage':'downloading','percent':25,'speed':1000}, owner)
         payload = self.client.get('/api/instances').json
-        current = self.client.get('/api/jobs/system/status').json['selected_job']
-        self.assertEqual(payload['execution']['selected_job']['id'], current['id'])
-        self.assertEqual(current['id'], b)
+        current = self.client.get(f'/api/jobs/{b}').json
         self.assertEqual(current['running'], 2)
         workers = [item for item in payload['items'] if item['id'] in ('alpha', 'beta')]
         self.assertTrue(all(item['role'] == 'hybrid' for item in payload['items']))
         self.assertEqual(sum(item['running'] for item in workers), current['running'])
         for item in workers:
+            self.assertEqual(item['selected_job']['id'], b)
             self.assertEqual(item['current_tasks'][0]['batch_id'], b)
             self.assertEqual(item['current_tasks'][0]['progress']['percent'], 25)
             self.assertEqual(item['speed'], 1000)

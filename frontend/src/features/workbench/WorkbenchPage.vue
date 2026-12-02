@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { RouterLink, useRoute, useRouter } from 'vue-router';
 import { api } from '../../api';
 import { bootstrap } from '../../bootstrap';
@@ -16,8 +16,10 @@ import DeliverySpeedPanel from './DeliverySpeedPanel.vue';
 import ProcessPanel from './ProcessPanel.vue';
 import WorkbenchSpeeds from './WorkbenchSpeeds.vue';
 import DatasetTaskControls from './DatasetTaskControls.vue';
+import DownloadTaskPicker from './DownloadTaskPicker.vue';
+import { saveTaskSelection } from './taskSelection';
 import type { Capacity } from './contracts';
-import { jobStates, taskSources, type CustomerTask, type Page } from '../jobs/contracts';
+import { jobStates } from '../jobs/contracts';
 const route = useRoute(),
   router = useRouter(),
   instances = useInstances(),
@@ -28,15 +30,9 @@ const localBusy = ref(false),
   message = ref(''),
   failure = ref('');
 const busy = computed(() => localBusy.value || headerStatus.busy);
-const selection = computed({
-  get: () => headerStatus.selection,
-  set: (id) => headerStatus.choose(id),
-});
-const query = ref(''),
-  jobs = useResource<Page<CustomerTask>>(),
-  status = useResource<Capacity>();
-const jobItems = computed(() => jobs.data.value?.items || []),
-  stopping = ref(false);
+const selection = computed(() => headerStatus.selection);
+const status = useResource<Capacity>();
+const stopping = ref(false);
 const job = computed(() => headerStatus.chosen);
 const dataset = computed(() => headerStatus.dataset);
 const selectedTask = computed(
@@ -52,12 +48,21 @@ const scopeDescription = computed(() =>
     : '当前所有启停和领取操作只作用于此实例。请先选择一个任务。',
 );
 const queue = computed(() => headerStatus.data);
+const assignedTask = computed(() => {
+  const id = queue.value?.selected_job_id;
+  if (!id) return;
+  return selectedTask.value?.id === id
+    ? selectedTask.value
+    : { id, name: '当前实例所选任务', customer: '' };
+});
 const selectedMatches = computed(() => !!job.value && job.value.id === selection.value);
 const selectedSource = computed(() =>
   dataset.value ? 'huggingface' : selectedMatches.value ? 'youtube' : null,
 );
 const selectionLock = computed(() => queue.value?.selection_lock);
-const pickerDisabled = computed(() => busy.value || !queue.value || !!selectionLock.value);
+const pickerDisabled = computed(() =>
+  !editable || busy.value || !queue.value || !!selectionLock.value || !!headerStatus.error,
+);
 const lockHint = computed(() => {
   switch (selectionLock.value?.reason) {
     case 'active':
@@ -93,25 +98,6 @@ const instanceQuery = computed(() =>
   instances.selectedId ? { instance_id: instances.selectedId } : {},
 );
 useLeaveGuard(() => ({ dirty: false, busy: busy.value }));
-async function loadJobs(more = false) {
-  const previous = jobs.data.value?.items || [];
-  const params = new URLSearchParams({ q: query.value, limit: '50' });
-  if (more && jobs.data.value?.next_cursor) params.set('cursor', jobs.data.value.next_cursor);
-  await jobs.load(async (signal) => {
-    const result = await api.request<Page<CustomerTask>>('/api/jobs/catalog?' + params, { signal });
-    return { ...result, items: more ? [...previous, ...result.items] : result.items };
-  });
-}
-function refreshJobChoices() {
-  if (ready.value && !pickerDisabled.value) void loadJobs();
-}
-onMounted(() => {
-  window.addEventListener('focus', refreshJobChoices);
-  void loadJobs();
-});
-onUnmounted(() => {
-  window.removeEventListener('focus', refreshJobChoices);
-});
 async function refreshCapacity(signal?: AbortSignal, poll = false): Promise<boolean | undefined> {
   if (!ready.value || busy.value || !selectedMatches.value) return undefined;
   const scope = instances.scope();
@@ -126,15 +112,7 @@ async function clearPreviewLink() {
   delete query.job;
   await router.replace({ path: route.path, query, hash: route.hash });
 }
-watch(
-  selection,
-  (id, previous) => {
-    status.clear();
-    message.value = failure.value = '';
-    if (!id && previous) void loadJobs();
-  },
-  { flush: 'sync' },
-);
+watch(selection, () => status.clear());
 watch(
   () => instances.selectedId,
   () => {
@@ -145,7 +123,7 @@ watch(
 watch(
   () => route.query.job,
   (value) => {
-    if (typeof value === 'string' && !selectionLock.value && !busy.value) selection.value = value;
+    if (typeof value === 'string' && !selectionLock.value && !busy.value) void headerStatus.choose(value);
   },
   { immediate: true },
 );
@@ -153,6 +131,23 @@ watch(queue, (value) => {
   if (value && typeof route.query.job === 'string' && route.query.job !== selection.value)
     void clearPreviewLink();
 });
+async function selectTask(id: string | null) {
+  if (pickerDisabled.value || !queue.value) return;
+  const scope = instances.scope();
+  localBusy.value = headerStatus.busy = true;
+  failure.value = message.value = '';
+  try {
+    await saveTaskSelection(id, queue.value.selected_job_id, scope);
+    await clearPreviewLink();
+    message.value = id ? '已为当前实例选择任务。' : '已取消当前实例的任务选择。';
+  } catch (error) {
+    failure.value = error instanceof Error ? error.message : String(error);
+  } finally {
+    headerStatus.busy = false;
+    await headerStatus.invalidate(true);
+    localBusy.value = false;
+  }
+}
 async function control(action: 'start' | 'pause' | 'stop') {
   if (!editable || busy.value || !queue.value || (action === 'start' && !canStart.value)) return;
   const scope = instances.scope();
@@ -179,7 +174,7 @@ async function control(action: 'start' | 'pause' | 'stop') {
     failure.value = error instanceof Error ? error.message : String(error);
   } finally {
     headerStatus.busy = false;
-    await headerStatus.invalidate();
+    await headerStatus.invalidate(started);
     localBusy.value = false;
     if (started) await clearPreviewLink();
   }
@@ -210,45 +205,13 @@ watch(selectedMatches, (isVideo) => {
     <p v-if="message" class="notice" role="status">{{ message }}</p>
     <section class="card download-console">
       <div class="download-picker">
-        <form class="toolbar" @submit.prevent="loadJobs()">
-          <input
-            id="download-job-search"
-            v-model="query"
-            :disabled="pickerDisabled"
-            aria-label="搜索下载任务"
-            placeholder="搜索客户或任务名称"
-            maxlength="200"
-          /><button :disabled="pickerDisabled || jobs.loading.value">搜索任务</button
-          ><button
-            id="download-jobs-more"
-            type="button"
-            :disabled="!jobs.data.value?.next_cursor || jobs.loading.value || pickerDisabled"
-            @click="loadJobs(true)"
-          >
-            加载更多任务
-          </button>
-        </form>
-        <p v-if="jobs.error.value" class="form-error" role="alert">{{ jobs.error.value }}</p>
-        <label
-          >下载任务<select
-            id="download-job"
-            v-model="selection"
-            :disabled="pickerDisabled"
-            :aria-describedby="lockHint ? 'download-job-lock' : 'download-job-note'"
-            @change="clearPreviewLink"
-          >
-            <option value="">请选择任务</option>
-            <option
-              v-if="selection && selectedTask && !jobItems.some((item) => item.id === selection)"
-              :value="selection"
-            >
-              {{ selectedTask.name }}
-            </option>
-            <option v-for="item in jobItems" :key="item.id" :value="item.id">
-              {{ taskSources[item.task_type] }} · {{ item.customer }} / {{ item.name }}
-            </option>
-          </select></label
-        >
+        <DownloadTaskPicker
+          id="download-job"
+          :selected="assignedTask"
+          :disabled="pickerDisabled"
+          :described-by="lockHint ? 'download-job-lock' : 'download-job-note'"
+          @select="selectTask"
+        />
         <p v-if="headerStatus.error" class="form-error" role="alert">
           {{ headerStatus.error }} <button @click="headerStatus.refresh()">重试</button>
         </p>
@@ -257,7 +220,7 @@ watch(selectedMatches, (isVideo) => {
         <p id="download-job-note">
           {{
             selectedTask
-              ? selectedTask.customer + ' / ' + selectedTask.name
+              ? (assignedTask?.id !== selectedTask.id ? '正在预览 · ' : '') + selectedTask.customer + ' / ' + selectedTask.name
               : selection
                 ? '正在读取所选任务…'
                 : '请选择任务，选择本身不会开始下载。'
