@@ -6,8 +6,7 @@ import unittest
 from unittest.mock import patch
 import uuid
 
-from webapp.database import dataset_delivery_receipts, deliveries, delivery_artifacts, download_sessions, settings, test_files
-from webapp.statistics import SESSION_OWNER_PREFIX
+from webapp.database import dataset_delivery_receipts, deliveries, delivery_artifacts, download_sessions, test_files
 from webapp.store import TaskStore
 
 
@@ -154,15 +153,6 @@ class OutputHistoryTests(unittest.TestCase):
         self.assertEqual(sum(point['file_count'] for point in points), 3)
         self.assertEqual(self.delivery_speed('beta', source='huggingface')['points'][-1]['mbps'], 16)
         self.assertEqual(self.delivery_speed()['points'][-1]['mbps'], 4)
-
-    def test_delivery_speed_uses_receipts_for_old_sessions_without_saved_owner(self):
-        self.add(-20, 30_000_000, instance='alpha', testing=True)
-        with self.store.connect() as db:
-            self.store.statistics.stop_session(db, 'alpha')
-            db.execute(settings.delete().where(settings.c.key == SESSION_OWNER_PREFIX + self.identity))
-        self.assertEqual(self.delivery_speed('alpha')['points'][-1]['mbps'], 8)
-        self.assertEqual(self.delivery_speed('beta')['points'][-1]['file_count'], 0)
-
 
 if __name__ == '__main__':
     unittest.main()

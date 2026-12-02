@@ -123,7 +123,9 @@ class HybridHotPolicyTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.json)
         for video in ['npNnbj46_ik','2Gu7q-KUXCk','WMu6ANTg8mk']:
             self.a.create('download', {'urls':['https://youtu.be/'+video]})
-        self.a.activate_download_lists()
+        with self.a.connect() as db:
+            self.a.fleet.activate(db)
+        self.a.set_downloads_paused(False)
         self.a.fleet.control('alpha', {'action':'resume'})
         self.b.fleet.control('beta', {'action':'resume'})
         old = self.a.claim(self.a.owner)
@@ -149,7 +151,7 @@ class StandaloneHotPolicyTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.json)
         for video in ['npNnbj46_ik', '2Gu7q-KUXCk']:
             self.store.create('download', {'base': str(self.root), 'urls': ['https://youtu.be/' + video]})
-        self.store.activate_download_lists()
+        self.store.set_downloads_paused(False)
         old = self.store.claim(self.store.owner)
         response = self.client.put('/api/config', json={'youtube_start_interval': 120}, headers=self.headers)
         self.assertEqual(response.status_code, 200, response.json)

@@ -19,6 +19,7 @@ export interface ConsoleConfig {
   youtube_cookie_pool_start_interval: number;
   download_task_limit: number;
   download_auto_reduce: boolean;
+  dataset_file_concurrency: number;
   youtube_hourly_start_limit: number;
   youtube_daily_start_limit: number;
   postprocess_limit: number;
@@ -129,6 +130,10 @@ export const constraints: Partial<Record<ConfigKey, readonly [number, number]>> 
     0,
     64
   ],
+  "dataset_file_concurrency": [
+    0,
+    2147483647
+  ],
   "youtube_hourly_start_limit": [
     0,
     5000
@@ -210,6 +215,7 @@ export const defaultConfig: ConsoleConfig = {
   "youtube_cookie_pool_start_interval": 5,
   "download_task_limit": 0,
   "download_auto_reduce": true,
+  "dataset_file_concurrency": 0,
   "youtube_hourly_start_limit": 30,
   "youtube_daily_start_limit": 720,
   "postprocess_limit": 2,

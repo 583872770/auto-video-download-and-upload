@@ -59,7 +59,7 @@ def record_delivery(db, job, instance, session_id, size):
 
 
 def session_status(db, job, instance, stamp):
-    if instance not in job['instances'] or job['state'] not in DATASET_ACTIVE_STATES:
+    if not job['selected_here'] or job['state'] not in DATASET_ACTIVE_STATES:
         return None
     session = read_session(db, job['id'], instance)
     if not session:

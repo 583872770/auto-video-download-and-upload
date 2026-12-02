@@ -24,6 +24,30 @@ class ConfigurationService:
                        config_path=str(self.context.config_path), media_directory='由任务中心的文件保存配置决定',
                        instance_id=self.context.fleet.id if self.context.fleet else None)
 
+    def dataset_capacity(self):
+        fleet = self.context.fleet
+        if fleet and fleet.can_manage and not (has_request_context() and g.fleet_rpc):
+            target = self.context.dependencies.selected_id()
+            if target != fleet.id:
+                return self.context.dependencies.rpc(fleet, target, '/api/config/dataset-capacity')
+        from sqlalchemy import func, select
+        from webapp.database import dataset_jobs as jobs, dataset_objects as objects
+        from webapp.datasets.transfer import clock, file_capacity_limits
+        from webapp.throughput import resource_limits
+        store = self.context.store
+        with store.connect() as db:
+            active_jobs = db.execute(select(jobs.c.id).where(
+                jobs.c.state.in_(('scanning', 'transferring')))).scalars().all()
+            inflight = 0
+            if active_jobs:
+                inflight = db.execute(select(func.count()).select_from(objects).where(
+                    objects.c.job_id.in_(active_jobs), objects.c.instance_id == (fleet.id if fleet else 'local'),
+                    objects.c.state == 'running', objects.c.lease_until > clock(db, store))).scalar_one()
+        config, _ = self.context.settings()
+        effective, requested = file_capacity_limits(resource_limits(), config)
+        return dict(configured_limit=config.get('dataset_file_concurrency', 0),
+                    effective_limit=effective, inflight=inflight, memory_limited=effective < requested)
+
     def update_config(self, data):
         if self.context.fleet and self.context.fleet.can_manage and not (has_request_context() and g.fleet_rpc):
             from webapp.services.instances import update_configuration

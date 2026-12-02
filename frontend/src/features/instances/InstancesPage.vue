@@ -7,7 +7,6 @@ import { useResource } from '../../composables/resource';
 import { useOperation } from '../../composables/operation';
 import { usePolling } from '../../composables/polling';
 import { useLeaveGuard } from '../../composables/leaveGuard';
-import { confirmAction } from '../../composables/dialogs';
 import { bootstrap } from '../../bootstrap';
 import { useInstances } from '../../stores/instances';
 interface Instance {
@@ -19,12 +18,13 @@ interface Instance {
   paused: boolean;
   running: number;
   transferring: number;
-  speed: number;
+  speed: number | null;
+  scanning?: boolean;
   stop_requested: boolean;
   cleaning_temporary?: boolean;
   error: string;
   cookie_count: number;
-  selected_job?: { name: string; customer: string };
+  selected_job?: { name: string; customer: string; task_type?: 'huggingface'; state?: string };
   concurrency?: { effective_limit: number };
   role: string;
 }
@@ -42,6 +42,22 @@ const resource = useResource<Fleet>(),
   names = reactive<Record<string, string>>({});
 const dirty = computed(() => limitDirty.value || Object.keys(names).length > 0);
 const editable = bootstrap().role === 'admin';
+function executionStatus(item: Instance) {
+  if (!item.online) return '离线';
+  if (item.cleaning_temporary) return '清理临时文件中';
+  if (item.selected_job?.task_type === 'huggingface') {
+    if (item.selected_job.state === 'complete') return '已完成';
+    if (item.selected_job.state === 'failed') return '部分文件失败';
+    if (item.selected_job.state === 'scan_failed') return '清单生成失败';
+    if (item.stop_requested) return '已停止';
+    if (item.paused) return item.running ? '暂停领取 · 正在收尾' : '已暂停领取';
+    if (item.selected_job.state === 'scanning') return '生成文件清单';
+    return item.transferring ? '文件处理中' : '已启动 · 等待领取文件';
+  }
+  if (!item.paused) return '已启动';
+  if (item.running) return item.stop_requested ? '正在停止' : '暂停领取 · 正在收尾';
+  return item.stop_requested ? '已停止' : '已暂停领取';
+}
 const items = computed(
   () =>
     resource.data.value?.items.filter(
@@ -58,26 +74,19 @@ async function refresh(signal?: AbortSignal) {
   if (resource.data.value) instances.updateNames(resource.data.value.items);
   if (!limitDirty.value && resource.data.value) limit.value = resource.data.value.global_limit;
 }
-async function save(id: string, action?: string) {
+async function save(id: string) {
   await op.run(async () => {
-    if (
-      action === 'stop' &&
-      !(await confirmAction(
-        `停止「${id}」并删除本地待处理和下载中的临时文件？下次开始时重新下载。`,
-      ))
-    )
-      return;
     const result = await api.request<{ message: string }>(
       '/api/instances/' + encodeURIComponent(id),
       {
         method: 'PUT',
-        body: action ? { action } : { name: names[id] },
+        body: { name: names[id] },
         timeoutMs: 90000,
       },
     );
     await refresh();
     if (resource.error.value) throw new Error('操作已提交，状态读取失败，请重新读取核对。');
-    if (!action) delete names[id];
+    delete names[id];
     op.message.value = result.message;
   });
 }
@@ -106,7 +115,7 @@ usePolling(
       <div>
         <span class="eyebrow">DOWNLOAD INSTANCES</span>
         <h1>下载实例</h1>
-        <p>每张卡片管理对应实例；全局并发上限影响全部实例。</p>
+        <p>实例可以在工作台运行 YouTube 或 Hugging Face 任务。</p>
       </div>
       <button @click="refresh()">刷新</button>
     </div>
@@ -119,12 +128,12 @@ usePolling(
       level="global"
       purpose="view"
       target="全部下载实例"
-      description="全局并发约束所有实例；下方实例卡片中的操作仅影响该卡片对应实例。"
+      description="全局并发约束所有实例的 YouTube 下载，Hugging Face 文件并发按实例设置。"
     />
     <form v-if="resource.data.value" class="card toolbar" @submit.prevent="saveLimit">
       <span class="badge">全局配置 · 全部实例共用</span
       ><label
-        >全局并发上限<input
+        >YouTube 全局并发上限<input
           v-model.number="limit"
           type="number"
           min="0"
@@ -144,24 +153,31 @@ usePolling(
             item.id === resource.data.value?.instance_id ? '本机入口' : ''
           }}</small>
         </h2>
-        <span>{{
-          !item.online ? '离线' : item.paused ? (item.running ? '正在停止' : '已停止') : '已启动'
-        }}</span>
+        <span>{{ executionStatus(item) }}</span>
       </div>
       <p class="muted">实例操作 · 仅影响 {{ item.name }}</p>
       <p v-if="item.error" class="form-error">{{ item.error }}</p>
       <p>
+        <span v-if="item.selected_job" class="badge">{{
+          item.selected_job.task_type === 'huggingface' ? 'Hugging Face' : 'YouTube'
+        }}</span>
         {{
           item.selected_job
-            ? item.selected_job.customer + ' / ' + item.selected_job.name
+            ? [item.selected_job.customer, item.selected_job.name].filter(Boolean).join(' / ')
             : '尚未选择任务'
         }}
       </p>
-      <p>
+      <p v-if="item.selected_job?.task_type === 'huggingface'">
+        在途文件 {{ item.online ? item.transferring : '—' }}
+        <template v-if="item.online && item.scanning"> · 正在扫描清单</template>
+        · 下载速度
+        {{ item.online && item.speed !== null ? (item.speed / 1e6).toFixed(2) + ' MB/s' : '—' }}
+      </p>
+      <p v-else>
         处理中 {{ item.online ? item.running : '—' }} · 传输中
         {{ item.online ? item.transferring : '—' }} · 速度
-        {{ item.online ? (item.speed / 1e6).toFixed(2) + ' MB/s' : '—' }} · 有效传输上限
-        {{ item.online ? (item.concurrency?.effective_limit ?? '待采样') : '—' }}
+        {{ item.online && item.speed !== null ? (item.speed / 1e6).toFixed(2) + ' MB/s' : '—' }}
+        · 有效传输上限 {{ item.online ? (item.concurrency?.effective_limit ?? '待采样') : '—' }}
       </p>
       <div class="actions">
         <RouterLink
@@ -172,35 +188,20 @@ usePolling(
             ['deployment', '部署配置'],
           ]"
           :key="path"
-          :to="{ path: '/' + path, query: { instance_id: item.id } }"
+          :to="{
+            path: '/' + path,
+            query: { instance_id: item.id },
+            hash:
+              path !== 'settings'
+                ? ''
+                : item.selected_job?.task_type === 'huggingface'
+                  ? '#huggingface'
+                  : '#youtube',
+          }"
           >{{ label }}</RouterLink
         >
       </div>
-      <div class="actions">
-        <button
-          :disabled="
-            !editable ||
-            op.busy.value ||
-            !item.online ||
-            !item.paused ||
-            item.cleaning_temporary ||
-            (item.stop_requested && item.running > 0)
-          "
-          @click="save(item.id, 'resume')"
-        >
-          启动</button
-        ><button
-          :disabled="!editable || op.busy.value || item.paused"
-          @click="save(item.id, 'drain')"
-        >
-          完成当前后停止</button
-        ><button
-          :disabled="!editable || op.busy.value || !item.online || item.cleaning_temporary"
-          @click="save(item.id, 'stop')"
-        >
-          {{ item.cleaning_temporary ? '清理临时文件中' : '立即停止' }}
-        </button>
-      </div>
+      <p class="muted instance-control-hint">启停、暂停领取和立即停止统一在下载工作台操作。</p>
       <details>
         <summary>实例详情与名称</summary>
         <p>ID：{{ item.id }}<br />主机：{{ item.host }}<br />素材目录：{{ item.directory }}</p>

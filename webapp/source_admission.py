@@ -26,9 +26,8 @@ def dataset_files_in_flight(now, instance_ids=None, *, job_id=None):
     return leased.exists()
 
 
-def dataset_in_flight(now, instance_ids=None):
-    # 扫描租约属于整项任务。只有文件租约能准确归属到实例。
-    return or_(dataset_jobs.c.scan_owner.is_not(None) & (dataset_jobs.c.scan_until > now),
+def dataset_in_flight(now, instance_ids):
+    return or_(dataset_jobs.c.scan_instance_id.in_(instance_ids) & (dataset_jobs.c.scan_until > now),
                dataset_files_in_flight(now, instance_ids))
 
 
@@ -36,7 +35,8 @@ def active_datasets(now, instance_ids):
     return select(dataset_jobs.c.id, dataset_jobs.c.name, dataset_jobs.c.paused).join(
         dataset_instances, dataset_instances.c.job_id == dataset_jobs.c.id).where(
         dataset_instances.c.instance_id.in_(instance_ids), dataset_jobs.c.state.in_(DATASET_ACTIVE_STATES),
-        or_(dataset_jobs.c.paused == 0, dataset_in_flight(now, instance_ids)))
+        or_((dataset_jobs.c.paused == 0) & (dataset_instances.c.state == 'running'),
+            dataset_in_flight(now, instance_ids)))
 
 
 def require_dataset_idle(db, store, instance_ids, *, except_job=None):

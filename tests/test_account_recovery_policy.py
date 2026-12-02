@@ -104,14 +104,11 @@ class AccountRecoveryPolicyTests(unittest.TestCase):
         self.assertEqual(status['capacity_summary']['available_sessions'], 0)
         self.assertEqual(status['capacity_summary']['manual_sessions'], 3)
         restarted = self.pool()
-        with self.assertRaises(PipelineBusy) as waiting:
+        with patch('webapp.youtube_auth.probe') as probe, self.assertRaises(PipelineBusy) as waiting:
             with restarted.assignment():
                 self.fail('Manually halted account was admitted')
         self.assertEqual(waiting.exception.wait_scope, 'manual_account')
-        with patch('webapp.youtube_auth.probe') as probe:
-            result = YouTubeAuth(self.store).check_startup(self.config, self.base, force=True)
-            self.assertEqual(result['state'], 'waiting')
-            probe.assert_not_called()
+        probe.assert_not_called()
 
     def test_account_rejection_does_not_invalidate_other_login_caches(self):
         auth = YouTubeAuth(self.store)

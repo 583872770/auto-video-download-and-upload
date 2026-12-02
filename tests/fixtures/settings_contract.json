@@ -23,6 +23,7 @@
     "youtube_cookie_pool_start_interval": 5,
     "download_task_limit": 0,
     "download_auto_reduce": true,
+    "dataset_file_concurrency": 0,
     "youtube_hourly_start_limit": 30,
     "youtube_daily_start_limit": 720,
     "postprocess_limit": 2,
@@ -49,6 +50,7 @@
     "oss_upload_limit": 2
   },
   "download_fields": [
+    "dataset_file_concurrency",
     "dir",
     "disk_browser_budget_mb",
     "disk_budget_gb",
@@ -148,6 +150,10 @@
       0,
       5000
     ],
+    "dataset_file_concurrency": [
+      0,
+      2147483647
+    ],
     "postprocess_limit": [
       1,
       8
@@ -219,6 +225,7 @@
   ],
   "local_fields": [
     "browser_executable",
+    "dataset_file_concurrency",
     "disk_browser_budget_mb",
     "disk_budget_gb",
     "disk_cache_budget_mb",

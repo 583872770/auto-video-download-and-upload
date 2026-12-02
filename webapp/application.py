@@ -54,7 +54,7 @@ def initialize_application(import_name, config_path=None, state_dir=None, *, env
                       or os.environ.get('VIDEO_DATABASE_URL') or store.fleet
                       or store.db.mysql or state_dir is None)
     if startup_report:
-        startup_report('数据库已就绪，正在初始化素材库与实例配置…')
+        startup_report('数据库已就绪，正在初始化实例配置…')
     secret_file = store.directory / 'session.key'
     try:
         with secret_file.open('xb') as output:
@@ -133,15 +133,12 @@ def build_application(import_name, config_path=None, state_dir=None, *, start_wo
     from webapp.services.configuration import ConfigurationService
     from webapp.services.cookies import CookieService
     from webapp.services.dashboard import DashboardService
-    from webapp.services.media_library import MediaLibraryService
-    from webapp.services.download_queue import DownloadQueueService
     from webapp.services.preflight import DownloadPreflight
     from webapp.youtube_login import YouTubeLogin
     from webapp.middleware import register_middleware
     from webapp.routes import register_blueprints
     from webapp.routes.configuration import register_configuration_routes
     from webapp.routes.dashboard import register_dashboard_routes
-    from webapp.routes.media import register_media_routes
     from webapp.routes.pages import register_pages_routes
     from webapp.routes.tasks import register_tasks_routes
     from webapp.routes.youtube import register_youtube_routes
@@ -156,11 +153,8 @@ def build_application(import_name, config_path=None, state_dir=None, *, start_wo
     preflight = DownloadPreflight(context)
     configuration = ConfigurationService(context, cookies)
     dashboard = DashboardService(context)
-    media_library = MediaLibraryService(context)
-    queue = DownloadQueueService(context)
     app.extensions['youtube_login'] = YouTubeLogin(context.store.directory, cookies.install_browser_cookie)
     app.extensions['start_account_browser_login'] = cookies.start_browser_login
-    app.extensions['execution_control'].prepare_resume = preflight.prepare_system_resume
 
     register_blueprints(app)
     register_middleware(context)
@@ -174,9 +168,8 @@ def build_application(import_name, config_path=None, state_dir=None, *, start_wo
     register_pages_routes(context)
     register_configuration_routes(context, configuration)
     register_dashboard_routes(context, dashboard)
-    register_youtube_routes(context, cookies, preflight)
-    register_media_routes(context, media_library)
-    register_tasks_routes(context, queue, preflight)
+    register_youtube_routes(context, cookies)
+    register_tasks_routes(context)
     from webapp.notifications import register_notifications
     register_notifications(app, context.store)
 

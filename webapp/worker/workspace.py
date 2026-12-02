@@ -91,10 +91,6 @@ def execute_task(action, payload, report_progress=None, rotation_completed=None,
             report_progress(dict(last_progress))
 
     with lease:
-        if not workspace.test_mode:
-            if store:
-                from webapp.catalog import MediaCatalog
-                MediaCatalog(store).register_root(lease.media_directory)
         report({'stage': 'preparing_workspace'})
         prepared = workspace.prepare()
         prepared['_temporary_directory'] = str(lease.path / '_aux')

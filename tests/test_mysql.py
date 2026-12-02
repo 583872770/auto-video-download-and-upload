@@ -65,7 +65,6 @@ class MySQLFixture:
         self.headers = {'X-CSRF-Token': token}
         self.store = self.app.extensions['task_store']
         self.addCleanup(self.store.db.engine.dispose)
-        self.catalog = self.app.extensions['media_catalog']
 
 
 class StandaloneMySQLFixture(MySQLFixture):
@@ -279,26 +278,19 @@ class MySQLMigrationTests(MySQLFixture, unittest.TestCase):
         self.assertEqual(target.counts()['total'], 1)
         self.assertFalse((self.root / 'target/database.json').exists())
 
-    def test_sqlite_to_mysql_keeps_progress_media_and_existing_log_files(self):
+    def test_sqlite_to_mysql_keeps_progress_and_existing_log_files(self):
         from scripts.migrate_mysql import migrate
         from webapp.store import TaskStore
-        from webapp.catalog import MediaCatalog
         original = TaskStore(self.root / 'sqlite-source')
         task = original.create('download', {'config': {}, 'base': str(self.root),
                                              'batch_id': 'b' * 32, 'urls': ['https://youtu.be/Abcdefghijk']})
         original.update_progress(task['id'], {'percent': 42, 'title': '下载测试 😀'})
         original.log_path(task['id']).write_text('保留原日志', encoding='utf-8')
-        root = self.root / 'videos'
-        root.mkdir()
-        video = root / '下载测试 😀.mp4'
-        video.write_bytes(b'0123456789')
-        MediaCatalog(original).index_file(video, root)
         original.set_downloads_paused(True)
         result = migrate(original.db.url, self.empty_target(), original.directory, activate=True)
         restored = TaskStore(original.directory)
         self.assertTrue(restored.db.mysql)
-        self.assertEqual(result['counts']['media_catalog'], 1)
+        self.assertEqual(result['counts']['tasks'], 1)
         self.assertEqual(restored.get(task['id'])['progress']['percent'], 42)
         self.assertIn('保留原日志', restored.logs(task['id'])['text'])
-        self.assertEqual(MediaCatalog(restored).page(root)['items'][0]['title'], video.stem)
         self.assertEqual(restored.counts(batch_id='b' * 32)['total'], 1)

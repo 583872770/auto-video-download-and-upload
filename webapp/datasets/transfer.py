@@ -27,6 +27,10 @@ class LeaseLost(Exception):
     pass
 
 
+class TransferStopped(Exception):
+    pass
+
+
 def clock(db, store):
     return database_time(db, store.db.mysql)
 
@@ -39,12 +43,11 @@ def transaction(store):
         yield db
 
 
-def candidates(store, instance):
+def selection(store, instance):
     with store.connect() as db:
-        return list(db.execute(select(jobs.c.id, jobs.c.parallel).join(assignments, assignments.c.job_id == jobs.c.id)
-            .where(assignments.c.instance_id == instance, jobs.c.paused == 0,
-                   jobs.c.state.in_(('scanning', 'transferring')))
-            .order_by(jobs.c.created_at, jobs.c.id)))
+        return db.execute(select(jobs.c.id, jobs.c.state, jobs.c.paused, assignments.c.state.label('selection_state'))
+            .join(assignments, assignments.c.job_id == jobs.c.id)
+            .where(assignments.c.instance_id == instance)).first()
 
 
 def current_instance(db, store):
@@ -61,15 +64,15 @@ def claim(store, job_id):
         # 所有对象结算与认领都先锁任务行。分页、下载和上传均在事务外执行。
         job = db.execute(select(jobs).where(jobs.c.id == job_id).with_for_update()).mappings().first()
         instance = current_instance(db, store)
-        assigned = db.execute(select(assignments.c.instance_id).where(
+        assigned = db.execute(select(assignments.c.state).where(
             assignments.c.job_id == job_id, assignments.c.instance_id == instance)).scalar()
-        if not job or job['paused'] or not assigned:
+        if not job or job['paused'] or assigned != 'running':
             return None
         stamp = clock(db, store)
         owner = uuid.uuid4().hex
         if job['state'] == 'scanning' and job['scan_until'] <= stamp:
             db.execute(jobs.update().where(jobs.c.id == job_id)
-                       .values(scan_owner=owner, scan_until=stamp + LEASE))
+                       .values(scan_owner=owner, scan_instance_id=instance, scan_until=stamp + LEASE))
             return dict(job), None, owner
         if job['state'] != 'transferring':
             return None
@@ -156,33 +159,39 @@ def save_page(store, job, owner, entries, cursor):
         state = 'scanning' if cursor else 'transferring' if total else 'complete'
         db.execute(jobs.update().where(jobs.c.id == job['id']).values(
             total=total, total_bytes=saved['total_bytes'] + sum(entry['size'] for entry in fresh),
-            state=state, cursor=cursor, scan_owner=None, scan_until=0, error=None,
+            state=state, cursor=cursor, scan_owner=None, scan_instance_id=None, scan_until=0, error=None,
             transfer_started_at=clock(db, store) if state == 'transferring' else None))
 
 
-def settle(store, job, item, owner, error=None, *, space=False, destination_blocked=False):
+def settle(store, job, item, owner, error=None, *, space=False, destination_blocked=False, stopped=False):
     with transaction(store) as db:
         saved = checked_job(db, store, job, item, owner)
         target = jobs.update().where(jobs.c.id == job['id'])
         if item is None:
+            if stopped:
+                db.execute(target.values(scan_owner=None, scan_instance_id=None, scan_until=0))
+                return
             retry = error.retry
-            db.execute(target.values(state='scanning' if retry else 'scan_failed', scan_owner=None,
+            db.execute(target.values(state='scanning' if retry else 'scan_failed', scan_owner=None, scan_instance_id=None,
                                      scan_until=clock(db, store) + 45 if retry else 0, error=str(error)))
             return
         stamp = clock(db, store)
-        if error is None:
+        if stopped:
+            state = 'queued'
+        elif error is None:
             state = 'complete'
         elif space or destination_blocked or (error.retry and item['attempts'] < 5):
             state = 'queued'
         else:
             state = 'failed'
+        instance = store.fleet.id if store.fleet else 'local'
         db.execute(objects.update().where(objects.c.seq == item['seq']).values(
             state=state, owner=None, lease_until=0,
-            available_at=stamp + min(300, 5 * 2 ** min(item['attempts'], 6)) if state == 'queued' else 0,
-            attempts=item['attempts'] - int(space or destination_blocked), error=str(error) if error else None))
+            instance_id=None if stopped else instance,
+            available_at=stamp + min(300, 5 * 2 ** min(item['attempts'], 6)) if state == 'queued' and not stopped else 0,
+            attempts=item['attempts'] - int(space or destination_blocked or stopped), error=str(error) if error else None))
         if state == 'complete':
             # 租约已在同一事务内校验。回执跟随成功结算提交，由实际完成的实例记账。
-            instance = store.fleet.id if store.fleet else 'local'
             db.execute(dataset_delivery_receipts.insert().values(object_seq=item['seq'],
                 instance_id=instance, completed_at=stamp, size=item['size']))
             metrics.record_delivery(db, job['id'], instance, item['session_id'], item['size'])
@@ -191,6 +200,9 @@ def settle(store, job, item, owner, error=None, *, space=False, destination_bloc
         parent = 'transferring'
         if completed + failed == saved['total']:
             parent = 'failed' if failed else 'complete'
+        if destination_blocked:
+            db.execute(assignments.update().where(assignments.c.job_id == job['id'],
+                assignments.c.state == 'running').values(state='paused'))
         db.execute(target.values(state=parent, busy=saved['busy'] - 1,
             completed=completed, failed=failed,
             completed_bytes=saved['completed_bytes'] + (item['size'] if state == 'complete' else 0),
@@ -211,14 +223,25 @@ def verify_source(store, settings, job, item, token, guard, received=None):
             guard()
 
 
-def run_one(store, settings, claimed, received=None):
+def run_one(store, settings, claimed, received=None, cancellation=None):
     job, item, owner = claimed
     error = None
     space = False
     destination_blocked = False
     mode = job['storage_mode']
-    with heartbeat(store, job, item, owner) as guard:
+    with heartbeat(store, job, item, owner) as check_lease:
+        def guard():
+            check_lease()
+            if cancellation is not None and cancellation.is_set():
+                raise TransferStopped()
+
+        def on_received(size):
+            guard()
+            if received is not None:
+                received(size)
+
         try:
+            guard()
             secret = AccountSecrets().decrypt(job)
             token = secret.get('hf_token')
             storage = storage_settings(job, secret)
@@ -231,11 +254,14 @@ def run_one(store, settings, claimed, received=None):
                 save_page(store, job, owner, entries, cursor)
                 return
             if mode == 'test':
-                verify_source(store, settings, job, item, token, guard, received)
+                verify_source(store, settings, job, item, token, guard, on_received)
             else:
                 publish = DATASET_DESTINATIONS[mode]
-                publish(store, settings, job, item, storage, token, guard, received)
-            guard()
+                publish(store, settings, job, item, storage, token, guard, on_received)
+        except TransferStopped:
+            # 先退出传输和临时文件上下文，再释放租约，其他实例才可重新领取。
+            settle(store, job, item, owner, stopped=True)
+            return
         except LeaseLost:
             raise
         except io.TransferError as failure:
@@ -257,15 +283,24 @@ def run_one(store, settings, claimed, received=None):
             else:
                 # SDK 异常可能携带已签名地址，不写入接口、数据库或日志。
                 error = io.TransferError(f'数据集传输失败（{type(failure).__name__}），请检查凭据、网络和运行环境。')
-        settle(store, job, item, owner, error, space=space, destination_blocked=destination_blocked)
+        if error is not None and cancellation is not None and cancellation.is_set():
+            settle(store, job, item, owner, stopped=True)
+        else:
+            settle(store, job, item, owner, error, space=space, destination_blocked=destination_blocked)
 
 
 def worker_capacity(resources):
     # 使分片缓冲占用随实例可用内存收缩。单对象最多两路，每路含分段与 SDK 缓冲。
     budget = min(resources['memory_available'] // 3, resources['memory_total'] // 4)
     limit = max(1, min(MAX_FILE_CONCURRENCY, int(budget // (80 * io.MIB))))
-    automatic = min(limit, MAX_AUTOMATIC_WORKERS, max(4, int(resources['cpu_cores'] * 2)))
+    automatic = min(MAX_AUTOMATIC_WORKERS, max(4, int(resources['cpu_cores'] * 2)))
     return limit, automatic
+
+
+def file_capacity_limits(resources, config):
+    maximum, automatic = worker_capacity(resources)
+    requested = config.get('dataset_file_concurrency', 0) or automatic
+    return min(maximum, requested), requested
 
 
 def start_worker(store, settings):
@@ -279,8 +314,8 @@ def start_worker(store, settings):
             meter = metrics.DownloadMeter()
             next_sample = 0
             with ThreadPoolExecutor(max_workers=MAX_FILE_CONCURRENCY, thread_name_prefix='dataset-transfer') as pool:
-                pending = {}
-                offset = 0
+                pending = set()
+                cancellation = threading.Event()
                 while True:
                     try:
                         now = time.monotonic()
@@ -290,31 +325,28 @@ def start_worker(store, settings):
                             next_sample = now + 1.5
                         for future in tuple(pending):
                             if future.done():
-                                pending.pop(future)
+                                pending.remove(future)
                                 try:
                                     future.result()
                                 except LeaseLost:
                                     pass
                                 except Exception as error:
                                     LOGGER.warning('数据集文件执行暂不可用（%s）。', type(error).__name__)
-                        maximum, automatic = worker_capacity(resource_limits())
-                        if len(pending) < maximum:
-                            available = candidates(store, identity)
-                            if available:
-                                offset %= len(available)
-                                ordered = available[offset:] + available[:offset]
-                                for job_id, parallel in ordered:
-                                    if len(pending) >= maximum:
-                                        break
-                                    active = sum(value == job_id for value in pending.values())
-                                    for _ in range(min(maximum - len(pending), (parallel or automatic) - active)):
-                                        work = claim(store, job_id)
-                                        if work is None:
-                                            break
-                                        pending[pool.submit(run_one, store, settings, work, meter.received)] = job_id
-                                        if work[1] is None:
-                                            break
-                                offset += 1
+                        selected = selection(store, identity)
+                        if selected and selected.selection_state == 'stopping':
+                            cancellation.set()
+                        elif not pending:
+                            cancellation.clear()
+                        if (selected and selected.selection_state == 'running' and not selected.paused
+                                and selected.state in ('scanning', 'transferring') and not cancellation.is_set()):
+                            capacity, _ = file_capacity_limits(resource_limits(), settings()[0])
+                            for _ in range(capacity - len(pending)):
+                                work = claim(store, selected.id)
+                                if work is None:
+                                    break
+                                pending.add(pool.submit(run_one, store, settings, work, meter.received, cancellation))
+                                if work[1] is None:
+                                    break
                         if pending:
                             wait(tuple(pending), timeout=1.5, return_when=FIRST_COMPLETED)
                         else:

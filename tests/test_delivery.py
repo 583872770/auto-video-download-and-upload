@@ -383,7 +383,7 @@ class DeliveryTests(unittest.TestCase):
             self.assertTrue(any(progress.get('output_kind')=='subtitle' and
                 progress.get('output_language')==language and progress['stage']=='downloading'
                 for progress in updates),language)
-        files=self.client.get('/api/media/assets?type=subtitle').json['artifacts']['items']
+        files=self.client.get('/api/delivery/artifacts?kind=subtitle').json['items']
         self.assertEqual({(row['language'],row['subtitle_source']) for row in files},
                          {('en','manual'),('fr','manual')})
 
@@ -544,7 +544,7 @@ class DeliveryTests(unittest.TestCase):
         with patch('webapp.subtitle_tracks.translated',return_value=True), \
              patch('webapp.delivery.executor.translated',return_value=True):
             self.execute(info)
-        files=self.client.get('/api/media/assets?type=subtitle').json['artifacts']['items']
+        files=self.client.get('/api/delivery/artifacts?kind=subtitle').json['items']
         self.assertEqual([(row['language'],row['subtitle_source']) for row in files],[('fr','translated')])
 
     def test_subtitle_source_survives_verified_file_retry(self):
@@ -557,7 +557,7 @@ class DeliveryTests(unittest.TestCase):
         self.retry_failed(job,task);self.hits.clear()
         with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info') as extract:
             self.execute();extract.assert_not_called()
-        files=self.client.get('/api/media/assets?type=subtitle').json['artifacts']['items']
+        files=self.client.get('/api/delivery/artifacts?kind=subtitle').json['items']
         self.assertEqual([(row['language'],row['subtitle_source']) for row in files],[('en','manual')])
         self.assertEqual(self.hits,[])
 
@@ -951,9 +951,8 @@ class DeliveryTests(unittest.TestCase):
                     self.assertEqual(response.mimetype, 'image/webp')
             with self.client.get(row['content_url'] + '?download=1') as response:
                 self.assertIn('attachment', response.headers['Content-Disposition'])
-        group = self.client.get('/api/media/groups?type=thumbnail').json
-        self.assertEqual(group['items'][0]['kind_counts'], {'thumbnail': 1, 'metadata': 1})
-        self.assertEqual(group['counts']['metadata'], 1)
+        listed = self.client.get(f'/api/jobs/{job}/artifacts').json['items']
+        self.assertEqual({row['kind'] for row in listed}, {'thumbnail', 'metadata'})
 
     def test_metadata_only_never_downloads_remote_files(self):
         self.create(['metadata'])
@@ -1096,7 +1095,7 @@ class DeliveryTests(unittest.TestCase):
         self.execute();after=self.client.get('/api/jobs/'+job).json
         self.assertEqual(after['file_bytes'],before['file_bytes']);self.assertEqual(after['file_count'],len(KINDS));self.assertEqual(self.hits,[])
 
-    def test_two_tasks_publish_into_independent_directories_and_library_sees_both(self):
+    def test_two_tasks_publish_into_independent_directories_and_ledger_sees_both(self):
         for directory in ('customer-a', 'customer-b'):
             job = self.create(['audio_only'], {'storage': {'path': directory}})
             self.execute()
@@ -1104,9 +1103,8 @@ class DeliveryTests(unittest.TestCase):
                 path = Path(db.execute(select(delivery_artifacts.c.path).where(delivery_artifacts.c.job_id == job)).scalar_one())
             self.assertEqual(path.parent, self.root / directory / 'npNnbj46_ik')
             self.assertTrue(path.is_file())
-        result = self.client.get('/api/media/groups').json
-        self.assertEqual(result['file_count'], 2)
-        self.assertEqual(result['total'], 1)
+        result = self.client.get('/api/delivery/artifacts?kind=audio_only').json
+        self.assertEqual(len(result['items']), 2)
 
     def test_old_oss_preview_uses_original_bucket_after_latest_repair(self):
         from webapp.delivery.artifacts import save_contract

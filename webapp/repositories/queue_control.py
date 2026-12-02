@@ -1,7 +1,6 @@
 """下载队列的启停和任务领取控制。"""
 import hashlib
 import json
-import time
 import uuid
 
 from sqlalchemy import and_, func, or_, select
@@ -102,60 +101,6 @@ class QueueControl:
                     db.execute(instances.update().where(instances.c.role == 'hybrid')
                                .values(paused=1, stop_requested=1))
                 self.statistics.stop_all(db)
-
-    def activate_download_lists(self, expected_policy_version=None):
-        with self.connect() as db:
-            if self.db.sqlite:
-                db.exec_driver_sql('BEGIN IMMEDIATE')
-            from webapp.source_admission import lock_selection, require_dataset_idle
-            lock_selection(db, self)
-            if not self.fleet:
-                require_dataset_idle(db, self, ['local'])
-            if self.media_clear_busy(db):
-                raise ValueError('素材库正在清空，请完成后再开始下载。')
-            if self.fleet:
-                self.fleet.activate(db, expected_policy_version)
-            # Release the new lists and resume claims in one transaction.
-            self.lists.release(db)
-            db.execute(settings.update().where(settings.c.key == 'downloads_paused').values(value='false'))
-            if not self.fleet:
-                from webapp.download_policy import execution_decision
-                execution_decision(self, db, 'local')
-
-    def media_clear_busy(self, db=None):
-        if db is None:
-            with self.connect() as connection:
-                return self.media_clear_busy(connection)
-        counts = self._counts(db, ['action:clear_media'])
-        return bool(counts.get('queued', 0) or counts.get('running', 0))
-
-    def start_media_clear(self, payload):
-        with self.connect() as db:
-            if self.db.sqlite:
-                db.exec_driver_sql('BEGIN IMMEDIATE')
-            db.execute(select(settings.c.key).where(settings.c.key == 'downloads_paused').with_for_update())
-            if self.fleet:
-                from webapp.database import instances
-                if db.execute(select(instances.c.id).where(instances.c.paused == 0,
-                        instances.c.role == 'hybrid').limit(1)).first():
-                    raise ValueError('请先暂停全部下载实例，再清空素材库。')
-            if (not self.fleet and not self.downloads_paused(db)) or self._counts(db, ['action:download']).get('running', 0):
-                raise ValueError('请先暂停全部下载，并等待所有实例的下载任务停止后再清空素材库。')
-            if self.media_clear_busy(db):
-                raise ValueError('素材库正在清空，请勿重复提交。')
-            if self._counts(db, ['action:import']).get('running', 0):
-                raise ValueError('请等待素材导入任务停止后再清空。')
-            indexing = self._counts(db, ['action:index'])
-            if indexing.get('queued', 0) or indexing.get('running', 0):
-                raise ValueError('请等待素材索引同步完成后再清空。')
-            task_id = self._create(db, 'clear_media', payload, self.db.sequence(db, 'task'))
-            row = db.execute(select(tasks).where(tasks.c.id == task_id)).mappings().one()
-            self._transition(db, row, 'running')
-            db.execute(tasks.update().where(tasks.c.id == task_id).values(
-                status='running', started_at=self._timestamp(), worker_id=self.owner,
-                instance_id=self.fleet.id if self.fleet else None,
-                lease_until=(self.fleet.clock(db) if self.fleet else time.time()) + 60, attempts=1))
-        return self.get(task_id)
 
     def download_queue(self):
         with self.connect() as db:

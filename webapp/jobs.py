@@ -330,11 +330,8 @@ class Jobs:
                 new_storage = normalize_storage(data['delivery'].get('storage'), old_storage)
                 from webapp.task_storage import require_edit
                 require_edit(new_storage, old_storage)
-                if old_storage != new_storage:
-                    if self.store._counts(db, ['batch:' + identity]).get('running', 0):
-                        raise Conflict('本任务仍有在途执行，请先暂停领取并等待执行结束后修改保存配置。')
-                    if self.store.media_clear_busy(db):
-                        raise Conflict('素材库正在清空，请完成后再修改任务保存配置。')
+                if old_storage != new_storage and self.store._counts(db, ['batch:' + identity]).get('running', 0):
+                    raise Conflict('本任务仍有在途执行，请先暂停领取并等待执行结束后修改保存配置。')
                 if data.get('delivery_scope', 'pending') != 'pending':
                     raise ValueError('修改交付要求只影响尚未开始的来源，已有条目请使用补交。')
                 save_contract(db, identity, data['delivery'])
@@ -357,8 +354,10 @@ class Jobs:
             value = old or self.ensure(db, identity, config)
             session_scope = self.store.fleet.id if self.store.fleet else 'local'
             if action == 'start':
+                from webapp.database import dataset_instances
                 from webapp.source_admission import require_dataset_idle
                 require_dataset_idle(db, self.store, [session_scope])
+                db.execute(dataset_instances.delete().where(dataset_instances.c.instance_id == session_scope))
                 resume = data.get('resume_system', False)
                 paused = self.store.downloads_paused(db)
                 if resume and paused and self.store._counts(db, ['action:download']).get('running', 0):
@@ -368,8 +367,6 @@ class Jobs:
                         select(imports.c.id).join(job_imports, imports.c.id == job_imports.c.id).where(
                         job_imports.c.job_id == identity, imports.c.finished == 0).limit(1)).first():
                     raise ValueError('任务没有待处理视频，请先追加视频或重试失败条目。')
-                if self.store.media_clear_busy(db):
-                    raise ValueError('素材库正在清空，请完成后再开始。')
                 if self.store.fleet:
                     self.store.fleet.activate(db)
                     db.execute(self.store.db.upsert(schema_settings,
@@ -604,11 +601,6 @@ def register_jobs(app, store, settings, preflight):
                 counters.c.scope=='batch:'+download_lists.c.id)).where(counters.c.status=='running',counters.c.value>0,active)).scalar_one()
             return jsonify(total=total, running=running, **billing, global_paused=store.downloads_paused(db))
 
-    @app.post('/api/jobs/system/resume')
-    def job_system_resume():
-        # 恢复已经开始的任务，刚导入的任务需要手动开始。
-        return jsonify(app.extensions['execution_control'].resume_system())
-
     @app.get('/api/jobs/system/status')
     def job_system_status():
         return jsonify(app.extensions['execution_control'].status())
@@ -670,8 +662,6 @@ def register_jobs(app, store, settings, preflight):
             queue = store.download_queue()
             if queue['paused'] and queue['running']:
                 raise Conflict('当前下载进程尚未停止，请稍后开始下载。')
-            if store.media_clear_busy():
-                raise Conflict('素材库正在清空，请完成后再开始。')
             # Each execution node checks its own strategy before new claims.
             warnings = preflight(config, base) or []
             latest, _ = settings()

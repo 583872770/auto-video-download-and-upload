@@ -26,12 +26,25 @@ export interface DatasetJob {
   busy: number;
   failed: number;
   paused: number;
-  parallel: number;
   storage_mode: 'local' | 'oss' | 'tos' | 'test';
   storage: TaskStorage;
   transfer_started_at: number | null;
   finished_at: number | null;
-  instances: string[];
+}
+
+export interface DatasetSelection extends DatasetJob {
+  selected_here: boolean;
+  in_flight: boolean;
+  stopping: boolean;
+}
+
+export function datasetInstanceStatus(job: DatasetSelection) {
+  if (job.stopping) return '清理临时文件中';
+  if (['scanning', 'transferring'].includes(job.state)) {
+    if (!job.selected_here) return '未加入';
+    if (job.paused) return job.in_flight ? '暂停领取 · 正在收尾' : '已暂停领取';
+  }
+  return datasetStatus(job);
 }
 
 export function datasetStatus(job: DatasetJob) {

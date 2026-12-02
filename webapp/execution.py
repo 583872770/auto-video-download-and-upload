@@ -1,6 +1,5 @@
 """Execution commands keep system permission, job intent and node health separate."""
 from sqlalchemy import select
-from werkzeug.exceptions import Conflict
 
 from webapp.database import instances, settings
 
@@ -8,7 +7,6 @@ from webapp.database import instances, settings
 class ExecutionControlService:
     def __init__(self, store):
         self.store = store
-        self.prepare_resume = None
 
     def status(self, queue=None):
         from webapp.disk_budget import resource_blocked, resource_blocks
@@ -50,45 +48,6 @@ class ExecutionControlService:
         identity = self.store.selected_download_job()
         job = Jobs(self.store).detail(identity) if identity else None
         return job if job and not job['deleted'] else None
-
-    def resume_system(self):
-        queue = self.store.download_queue()
-        if queue['paused'] and queue['running']:
-            raise Conflict('当前下载进程尚未停止，请稍后恢复系统领取。')
-        if self.store.media_clear_busy():
-            raise Conflict('素材库正在清空，请完成后再恢复系统领取。')
-        if not self.store.fleet:
-            from webapp.disk_budget import DiskBudget
-            with self.store.connect() as db:
-                pending = self.store.pending_stop_cleanup(db)
-            if pending:
-                DiskBudget(self.store.directory, self.store.runtime()).cleanup_stopped_downloads(self.store)
-        if self.prepare_resume:
-            self.prepare_resume()
-        # Lock the same flag as clear/stop. Never release a not-yet-started job.
-        with self.store.connect() as db:
-            if self.store.db.sqlite:
-                db.exec_driver_sql('BEGIN IMMEDIATE')
-            db.execute(select(settings.c.key).where(settings.c.key == 'downloads_paused').with_for_update()).first()
-            if self.store.media_clear_busy(db):
-                raise Conflict('素材库正在清空，请完成后再恢复系统领取。')
-            if self.store.downloads_paused(db) and self.store._counts(db, ['action:download']).get('running', 0):
-                raise Conflict('当前下载进程尚未停止，请稍后恢复系统领取。')
-            if not self.store.fleet and self.store.pending_stop_cleanup(db):
-                raise Conflict('正在清理停止任务的临时文件，请稍后开始下载。')
-            if self.store.fleet:
-                self.store.fleet.activate(db)
-            else:
-                from webapp.source_admission import require_dataset_idle
-                require_dataset_idle(db, self.store, ['local'])
-            db.execute(settings.update().where(settings.c.key == 'downloads_paused').values(value='false'))
-            if not self.store.fleet:
-                from webapp.download_policy import execution_decision
-                execution_decision(self.store, db, 'local')
-        queue = self.store.download_queue()
-        execution = self.status(queue)
-        return dict(message=execution['message'], download_queue=queue, execution=execution)
-
 
 def isolate_download_failure(store, reason):
     """An executor's environment failure must not change a customer's intent."""

@@ -1,7 +1,6 @@
 """Scale foundations: import checkpoints, indexed listings, leases and concurrency."""
 from concurrent.futures import ThreadPoolExecutor
 import io
-import json
 from pathlib import Path
 import re
 import tempfile
@@ -29,7 +28,6 @@ class ScaleTests(unittest.TestCase):
         token = re.search(r'name="csrf-token" content="([^"]+)"', self.client.get('/').text)[1]
         self.headers = {'X-CSRF-Token': token}
         self.store = self.app.extensions['task_store']
-        self.catalog = self.app.extensions['media_catalog']
 
     def upload(self, content, name='videos.txt'):
         if not hasattr(self, '_import_job'):
@@ -123,26 +121,6 @@ class ScaleTests(unittest.TestCase):
         self.assertEqual(self.client.get('/api/tasks?limit=1000').status_code, 400)
         scoped = self.client.get('/api/tasks?batch_id=' + payload['batch_id']).json
         self.assertEqual(scoped['counts']['total'], 70)
-
-    def test_media_listing_uses_index_without_scanning_and_supports_sharded_ranges(self):
-        root = self.root / 'videos'
-        folder = root / 'np' / 'npNnbj46_ik'
-        folder.mkdir(parents=True)
-        video = folder / 'video.mp4'
-        video.write_bytes(b'0123456789')
-        video.with_suffix('.info.json').write_text(json.dumps({'title': 'Example title', 'id': 'npNnbj46_ik'}))
-        self.catalog.index_file(video, root)
-        with patch('webapp.catalog.os.scandir', side_effect=AssertionError('listing must not scan')):
-            response = self.client.get('/api/media?q=Example')
-            self.assertEqual(response.status_code, 200)
-            self.assertEqual(response.json['total'], 1)
-            self.assertEqual(response.json['items'][0]['name'], 'np/npNnbj46_ik/video.mp4')
-        with self.client.get('/media/videos/np/npNnbj46_ik/video.mp4', headers={'Range': 'bytes=2-5'}) as response:
-            self.assertEqual(response.status_code, 206)
-            self.assertEqual(response.data, b'2345')
-        video.unlink()
-        self.catalog.reindex(root)
-        self.assertEqual(self.client.get('/api/media').json['total'], 0)
 
     def test_expired_lease_recovery_fences_old_owner_and_finish_is_idempotent(self):
         task = self.store.create('download', {'config': {}, 'base': str(self.root), 'urls': ['https://example.test/video.mp4']})

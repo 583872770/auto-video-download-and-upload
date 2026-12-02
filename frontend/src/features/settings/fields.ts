@@ -1,6 +1,6 @@
 import type { ConfigKey } from '../../generated/config';
 
-export type Section = 'download' | 'performance' | 'maintenance' | 'diagnostics';
+export type Section = 'youtube' | 'huggingface' | 'maintenance';
 export interface Field {
   key: ConfigKey;
   label: string;
@@ -21,36 +21,37 @@ export const groups = {
     field(
       'download_attempts',
       '单个视频最多尝试',
-      'download',
+      'youtube',
       '临时网络错误退避重试，账号失效与视频不存在直接报告。',
     ),
   ],
   performance: [
     field(
       'download_task_limit',
-      '下载任务并发上限',
-      'performance',
+      '下载进程上限',
+      'youtube',
       '0 表示按账号容量自动确定；实际还受内存容量预估与数据库连接容量限制。',
     ),
     field(
       'download_auto_reduce',
       '自动降低下载进程上限',
-      'performance',
+      'youtube',
       '开启后，CPU、可用内存或 I/O 压力升高会自动缩容，恢复后逐步增加。关闭后恢复常规上限；账号、数据库连接和磁盘空间限制仍生效。保存后通常 5 秒内生效，无需重启。',
     ),
     field(
       'fragment_concurrency',
       '单文件分片并发上限',
-      'performance',
+      'youtube',
       '只对支持分片的媒体生效，不随任务数量平均分配。资源保护会计入分片缓冲内存。',
     ),
     field(
       'postprocess_limit',
       '本地处理并发',
-      'performance',
+      'youtube',
       '转换、校验和文件交付使用独立队列，网络下载完成后即释放账号。',
     ),
   ],
+  dataset: [field('dataset_file_concurrency', '文件并发上限', 'huggingface')],
   disk: [
     field(
       'disk_min_free_gb',

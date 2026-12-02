@@ -336,11 +336,23 @@ class Fleet:
                                     (item.get('throughput') or {}).get('mode', 'manual'))
                     for key in ('throughput', 'current_tasks', 'policy'):
                         item.pop(key, None)
+            else:
+                from webapp.datasets.catalog import instance_rows
+                datasets = instance_rows(db, stamp)
+                for item in result:
+                    dataset = datasets.get(item['id'])
+                    if dataset and (not dataset['paused'] or dataset['running'] or
+                                    (not item['selected_job'] and not item['running'])):
+                        speed = (self.store.progress_cache.read_dataset_speed(item['id'])
+                                 if dataset['transferring'] and item['online'] else None)
+                        item.update(dataset, speed=speed)
         return {'items': result, 'global_limit': budget, 'role': self.role, 'instance_id': self.id}
 
     def control(self, identity, data):
-        with self.store.connect() as db:
-            db.execute(select(settings.c.value).where(settings.c.key == 'fleet_budget').with_for_update()).first()
+        from webapp.datasets.transfer import transaction
+        from webapp.source_admission import lock_selection
+        with transaction(self.store) as db:
+            lock_selection(db, self.store)
             row = db.execute(select(instances).where(instances.c.id == identity).with_for_update()).mappings().first()
             if not row or row['role'] not in DOWNLOAD_ROLES:
                 raise ValueError('下载实例不存在。')
@@ -362,6 +374,13 @@ class Fleet:
                 action = data['action']
                 if action not in ('resume', 'drain', 'stop'):
                     raise ValueError('不支持的实例操作。')
+                from webapp.datasets.control import control, selected_dataset
+                dataset = selected_dataset(db, identity, lock=True)
+                if dataset:
+                    control(db, self.store, dataset, identity, {'resume': 'start', 'drain': 'pause', 'stop': 'stop'}[action])
+                    if 'name' in values or limits != self.resource_limits(row):
+                        db.execute(instances.update().where(instances.c.id == identity).values(**values, limits=json.dumps(limits)))
+                    return
                 values.update(paused=int(action != 'resume'), stop_requested=int(action == 'stop'))
                 if action == 'resume':
                     from webapp.source_admission import require_dataset_idle

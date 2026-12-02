@@ -8,7 +8,6 @@ class WebDependencies:
     save_settings: Callable
     selected_id: Callable
     rpc: Callable
-    preflight_instances: Callable
 
 
 class WebContext:
@@ -21,8 +20,6 @@ class WebContext:
         self.sync_runtime = runtime.sync_runtime
         self.service_role = self.app.config['SERVICE_ROLE']
         self.store = self.app.extensions['task_store']
-        self.catalog = self.app.extensions['media_catalog']
-        self.startup = self.app.extensions['download_startup']
         self.settings_lock = self.app.extensions['settings_lock']
         self.media_lock = self.app.extensions['media_lock']
         self.clash = self.app.extensions['clash']

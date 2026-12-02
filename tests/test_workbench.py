@@ -105,19 +105,6 @@ class WorkbenchFleetTests(unittest.TestCase):
             summary = compact_status(dict(active_tasks=[dict(status='running', progress=progress)]))['transfer_summary']
             self.assertEqual((summary['measured'], summary['speed']), (0, 0))
 
-    def test_instance_poll_includes_fresh_console_startup_outside_snapshot(self):
-        from webapp.display_cache import display_cache
-        display_cache(self.apps['manager']).cache.ttl = 60
-        manager = self.apps['manager'].extensions['download_startup']
-        worker = self.apps['alpha'].extensions['download_startup']
-        manager.value = {'state': 'running', 'steps': []}
-        worker.value = {'state': 'failed', 'steps': []}
-        first = self.client.get('/api/instances?poll=1', headers={'X-Instance-ID': 'alpha'})
-        self.assertEqual(first.json['startup']['state'], 'running')
-        manager.value['state'] = 'succeeded'
-        second = self.client.get('/api/instances?poll=1', headers={'X-Instance-ID': 'alpha'})
-        self.assertEqual(second.json['startup']['state'], 'succeeded')
-
     def test_poll_snapshot_is_scoped_and_control_invalidates_it(self):
         from webapp.workbench import Workbench
         from webapp.display_cache import display_cache
@@ -402,7 +389,7 @@ class WorkbenchFleetTests(unittest.TestCase):
         a, b = self.pair()
         self.assertEqual(self.a.runnable_counts().get('download'), 3)
         self.assertEqual(self.b.runnable_counts().get('download'), 3)
-        self.assertEqual(self.a.claim('alpha-regular', exclude=('import', 'index'))['batch_id'], a)
+        self.assertEqual(self.a.claim('alpha-regular', exclude=('import',))['batch_id'], a)
         self.assertEqual(self.a.claim('alpha-owner', actions=('download',))['batch_id'], a)
         self.assertEqual(self.b.claim('beta-owner', actions=('download',))['batch_id'], b)
 
@@ -572,13 +559,11 @@ class WorkbenchFleetTests(unittest.TestCase):
         self.control('alpha', 'start', a, expected_status=400)
         self.control('missing', 'start', a, expected_status=400)
 
-    def test_media_clear_prevents_start_and_all_stop_includes_scoped_instances(self):
-        a, b = self.pair()
+    def test_all_stop_includes_scoped_instances(self):
+        self.pair()
         self.manager.set_downloads_paused(True)
         self.assertTrue(self.status('alpha')['paused'])
         self.assertTrue(self.status('beta')['paused'])
-        self.manager.create('clear_media', {})
-        self.control('alpha', 'start', a, expected_status=409)
         self.assertIsNone(self.a.claim('alpha-owner'))
 
 

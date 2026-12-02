@@ -2,34 +2,36 @@
 import { computed, ref } from 'vue';
 import { RouterLink } from 'vue-router';
 import { api } from '../../api';
-import { datasetBytes, datasetEndpoint, datasetStatus, type DatasetJob } from '../jobs/datasets';
+import {
+  datasetBytes,
+  datasetEndpoint,
+  datasetInstanceStatus,
+  type DatasetSelection,
+} from '../jobs/datasets';
 import { storageNames } from '../jobs/storageChoices';
 import { useInstances } from '../../stores/instances';
 
-const props = defineProps<{ job: DatasetJob; disabled: boolean }>();
+const props = defineProps<{ job: DatasetSelection; disabled: boolean }>();
 const emit = defineEmits<{ changed: []; busy: [value: boolean] }>();
 const active = computed(() => ['scanning', 'transferring'].includes(props.job.state));
 const error = ref('');
 const instances = useInstances();
-const instanceNames = computed(() =>
-  props.job.instances.map(
-    (id) => instances.items.find((item) => item.id === id)?.name || (id === 'local' ? '本机' : id),
-  ),
-);
 const finished = computed(() => props.job.completed + props.job.failed);
 const showProgress = computed(
   () => props.job.total > 0 && ['transferring', 'complete', 'failed'].includes(props.job.state),
 );
 const progress = computed(() => (100 * finished.value) / Math.max(1, props.job.total));
 
-async function control(action: 'start' | 'pause' | 'resume' | 'retry') {
+async function control(action: 'start' | 'pause' | 'retry') {
   if (props.disabled) return;
   emit('busy', true);
   error.value = '';
   let changed = false;
+  const scope = instances.scope();
   try {
     await api.request(`${datasetEndpoint}/${props.job.id}/control`, {
       method: 'POST',
+      scope,
       body: { action },
     });
     changed = true;
@@ -55,13 +57,14 @@ async function control(action: 'start' | 'pause' | 'resume' | 'retry') {
         <dd>{{ storageNames[job.storage_mode] }}</dd>
       </div>
       <div>
-        <dt>执行实例</dt>
-        <dd>{{ instanceNames.join('、') || '未分配' }}</dd>
+        <dt>当前实例</dt>
+        <dd>{{ instances.name }}</dd>
       </div>
     </dl>
     <div class="summary-grid">
       <div class="card">
-        <small>任务状态</small><strong class="metric-state">{{ datasetStatus(job) }}</strong>
+        <small>当前实例状态</small
+        ><strong class="metric-state">{{ datasetInstanceStatus(job) }}</strong>
       </div>
       <div class="card">
         <small>文件清单 / 处理中</small
@@ -87,32 +90,34 @@ async function control(action: 'start' | 'pause' | 'resume' | 'retry') {
     <p v-if="error || job.error" role="alert" class="form-error">{{ error || job.error }}</p>
     <div class="actions">
       <button
-        v-if="['draft', 'scan_failed'].includes(job.state)"
+        v-if="['draft', 'scan_failed'].includes(job.state) || (active && job.paused)"
         id="download-queue-start"
         class="primary"
-        :disabled="disabled"
+        :disabled="disabled || job.stopping"
         @click="control('start')"
       >
         {{
           job.state === 'scan_failed'
             ? '重试生成清单'
-            : job.storage_mode === 'test'
-              ? '启动测试处理'
-              : '启动'
+            : active
+              ? job.selected_here
+                ? '恢复领取'
+                : '启动'
+              : job.storage_mode === 'test'
+                ? '启动测试处理'
+                : '启动'
         }}
       </button>
       <button v-if="active && !job.paused" :disabled="disabled" @click="control('pause')">
         暂停领取
       </button>
       <button
-        v-if="active && job.paused"
-        class="primary"
-        :disabled="disabled"
-        @click="control('resume')"
+        v-if="job.failed && ['failed', 'transferring'].includes(job.state)"
+        :disabled="disabled || job.stopping"
+        @click="control('retry')"
       >
-        恢复领取
+        重试失败文件
       </button>
-      <button v-if="job.failed" :disabled="disabled" @click="control('retry')">重试失败文件</button>
       <RouterLink
         id="download-job-detail"
         class="text-link"

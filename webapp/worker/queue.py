@@ -33,8 +33,8 @@ def drain_queue(directory, slot=0, role='all', *, execute_task, store_factory):
             return
         lifecycle.callback(store.progress_cache.forget_worker, store.owner)
         store.recover(expired_only=True)
-        actions = ('import', 'index') if role == 'maintenance' else ('download',) if role == 'download' else None
-        exclude = ('import', 'index') if role == 'regular' else None
+        actions = ('import',) if role == 'maintenance' else ('download',) if role == 'download' else None
+        exclude = ('import',) if role == 'regular' else None
         next_claim_after = 0
         claim_wait = None
         last_wait_beat = float('-inf')

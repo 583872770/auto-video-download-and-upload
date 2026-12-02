@@ -18,7 +18,7 @@ from sqlalchemy import select
 from werkzeug.serving import make_server
 
 from app import create_app
-from webapp.database import delivery_artifacts, instances, settings, tasks
+from webapp.database import instances, settings, tasks
 from webapp.store import TaskStore
 
 
@@ -58,7 +58,8 @@ class FleetTests(unittest.TestCase):
     def activate(self, limit=32):
         with self.manager.connect() as db:
             db.execute(settings.update().where(settings.c.key == 'fleet_budget').values(value=str(limit)))
-        self.manager.activate_download_lists()
+            self.manager.fleet.activate(db)
+        self.manager.set_downloads_paused(False)
 
     def serve(self, identity):
         app = self.apps[identity]
@@ -164,54 +165,6 @@ class FleetTests(unittest.TestCase):
         self.assertTrue(self.b.statistics.record_file(second['id'], path))
         self.assertEqual(self.manager.statistics.dashboard()['file_count'], 2)
 
-    def test_media_namespaces_and_http_ranges(self):
-        self.serve('alpha')
-        self.serve('beta')
-        shared = self.root / 'same-path'
-        shared.mkdir()
-        video = shared / 'video.mp4'
-        video.write_bytes(b'0123456789')
-        a = self.apps['alpha'].extensions['media_catalog']
-        b = self.apps['beta'].extensions['media_catalog']
-        a.index_file(video, shared)
-        b.index_file(video, shared)
-        self.assertNotEqual(a.page(shared)['items'][0]['id'], b.page(shared)['items'][0]['id'])
-        a.reindex(self.root / 'empty')
-        self.assertEqual(b.page(shared)['total'], 1)
-        local = self.root / 'alpha/videos-alpha'
-        local.mkdir()
-        (local / 'video.mp4').write_bytes(b'0123456789')
-        response = self.client.get('/media/videos/video.mp4?instance_id=alpha', headers={'Range': 'bytes=2-5'})
-        self.assertEqual(response.status_code, 206, response.text)
-        self.assertEqual(response.data, b'2345')
-        self.assertEqual(response.headers['Content-Range'], 'bytes 2-5/10')
-        response.close()
-
-    def test_grouped_media_rpc_keeps_source_groups_and_files_on_selected_worker(self):
-        self.serve('alpha')
-        self.serve('beta')
-        for instance, count in [('alpha', 2), ('beta', 1)]:
-            with self.manager.connect() as db:
-                for index in range(count):
-                    seq = self.manager.db.sequence(db, 'delivery_artifact')
-                    db.execute(delivery_artifacts.insert().values(
-                        id=f'{seq:064x}', seq=seq, contract_version=1, job_id='j' * 32, task_id='t' * 32,
-                        video_id='abcdefghijk', title='Same source across hosts',
-                        kind='subtitle', language=['en', 'fr'][index], subtitle_source='manual',
-                        variant='fixture', path='/private/caption.srt', size=7,
-                        instance_id=instance, storage='local', available=1, test_mode=0,
-                        created_at='2026-11-15T12:00:00+08:00'))
-        for instance, count in [('alpha', 2), ('beta', 1)]:
-            result = self.client.get('/api/media/groups', query_string={'instance_id': instance})
-            self.assertEqual(result.status_code, 200, result.json)
-            self.assertEqual(result.json['total'], 1)
-            self.assertEqual(result.json['file_count'], count)
-            result = self.client.get('/api/media/group-files', query_string={
-                'instance_id': instance, 'key': 'video:abcdefghijk'})
-            self.assertEqual(result.status_code, 200, result.json)
-            self.assertEqual(len(result.json['items']), count)
-            self.assertEqual({item['artifact']['instance_id'] for item in result.json['items']}, {instance})
-
     def test_agent_authentication_and_private_fields(self):
         app = self.apps['alpha']
         self.assertEqual(app.test_client().get('/api/config').status_code, 200)  # Former workers also have a local console.
@@ -297,44 +250,6 @@ class FleetTests(unittest.TestCase):
         self.queue(1)
         self.activate()
         self.assertIsNone(standalone.claim())
-
-    def wait_startup(self):
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            result = self.client.get('/api/downloads/startup').json
-            if result['state'] != 'running':
-                return result
-            time.sleep(0.02)
-        self.fail('Cluster startup timed out')
-
-    def test_manager_preflights_workers_and_resume_uses_same_startup(self):
-        self.serve('alpha')
-        self.serve('beta')
-        self.queue(3)
-        with patch('webapp.environment.require_native_environment') as check:
-            response = self.client.post('/api/downloads/start', headers=self.headers)
-            self.assertEqual(response.status_code, 202)
-            result = self.wait_startup()
-            self.assertEqual(result['state'], 'succeeded', result)
-            self.assertEqual(check.call_count, 2)
-            stages = {step['stage'] for step in result['steps']}
-            self.assertTrue({'instance_ready:alpha', 'instance_ready:beta'} <= stages)
-            self.client.post('/api/downloads/stop', headers=self.headers)
-            self.assertTrue(self.manager.downloads_paused())
-            self.client.post('/api/jobs/system/resume', headers=self.headers)
-            self.assertEqual(self.wait_startup()['state'], 'succeeded')
-
-    def test_failed_preflight_keeps_queue_paused(self):
-        self.serve('alpha')
-        self.serve('beta')
-        self.queue(1)
-        self.manager.set_downloads_paused(True)
-        with patch('webapp.environment.require_native_environment', side_effect=ValueError('fixture missing tools')):
-            self.client.post('/api/downloads/start', headers=self.headers)
-            result = self.wait_startup()
-        self.assertEqual(result['state'], 'failed', result)
-        self.assertTrue(self.manager.downloads_paused())
-        self.assertIsNone(self.a.claim())
 
     def test_node_stop_and_status_do_not_affect_another_node(self):
         self.queue(3)

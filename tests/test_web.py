@@ -2,7 +2,6 @@
 import functools
 import http.server
 import io
-import json
 import os
 from pathlib import Path
 import re
@@ -14,7 +13,6 @@ import unittest
 from http.cookiejar import MozillaCookieJar
 from unittest.mock import patch
 
-from PIL import Image
 import yaml
 
 from app import create_app
@@ -48,25 +46,18 @@ class WebTests(unittest.TestCase):
     def post_task(self, action, **extra):
         return self.client.post('/api/tasks', json={'action': action, **extra}, headers=self.headers)
 
-    def import_video(self, cover=None):
-        return self.client.post('/api/media', data={
-            'video': (io.BytesIO(b'local-video-fixture'), '我的世界.v2.mp4'),
-            'cover': (cover or picture(), 'other-name.png'),
-        }, headers=self.headers)
-
     def test_page_assets_and_read_endpoints(self):
         self.assertEqual(self.client.get('/').status_code, 200)
-        for url in ('/api/config', '/api/status', '/api/media', '/api/tasks'):
+        for url in ('/api/config', '/api/status', '/api/jobs/catalog', '/api/tasks'):
             with self.client.get(url) as response:
                 self.assertEqual(response.status_code, 200, url)
         self.assertIn("script-src 'self'", self.client.get('/').headers['Content-Security-Policy'])
-        self.assertEqual(self.client.get('/api/media').json['items'], [])
+        self.assertEqual(self.client.get('/api/jobs/catalog').json['items'], [])
 
     def test_csrf_and_host_boundaries(self):
         self.assertEqual(self.client.post('/api/tasks', json={'action': 'check'}).status_code, 403)
         self.assertEqual(self.client.post('/api/tasks', json={'action': 'check'}, headers={'X-CSRF-Token': 'wrong'}).status_code, 403)
         self.assertEqual(self.client.get('/', base_url='http://untrusted.example').status_code, 400)
-        self.assertEqual(self.client.get('/media/covers/..%5cconfig.yaml').status_code, 404)
 
     def test_settings_roundtrip_and_invalid_write_is_atomic(self):
         response = self.client.put('/api/config', json={'download_task_limit': 2}, headers=self.headers)
@@ -91,83 +82,6 @@ class WebTests(unittest.TestCase):
         self.assertEqual(response['counts']['total'], 2)
         self.assertEqual(self.client.get('/api/tasks').json['counts']['total'], 3)
         self.assertIn(download['id'], {task['id'] for task in response['items']})
-
-
-    def test_import_unicode_pair_collision_and_bad_cover_rollback(self):
-        response = self.import_video()
-        self.assertEqual(response.status_code, 201, response.json)
-        self.assertEqual(response.json['name'], '我的世界.v2.mp4')
-        self.assertEqual(self.client.get('/api/media').json['items'][0]['cover'], '我的世界.v2.png')
-        with self.client.get('/media/covers/我的世界.v2.png') as response:
-            self.assertEqual(response.status_code, 200)
-        self.assertEqual(self.import_video().status_code, 409)
-        (self.root / 'videos' / '我的世界.v2.mp4').unlink()
-        (self.root / 'videos' / '我的世界.v2.png').unlink()
-        self.assertEqual(self.import_video(io.BytesIO(b'not-an-image')).status_code, 400)
-        self.assertEqual(list((self.root / 'videos').iterdir()), [])
-
-    def test_queued_work_blocks_media_mutation(self):
-        self.store.create('check', {'base': str(self.root), 'config': {}})
-        self.assertEqual(self.import_video().status_code, 409)
-
-    def test_format_tracks_are_one_item_with_shared_cover_and_finished_video_wins(self):
-        folder = self.root / 'videos'
-        folder.mkdir()
-        stem = '测试视频 [abcdefghijk]'
-        video = folder / f'{stem}.f136.mp4'
-        audio = folder / f'{stem}.f251.webm'
-        video.write_bytes(b'video-track')
-        audio.write_bytes(b'audio-track')
-        (folder / f'{stem}.info.json').write_text(json.dumps({'title': '测试视频'}), encoding='utf-8')
-        (folder / f'{stem}.webp').write_bytes(picture().getvalue())
-        self.app.extensions['media_catalog'].reindex(folder)
-        items = self.client.get('/api/media').json['items']
-        self.assertEqual(len(items), 1)
-        self.assertEqual(items[0]['cover'], f'{stem}.webp')
-        self.assertFalse(items[0]['playable'])
-        self.assertEqual(items[0]['status'], 'incomplete')
-        finished = folder / f'{stem}.mp4'
-        finished.write_bytes(b'finished-video')
-        self.app.extensions['media_catalog'].reindex(folder)
-        items = self.client.get('/api/media').json['items']
-        self.assertEqual(len(items), 1)
-        self.assertEqual(items[0]['name'], finished.name)
-        self.assertEqual(items[0]['title'], '测试视频')
-        self.assertTrue(items[0]['playable'])
-        self.assertEqual(video.read_bytes(), b'video-track')
-        self.assertEqual(audio.read_bytes(), b'audio-track')
-
-    def test_media_catalog_exposes_and_preserves_download_time(self):
-        folder = self.root / 'videos'
-        folder.mkdir()
-        video = folder / 'downloaded.mp4'
-        video.write_bytes(b'video')
-        catalog = self.app.extensions['media_catalog']
-        catalog.index_file(video, folder, downloaded_at=1234.5)
-        item = self.client.get('/api/media').json['items'][0]
-        self.assertEqual(item['downloaded_at'], 1234.5)
-        catalog.reindex(folder)
-        item = self.client.get('/api/media').json['items'][0]
-        self.assertEqual(item['downloaded_at'], 1234.5)
-
-    def test_video_stream_supports_ranges_unicode_and_blocks_non_video_paths(self):
-        self.import_video()
-        url = '/media/videos/我的世界.v2.mp4'
-        with self.client.get(url, headers={'Range': 'bytes=6-10'}) as response:
-            self.assertEqual(response.status_code, 206)
-            self.assertEqual(response.data, b'video')
-            self.assertEqual(response.mimetype, 'video/mp4')
-            self.assertEqual(response.headers['Content-Range'], 'bytes 6-10/19')
-        with self.client.head(url) as response:
-            self.assertEqual(response.status_code, 200)
-            self.assertEqual(response.headers['Content-Length'], '19')
-        for target in ('..%5cconfig.yaml', '我的世界.v2.png', 'missing.mp4', '..%5coutside.mp4'):
-            self.assertEqual(self.client.get('/media/videos/' + target).status_code, 404)
-        for kind, suffix in (('videos', '.mp4'), ('covers', '.png')):
-            (self.root / 'videos' / ('part..final' + suffix)).write_bytes(b'valid-file')
-            with self.client.get('/media/' + kind + '/part..final' + suffix) as response:
-                self.assertEqual(response.status_code, 200)
-                self.assertEqual(response.data, b'valid-file')
 
 
     def test_saved_account_state_does_not_expose_credentials(self):

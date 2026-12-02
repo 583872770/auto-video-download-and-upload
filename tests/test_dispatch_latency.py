@@ -81,9 +81,9 @@ class DispatchLatencyTests(unittest.TestCase):
             self.tick()
         launch.assert_not_called()
 
-    def test_disk_block_prevents_download_but_allows_indexing(self):
+    def test_disk_block_prevents_download_but_allows_import(self):
         self.download()
-        self.store.create('index', {'config': {}})
+        self.store.create('import', {'config': {}})
         with patch('webapp.disk_budget.resource_blocked', return_value=True), \
                 patch('webapp.runtime.supervisor.subprocess.Popen', return_value=self.process()) as launch, \
                 patch('webapp.diagnostics.capture_output'):

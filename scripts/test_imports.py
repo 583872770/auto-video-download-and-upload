@@ -45,15 +45,12 @@ if __name__ == '__main__':
         'webapp.youtube_auth',
 
         # Services
-        'webapp.catalog',
         'webapp.clash',
         'webapp.fleet',
         'webapp.execution',
-        'webapp.startup',
 
         # Utils
         'webapp.config.settings',
-        'webapp.media',
         'webapp.disk_budget',
         'webapp.diagnostics',
         'webapp.proxy_health',

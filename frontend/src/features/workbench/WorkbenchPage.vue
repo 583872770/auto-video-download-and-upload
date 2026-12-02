@@ -9,6 +9,7 @@ import { useResource } from '../../composables/resource';
 import { usePolling } from '../../composables/polling';
 import { useLeaveGuard } from '../../composables/leaveGuard';
 import SystemNotice from '../../components/SystemNotice.vue';
+import ScopePanel from '../../components/ScopePanel.vue';
 import WorkspaceDialog from '../../components/WorkspaceDialog.vue';
 import CapacityPanel from './CapacityPanel.vue';
 import DeliverySpeedPanel from './DeliverySpeedPanel.vue';
@@ -40,6 +41,15 @@ const job = computed(() => headerStatus.chosen);
 const dataset = computed(() => headerStatus.dataset);
 const selectedTask = computed(
   () => dataset.value || (job.value?.id === selection.value ? job.value : undefined),
+);
+const scopeDescription = computed(() =>
+  selectedTask.value
+    ? '当前所有启停和领取操作只作用于此实例。当前任务：' +
+      selectedTask.value.customer +
+      ' / ' +
+      selectedTask.value.name +
+      '。'
+    : '当前所有启停和领取操作只作用于此实例。请先选择一个任务。',
 );
 const queue = computed(() => headerStatus.data);
 const selectedMatches = computed(() => !!job.value && job.value.id === selection.value);
@@ -190,6 +200,12 @@ watch(selectedMatches, (isVideo) => {
         <h1>下载工作台</h1>
       </div>
     </div>
+    <ScopePanel
+      level="instance"
+      purpose="operate"
+      :target="instances.name"
+      :description="scopeDescription"
+    />
     <p v-if="failure" class="form-error" role="alert">{{ failure }}</p>
     <p v-if="message" class="notice" role="status">{{ message }}</p>
     <section class="card download-console">
@@ -252,7 +268,7 @@ watch(selectedMatches, (isVideo) => {
         v-if="dataset"
         :key="dataset.id"
         :job="dataset"
-        :disabled="busy || !editable"
+        :disabled="busy || !editable || !queue?.online"
         @busy="headerStatus.busy = $event"
         @changed="headerStatus.invalidate()"
       />
@@ -314,7 +330,7 @@ watch(selectedMatches, (isVideo) => {
             立即停止</button
           ><RouterLink
             class="text-link"
-            :to="{ path: '/settings', query: instanceQuery, hash: '#download' }"
+            :to="{ path: '/settings', query: instanceQuery, hash: '#youtube' }"
             >修改当前实例策略 ↗</RouterLink
           >
         </div>

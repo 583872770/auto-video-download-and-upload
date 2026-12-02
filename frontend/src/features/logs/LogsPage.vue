@@ -19,8 +19,6 @@ const actions: Record<string, string> = {
   download: '视频下载',
   check: '环境检查',
   import: '清单导入',
-  index: '同步素材',
-  clear_media: '清空素材',
 };
 async function refresh(signal?: AbortSignal) {
   const params = new URLSearchParams({

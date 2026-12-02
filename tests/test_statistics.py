@@ -124,7 +124,7 @@ class StatisticsContract:
                 batch = ('a' if testing else 'b') * 32
                 with self.store.connect() as db:
                     self.store.lists.create(db, batch, {}, 'Retry statistics')
-                    self.store.lists.release(db)
+                    db.execute(download_lists.update().where(download_lists.c.id == batch).values(released=1))
                 self.job('2Gu7q-KUXCk' if testing else 'npNnbj46_ik', batch_id=batch)
                 task = self.claim()
                 path = self.final_file(batch + '.mp4', 1234)
@@ -200,11 +200,7 @@ class StatisticsContract:
         with self.store.connect() as db:
             self.assertFalse(db.execute(select(deliveries).where(deliveries.c.task_id == task['id'])).first())
 
-    def test_pricing_csrf_rounding_units_and_invalid_input_leave_totals_intact(self):
-        route = '/api/statistics/pricing'
-        self.assertEqual(self.client.put(route, json={'price': '2', 'unit': 'GB'}).status_code, 403)
-        response = self.client.put(route, json={'price': '12.345678', 'unit': 'GiB'}, headers=self.headers)
-        self.assertEqual(response.status_code, 200, response.json)
+    def test_execution_session_rejects_pricing_fields_and_keeps_totals_intact(self):
         self.job()
         job = self.claim()
         identity = job['payload']['download_session_id']

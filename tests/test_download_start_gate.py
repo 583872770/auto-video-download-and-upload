@@ -51,14 +51,14 @@ class DownloadStartGateTests(unittest.TestCase):
         ticket, _ = self.gate.acquire()
         store = Mock(owner='fixture')
         store.claim.return_value = {'action': 'check'}
-        task, other_ticket, waiting = self.gate.claim(store, exclude=('import', 'index'))
+        task, other_ticket, waiting = self.gate.claim(store, exclude=('import',))
         self.assertEqual(task['action'], 'check')
         self.assertIsNone(other_ticket)
         self.assertEqual(waiting['code'], 'another_start')
         self.assertNotIn('until', waiting)
         self.assertIn('download', store.claim.call_args.kwargs['exclude'])
-        self.gate.claim(store, actions=('import', 'index'))
-        self.assertEqual(store.claim.call_args.kwargs['actions'], ('import', 'index'))
+        self.gate.claim(store, actions=('import',))
+        self.assertEqual(store.claim.call_args.kwargs['actions'], ('import',))
         ticket.finish()
 
     def test_crashed_owner_is_reclaimed_and_stale_ticket_cannot_overwrite_new_one(self):

@@ -110,8 +110,6 @@ def migrate(source_url, target_url, state, *, chunk_size=500, activate=False):
                     if last:
                         statement = statement.where(primary[0] > last[0] if len(primary) == 1 else tuple_(*primary) > tuple_(*last))
                     rows = [dict(row) for row in reader.execute(statement).mappings()]
-                    if table.name in ('media_roots', 'media_catalog') and any(len(row['root']) > 512 for row in rows):
-                        raise ValueError('源素材根目录超过 MySQL 的 512 字符限制，请先缩短目录并同步索引。')
                     if rows:
                         last = [rows[-1][column.name] for column in primary]
                         copied += len(rows)

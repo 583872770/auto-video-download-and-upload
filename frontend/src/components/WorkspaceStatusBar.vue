@@ -51,7 +51,7 @@ async function switchInstance(event: Event) {
     hash: route.hash,
   });
   if (!failure) {
-    instances.select(id);
+    instances.select(id, { updateAddress: route.path !== '/settings' });
     if (sameQuery) emit('refreshPage');
   }
 }
@@ -59,7 +59,7 @@ watch(
   () => route.query.instance_id,
   (id) => {
     if (typeof id === 'string' && instances.items.some((item) => item.id === id))
-      instances.select(id);
+      instances.select(id, { updateAddress: route.path !== '/settings' });
   },
   { flush: 'sync' },
 );
@@ -125,7 +125,7 @@ watch(
   },
 );
 onMounted(() => {
-  void instances.load();
+  void instances.load({ updateAddress: route.path !== '/settings' });
   timer = setInterval(() => {
     status.now = Date.now() / 1000;
   }, 1000);
@@ -283,7 +283,7 @@ const powerTitle = computed(
             ⋯
           </button>
           <div v-if="more" class="header-popover header-more-menu">
-            <small>作用于 {{ status.dataset?.name || instances.name }}</small>
+            <small>作用于 {{ instances.name }}</small>
             <button
               :disabled="!status.canPause"
               @click="
@@ -293,22 +293,22 @@ const powerTitle = computed(
             >
               暂停领取新任务
             </button>
-            <button
-              v-if="!status.dataset"
-              class="header-stop"
-              :disabled="!status.canStop"
-              @click="stop"
-            >
-              立即停止…
-            </button>
+            <button class="header-stop" :disabled="!status.canStop" @click="stop">立即停止…</button>
             <button :disabled="blocked || status.loading" @click="status.refresh()">
               刷新状态
             </button>
-            <button v-if="instances.error" @click="instances.load()">重新读取实例</button>
+            <button
+              v-if="instances.error"
+              @click="instances.load({ updateAddress: route.path !== '/settings' })"
+            >
+              重新读取实例
+            </button>
             <p v-if="status.error || instances.error" role="alert">
               {{ status.error || instances.error }}
             </p>
-            <p v-if="status.dataset">暂停领取后，已领取的文件会继续处理。</p>
+            <p v-if="status.dataset">
+              暂停后继续处理已领取的文件。立即停止会回收未完成文件的临时内容。
+            </p>
             <p v-else>
               暂停后继续完成当前下载和本地待处理内容。立即停止会中断执行、删除临时文件，下次开始时重新下载。
             </p>

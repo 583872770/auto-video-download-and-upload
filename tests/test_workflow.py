@@ -1,19 +1,15 @@
 """Queue-only input, asynchronous preflight and cross-session customer billing."""
 import csv
 from io import BytesIO, StringIO
-import threading
-import time
 import unittest
 from unittest.mock import patch
 
 from sqlalchemy import select
-from sqlalchemy.exc import OperationalError
 
 from tests import test_scale
 from tests.test_jobs import JobTests
 from webapp.bulk import run_import
 from webapp.database import download_lists, download_sessions
-from webapp.startup import DownloadStartup
 
 
 class WorkflowTests(unittest.TestCase):
@@ -26,16 +22,6 @@ class WorkflowTests(unittest.TestCase):
             customer=values.get('customer', 'Fixture'), urls=urls)
         return {'batch_id': identity}
 
-    def wait_startup(self):
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            response = self.client.get('/api/downloads/startup')
-            self.assertEqual(response.status_code, 200)
-            if response.json['state'] != 'running':
-                return response.json
-            time.sleep(0.01)
-        self.fail('Startup did not complete')
-
     def test_adding_list_needs_no_environment_and_never_auto_starts(self):
         with patch('webapp.youtube_auth.YouTubeAuth.require', side_effect=AssertionError('no login')):
             first = self.enqueue(customer='Client A', list_name='One')
@@ -46,7 +32,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.store.runnable_counts(), {})
         with self.store.connect() as db:
             self.assertEqual(db.execute(select(download_sessions)).all(), [])
-        self.store.activate_download_lists()
+        self.store.set_downloads_paused(False)
         self.assertIsNone(self.store.claim(self.store.owner))
         self.control(first['batch_id'], 'start')
         running = self.store.claim(self.store.owner)
@@ -91,52 +77,6 @@ class WorkflowTests(unittest.TestCase):
         self.store.set_downloads_paused(True)
         self.assertEqual(self.store.statistics.session(identity)['status'], 'paused')
 
-    def test_async_start_reports_stages_and_can_cancel(self):
-        self.enqueue()
-        entered, release = threading.Event(), threading.Event()
-        self.addCleanup(release.set)
-        def check(config):
-            entered.set()
-            self.assertTrue(release.wait(4))
-        with patch('webapp.environment.require_native_environment', side_effect=check), \
-                patch('webapp.youtube_auth.YouTubeAuth.require', side_effect=AssertionError('no cookie')):
-            result = self.client.post('/api/downloads/start', headers=self.headers)
-            self.assertEqual(result.status_code, 202)
-            self.assertTrue(entered.wait(2))
-            current = self.client.get('/api/downloads/startup').json
-            self.assertEqual(current['stage'], 'checking_environment')
-            again = self.client.post('/api/downloads/start', headers=self.headers).json
-            self.assertEqual(again['id'], result.json['id'])
-            self.client.post('/api/downloads/stop', headers=self.headers)
-            release.set()
-            current = self.wait_startup()
-        self.assertEqual(current['state'], 'cancelled')
-        self.assertTrue(self.store.downloads_paused())
-        self.assertEqual(self.store.download_queue()['waiting_lists'], 1)
-        with patch('webapp.environment.require_native_environment'):
-            self.client.post('/api/downloads/start', headers=self.headers)
-            current = self.wait_startup()
-        self.assertEqual(current['state'], 'succeeded', current)
-        self.assertEqual([step['stage'] for step in current['steps']], [
-            'checking_database', 'reading_queue', 'preparing_proxy', 'checking_environment', 'releasing_queue'])
-        self.assertTrue(all(step['elapsed'] >= 0 for step in current['steps']))
-        self.assertIsNone(self.store.claim(self.store.owner))  # Global start preserves job intent.
-
-    def test_preflight_config_changes_or_database_failure_do_not_release_lists(self):
-        self.enqueue()
-        def changed(config):
-            self.client.put('/api/config', json={'fragment_concurrency': 8}, headers=self.headers)
-        with patch('webapp.environment.require_native_environment', side_effect=changed):
-            self.client.post('/api/downloads/start', headers=self.headers)
-            self.assertEqual(self.wait_startup()['state'], 'failed')
-        self.assertEqual(self.store.download_queue()['waiting_lists'], 1)
-        with patch.object(self.store, 'download_queue', side_effect=OperationalError('secret', {}, Exception('No route to host'))):
-            self.client.post('/api/downloads/start', headers=self.headers)
-            result = self.wait_startup()
-        self.assertEqual(result['state'], 'failed')
-        self.assertIn('MySQL', result['message'])
-        self.assertNotIn('secret', result['message'])
-
     def test_customer_bill_spans_pauses_and_retains_deleted_test_bytes(self):
         from tests.test_jobs import JobTests
         identity = JobTests.create(self, name='List One', customer='=Client A',
@@ -152,7 +92,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertFalse(self.store.statistics.record_file(first['id'], path))
         self.store.finish(first['id'], result={}, worker_id=self.store.owner)
         self.store.set_downloads_paused(True)
-        self.store.activate_download_lists()
+        self.store.set_downloads_paused(False)
         second = self.store.claim(self.store.owner)
         self.assertNotEqual(first['payload']['download_session_id'], second['payload']['download_session_id'])
         path = self.root / 'test.mp4'
@@ -206,15 +146,3 @@ class WorkflowTests(unittest.TestCase):
             event.remove(self.store.db.engine, 'before_cursor_execute', capture)
         task_queries = [query for query in queries if 'FROM tasks' in query]
         self.assertTrue(all('JOIN delivery_work' in query and 'LIMIT' in query for query in task_queries), task_queries)
-
-
-class StartupTimingTests(unittest.TestCase):
-    def test_elapsed_uses_finished_time_and_snapshot_is_detached(self):
-        startup = DownloadStartup()
-        startup.value = {'state': 'succeeded', 'started_at': 10, 'finished_at': 20,
-                         'steps': [{'stage': 'checking_database', 'started_at': 10, 'finished_at': 14},
-                                   {'stage': 'checking_environment', 'started_at': 14}]}
-        value = startup.status()
-        self.assertEqual((value['elapsed'], value['slowest']), (10, 'checking_environment'))
-        value['steps'].clear()
-        self.assertEqual(len(startup.status()['steps']), 2)

@@ -1,17 +1,14 @@
 """Tasks HTTP endpoints."""
 from flask import jsonify, request
-from webapp.helpers import json_result
 
 
-def register_tasks_routes(context, queue, preflight):
+def register_tasks_routes(context):
     app = context.app
-    activate_downloads = preflight.activate_downloads
-    startup = context.startup
     store = context.store
 
     @app.get('/api/tasks')
     def tasks():
-        actions = ('download', 'check', 'import', 'index', 'clear_media') if request.args.get('scope') == 'download' else None
+        actions = ('download', 'check', 'import') if request.args.get('scope') == 'download' else None
         active = request.args.get('view') == 'active'
         if active:
             actions = ('download',)
@@ -22,19 +19,6 @@ def register_tasks_routes(context, queue, preflight):
                        finished_only=request.args.get('view') == 'history', compact=compact,
                        query=request.args.get('q', '')[:200], batch_id=batch_id, order=request.args.get('order', 'desc')),
                        **({} if compact else {'counts': store.counts(actions=actions, batch_id=batch_id)}))
-
-    @app.post('/api/downloads/stop')
-    def stop_downloads():
-        return json_result(queue.stop_downloads())
-
-    @app.get('/api/downloads/startup')
-    def startup_status():
-        return jsonify(startup.status())
-
-    @app.post('/api/downloads/start')
-    def start_downloads():
-        return jsonify(startup.start(activate_downloads)), 202
-
 
     @app.get('/api/tasks/<task_id>')
     def task_detail(task_id):

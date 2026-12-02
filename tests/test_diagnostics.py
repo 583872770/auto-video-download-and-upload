@@ -279,9 +279,13 @@ class DiagnosticWebTests(unittest.TestCase):
         self.assertEqual(set(root.rglob('*')), before)
 
     def test_real_supervisor_worker_writes_attempt_and_exit_logs(self):
+        from webapp.bulk import create_import
         from webapp.runtime.supervisor import TaskRunner
         from webapp.config.settings import DEFAULTS
-        task = self.store.create('index', {'config': {'path': 'videos'}, 'base': str(self.root)})
+        source = self.store.directory / 'imports' / 'fixture.txt'
+        source.parent.mkdir(exist_ok=True)
+        source.write_text('', encoding='utf-8')
+        task = create_import(self.store, 'fixture', source, source.name, {'config': {}, 'base': str(self.root)})
         runner = TaskRunner(self.store, lambda: {**DEFAULTS, 'disk_min_free_gb': 0, 'disk_resume_free_gb': 0})
         thread = threading.Thread(target=runner._watch, daemon=True)
         thread.start()

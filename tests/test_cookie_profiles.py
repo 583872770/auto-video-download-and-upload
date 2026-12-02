@@ -1,5 +1,4 @@
 """Cookie library API isolation, selection, secret handling and busy guards."""
-import io
 import unittest
 from unittest.mock import patch
 
@@ -31,6 +30,11 @@ class CookieProfileTests(unittest.TestCase):
         return self.client.post('/api/youtube/cookies/' + action,
                                 json={'id': identity}, headers=self.headers)
 
+    def pool_status(self):
+        from webapp.cookie_pool import CookiePool
+        config, base = self.app.extensions['settings_func']()
+        return CookiePool(self.store, config, base, None, strict=False).status()
+
     def replace_content(self, identity, content):
         with self.store.connect() as db:
             db.execute(cookie_profiles.update().where(cookie_profiles.c.id == identity).values(
@@ -47,8 +51,7 @@ class CookieProfileTests(unittest.TestCase):
         response = self.action('delete', second)
         self.assertEqual(response.status_code, 200, response.json)
         self.assertEqual(self.client.get('/api/config').json['config']['youtube_cookie_pool'], [first])
-        snapshot = self.client.get('/api/youtube/cookies').json
-        self.assertEqual(snapshot['pool']['capacity_summary']['available_sessions'], 1)
+        self.assertEqual(self.pool_status()['capacity_summary']['available_sessions'], 1)
         self.assertEqual(self.action('delete', first).status_code, 200)
         self.assertEqual(self.client.get('/api/config').json['config']['youtube_cookie_pool'], [])
 
@@ -68,7 +71,7 @@ class CookieProfileTests(unittest.TestCase):
         self.assertEqual(result.status_code, 409, result.json)
         self.assertIn('Account A', result.json['error'])
         self.assertGreater(result.json['retry_after'], 3500)
-        snapshot = self.client.get('/api/youtube/cookies').json['pool']
+        snapshot = self.pool_status()
         self.assertEqual(snapshot['session_states'][0]['name'], 'Account A')
         self.assertEqual(snapshot['session_states'][0]['state'], 'cooldown')
         self.assertEqual(snapshot['capacity_summary']['available_sessions'], 1)
@@ -88,7 +91,7 @@ class CookieProfileTests(unittest.TestCase):
             self.assertEqual(result.json['auth']['http_status'], 429)
             self.assertEqual(self.action('check', first).status_code, 409)
             probe.assert_called_once()
-        snapshot = self.client.get('/api/youtube/cookies').json['pool']
+        snapshot = self.pool_status()
         self.assertNotIn('halted', snapshot)
         self.assertEqual(snapshot['capacity_summary']['available_sessions'], 1)
         self.assertEqual(snapshot['session_states'][0]['cooldown_kind'], 'request_rate_limit')
@@ -99,9 +102,6 @@ class CookieProfileTests(unittest.TestCase):
             response = self.add(name)
             self.assertEqual(response.status_code, 201)
             self.assertEqual(response.json['item']['name'], 'cookies.txt')
-        response = self.client.post('/api/youtube/cookies', data={
-            'cookie': (io.BytesIO(COOKIE), 'account-export.txt')}, headers=self.headers)
-        self.assertEqual(response.status_code, 405)
 
     def test_status_uses_session_capacity_in_custom_mode_without_online_probes(self):
         from webapp.cookie_pool import CookiePool
@@ -134,7 +134,7 @@ class CookieProfileTests(unittest.TestCase):
             'youtube_cookie_session_limit': 2, 'download_task_limit': 6}, headers=self.headers)
         self.assertEqual(response.status_code, 200, response.json)
         self.assertEqual(self.client.get('/api/config').json['config']['youtube_cookie_session_limit'], 2)
-        pool = self.client.get('/api/youtube/cookies').json['pool']
+        pool = self.pool_status()
         self.assertEqual(pool['session_limit'], 2)
         self.assertEqual(pool['execution_limit'], 64)
         self.assertEqual(pool['accounts'][0]['configured_limit'], 2)
@@ -190,7 +190,6 @@ class CookieProfileTests(unittest.TestCase):
     def test_csrf_and_instance_rpc_allowlist(self):
         self.assertEqual(self.client.post('/api/youtube/cookies/delete', json={'id': 'dddddddddddddddddddddddddddddddd'}).status_code, 403)
         self.assertEqual(self.client.post('/api/youtube/cookies/check', json={'id': 'dddddddddddddddddddddddddddddddd'}).status_code, 403)
-        self.assertNotIn('POST', LOCAL_RPC_METHODS['/api/youtube/cookies'])
         for path in ('/api/youtube/cookies/delete', '/api/youtube/cookies/check'):
             self.assertIn('POST', LOCAL_RPC_METHODS[path])
 
@@ -217,7 +216,7 @@ class CookieProfileTests(unittest.TestCase):
             self.assertEqual(self.action('check', identity).status_code, 200)
         pool = CookiePool(self.store, config, self.root, None)
         pool.outcome(pool.accounts[0][2], YouTubeAuthRequired({'state': 'not_logged_in', 'message': 'Login rejected'}))
-        listed = self.client.get('/api/youtube/cookies').json['pool']
+        listed = self.pool_status()
         self.assertEqual(listed['session_states'][0]['state'], 'manual')
         with patch('webapp.youtube_auth.probe', return_value=('valid', 'fresh login')) as probe:
             response = self.action('check', identity)

@@ -34,7 +34,7 @@ def disk_low(directory, config):
 
 
 class TaskRunner:
-    """Supervise download slots and auxiliary import/index work."""
+    """Supervise download slots and auxiliary import work."""
     def __init__(self, store, settings=None, *, base=None):
         self.store = store
         self.settings = settings or (lambda: {})

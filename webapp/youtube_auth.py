@@ -223,51 +223,6 @@ class YouTubeAuth:
                 return saved['auth']
         return None
 
-    def check_startup(self, config, base, **options):
-        """Check an available pool session without bypassing account cooldowns."""
-        if not config.get('youtube_cookie_pool'):
-            return {'state': 'missing', 'message': '当前实例没有账号，请在账号管理中分配并登录账号。'}
-        from webapp.cookie_pool import CookiePool
-        from webapp.throughput import PipelineBusy
-
-        pool = CookiePool(self.store, config, base, None, strict=False)
-
-        def waiting(status):
-            sessions = status['session_states']
-            if sessions and all(s['state'] in ('manual', 'cooldown') for s in sessions) and any(
-                    s['state'] == 'manual' for s in sessions):
-                return {'state': 'waiting', 'message': status['capacity_summary']['reason']}
-            if sessions and all(s['state'] == 'cooldown' for s in sessions):
-                until = min(s['cooldown_until'] for s in sessions)
-                return {'state': 'waiting', 'message': '账号池正在冷却，启动后自动等待，到期按低频恢复。',
-                        'cooldown_until': until}
-            return None
-
-        status = pool.status()
-        blocked = waiting(status)
-        if blocked:
-            return blocked
-        result = {'state': 'missing', 'message': '账号池没有可用会话，请检查 Cookie 配置。'}
-        for session in status['session_states']:
-            if session['state'] in ('cooldown', 'manual'):
-                continue
-            try:
-                result = self.check_profile(session['id'], config, base, **options)
-            except PipelineBusy:
-                # Another task may start cooling this account after our snapshot.
-                continue
-            if result['state'] == 'valid':
-                return {**result, 'profile_id': session['id']}
-        # A failed login probe is authoritative for the account we just
-        # checked.  ``check_profile`` records that failure in the pool, which
-        # can make the aggregate status look like a generic wait (for example
-        # when every member has been marked manual).  Preserve the actual
-        # authentication result so callers can return the correct 409 error;
-        # aggregate waiting remains appropriate for rate limits/cooldowns.
-        if result.get('state') in ('not_logged_in', 'invalid', 'verification_required'):
-            return result
-        return waiting(pool.status()) or result
-
     def check(self, config, base, *, proxy=None, node='', force=False, publish_latest=True, allow_manual=False):
         if config.get('youtube_cookie_pool'):
             from webapp.cookie_pool import CookiePool

@@ -26,7 +26,6 @@ const availableSources = (Object.keys(taskSourceUi) as TaskSource[]).filter(
 const view = computed(() => (route.query.view === 'videos' ? 'videos' : 'jobs'));
 const creating = ref(false);
 const formBusy = ref(false);
-const message = ref('');
 const newType = ref<TaskSource>('youtube');
 const sourceUi = computed(() => taskSourceUi[newType.value]);
 const summary = useResource<JobSummary>();
@@ -48,13 +47,12 @@ function openCreate() {
 async function created(id: string) {
   creating.value = false;
   const tab = sourceUi.value.afterCreateTab;
-  if (tab) {
-    await router.push({ name: 'job', params: { id }, query: { tab } });
-    return;
-  }
   jobList.$patch({ query: '', lifecycle: 'active', cursor: null, history: [] });
-  message.value = '任务已创建。请在下载工作台的任务下拉列表中选择并启动。';
-  await router.replace({ query: {} });
+  await router.push({
+    name: 'job',
+    params: { id },
+    query: { ...(tab ? { tab } : {}), created: '1' },
+  });
 }
 async function changeNewType(event: Event) {
   const select = event.target as HTMLSelectElement;
@@ -104,7 +102,6 @@ function closeCreate() {
     </nav>
     <GlobalVideos v-if="view === 'videos'" />
     <template v-else>
-      <p v-if="message" role="status">{{ message }}</p>
       <div class="summary-grid" id="center-cards">
         <div class="card">
           <small>有效 YouTube 任务</small><strong>{{ summary.data.value?.total ?? '—' }}</strong

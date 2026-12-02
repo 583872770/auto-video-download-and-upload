@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { RouterLink } from 'vue-router';
+import { RouterLink, useRoute } from 'vue-router';
 import { taskSources, type CustomerTask } from './contracts';
 
 defineProps<{
@@ -11,6 +11,7 @@ defineProps<{
   tabs: Record<string, string>;
 }>();
 defineEmits<{ reload: []; tab: [value: string] }>();
+const route = useRoute();
 </script>
 
 <template>
@@ -42,6 +43,10 @@ defineEmits<{ reload: []; tab: [value: string] }>();
           </RouterLink>
         </div>
       </div>
+      <section v-if="route.query.created === '1'" class="notice success task-created" role="status">
+        <strong>任务已创建，尚未开始执行。</strong>
+        <span>先确认任务内容，再从下载工作台选择实例并启动。</span>
+      </section>
       <slot name="feedback" />
       <nav class="tabbar" aria-label="任务详情分类">
         <button

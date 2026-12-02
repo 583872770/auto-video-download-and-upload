@@ -13,3 +13,7 @@ def register_configuration_routes(context, configuration):
     @app.put('/api/config')
     def update_config():
         return json_result(configuration.update_config(body()))
+
+    @app.get('/api/config/dataset-capacity')
+    def dataset_capacity():
+        return json_result(configuration.dataset_capacity())

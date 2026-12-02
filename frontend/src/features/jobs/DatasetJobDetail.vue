@@ -143,8 +143,6 @@ const rate = computed(() => {
               }}
             </dd>
           </template>
-          <dt>执行实例</dt>
-          <dd>{{ job.instances.map(instanceName).join('、') }}</dd>
           <dt>文件进度</dt>
           <dd>
             {{ job.completed.toLocaleString() }} / {{ job.total.toLocaleString() }} 个已处理 ·

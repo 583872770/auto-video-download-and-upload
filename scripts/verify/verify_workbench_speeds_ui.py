@@ -74,7 +74,7 @@ def main():
                             return
                         dataset = dict(id='fixture-hf', task_type='huggingface', customer='测试客户',
                                        name='数据集速度图', source='fixture/bucket', state='transferring',
-                                       storage_mode='test', instances=['alpha', 'beta'],
+                                       storage_mode='test', selected_here=True, in_flight=False, stopping=False,
                                        total=0, busy=0, completed=0, failed=0, completed_bytes=0, paused=int(paused))
                         dataset_metrics = dict(download_bps=None, output_mbps=None) if paused else dict(
                             download_bps=12_000_000, output_mbps=24, session_bytes_exact='1200000000')

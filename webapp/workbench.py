@@ -8,10 +8,10 @@ from flask import jsonify, request
 from sqlalchemy import func, select
 from werkzeug.exceptions import Conflict
 
-from webapp.database import dataset_jobs, delivery_work, download_resources, instances, settings, tasks
+from webapp.database import dataset_instances, dataset_jobs, delivery_work, download_resources, instances, settings, tasks
 from webapp.fleet import DOWNLOAD_ROLES, ONLINE_SECONDS, database_time
 from webapp.jobs import Jobs
-from webapp.source_admission import DATASET_ACTIVE_STATES, active_datasets, dataset_in_flight, video_postprocessing
+from webapp.source_admission import DATASET_ACTIVE_STATES, dataset_in_flight, video_postprocessing
 
 
 def transfer_summary(tasks, stamp=None):
@@ -224,8 +224,6 @@ class Workbench:
                     raise Conflict('检查期间实例任务发生变化，请重新开始。')
                 if row['heartbeat'] <= self.store.fleet.clock(db) - ONLINE_SECONDS:
                     raise ValueError('当前实例离线，请恢复连接后开始。')
-                if self.store.media_clear_busy(db):
-                    raise Conflict('素材库正在清空，请完成后再开始。')
                 self.jobs.require(db, job_id)
                 self.jobs.ensure(db, job_id, {})
                 counts = self.store._counts(db, ['batch:' + job_id])
@@ -236,6 +234,7 @@ class Workbench:
                     raise ValueError('任务没有待处理视频，请先追加视频或重试失败条目。')
                 self.jobs.stop_running(db, (tasks.c.instance_id == identity) &
                     ((tasks.c.batch_id != job_id) | tasks.c.batch_id.is_(None)))
+                db.execute(dataset_instances.delete().where(dataset_instances.c.instance_id == identity))
                 db.execute(self.store.db.upsert(settings, {'key': key, 'value': job_id}, ['key']))
                 db.execute(instances.update().where(instances.c.id == identity).values(
                     paused=0, stop_requested=0, error=''))
@@ -343,32 +342,37 @@ def attach_dataset(store, value, preview, instance, *, summary_only=False):
     from webapp.datasets.catalog import catalog_rows
     with store.connect() as db:
         now = database_time(db, store.db.mysql)
-        active = active_datasets(now, [instance])
-        if not summary_only:
-            active = active.where(dataset_jobs.c.paused == 0)
-        current = None
-        if summary_only or not preview:
-            current = db.execute(active.order_by(dataset_jobs.c.created_at.desc()).limit(1)).first()
-        identity = current.id if current else preview
-        if not identity or (not current and value['job'] and value['job']['id'] == identity):
+        selected = db.execute(select(dataset_jobs.c.id, dataset_jobs.c.state, dataset_jobs.c.paused,
+            dataset_instances.c.state.label('selection_state'), dataset_in_flight(now, [instance]).label('in_flight'))
+            .join(dataset_instances, dataset_instances.c.job_id == dataset_jobs.c.id)
+            .where(dataset_instances.c.instance_id == instance)).first()
+        active = bool(selected and selected.state in DATASET_ACTIVE_STATES and not selected.paused
+                      and selected.selection_state == 'running')
+        draining = bool(selected and selected.in_flight)
+        identity = selected.id if selected and (active or draining or not preview) else preview
+        if not identity or (value['job'] and value['job']['id'] == identity):
             return
         rows = catalog_rows(db, [identity])
         if not rows:
             return
         dataset = rows[0]
+        selected_here = bool(selected and selected.id == identity)
+        dataset.update(selected_here=selected_here, paused=int(not (selected_here and active)),
+                       in_flight=bool(selected_here and draining),
+                       stopping=bool(selected_here and draining and selected.selection_state == 'stopping'))
         value['dataset'] = dataset
         if not summary_only:
             return
         value['job'] = None
         from webapp.datasets.metrics import session_status
         session = session_status(db, dataset, instance, now)
-        value['dataset_metrics'] = dict(download_bps=store.progress_cache.read_dataset_speed(instance),
+        value['dataset_metrics'] = dict(download_bps=(store.progress_cache.read_dataset_speed(instance)
+                                                     if selected_here and (active or draining) else None),
                                         output_mbps=session['output_mbps'] if session else None,
                                         session_bytes_exact=session['file_bytes_exact'] if session else None)
         if dataset['state'] not in DATASET_ACTIVE_STATES:
             return
         if not dataset['paused']:
             value['selection_lock'] = dict(job_id=identity, reason='active')
-        elif db.execute(select(dataset_jobs.c.id).where(dataset_jobs.c.id == identity,
-                                                       dataset_in_flight(now, [instance]))).first():
-            value['selection_lock'] = dict(job_id=identity, reason='draining')
+        elif selected_here and draining:
+            value['selection_lock'] = dict(job_id=identity, reason='cleaning' if dataset['stopping'] else 'draining')

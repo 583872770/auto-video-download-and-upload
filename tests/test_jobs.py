@@ -54,7 +54,7 @@ class JobTests(unittest.TestCase):
         b = self.create('List B', customer='Client B')
         self.assertNotEqual(a, b)
         self.assertEqual((self.detail(a)['total'], self.detail(b)['total']), (1, 1))
-        self.store.activate_download_lists()
+        self.store.set_downloads_paused(False)
         self.assertIsNone(self.store.claim(self.store.owner))  # Legacy global start cannot release jobs.
         self.control(a, 'start')
         task = self.store.claim(self.store.owner)

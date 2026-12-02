@@ -30,9 +30,9 @@ def main():
                 assert health.status_code == 200 and health.json == {'status': 'ok', 'role': 'hybrid'}
                 assert client.get('/').status_code == 200
                 assert client.get('/api/disk').status_code == 200
-                assert client.get('/api/media').status_code == 200
+                assert client.get('/api/jobs/catalog').status_code == 200
                 assert client.get('/api/status').status_code == 200
-                assert client.get('/api/downloads/startup').status_code == 200
+                assert client.get('/api/jobs/workbench?summary=1').status_code == 200
                 assert (app.extensions['fleet'] is not None) == registered
                 with client.session_transaction() as session:
                     csrf = session['csrf']

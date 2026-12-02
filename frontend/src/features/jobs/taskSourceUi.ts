@@ -9,14 +9,14 @@ export const taskSourceUi = {
     form: defineAsyncComponent(() => import('./JobForm.vue')),
     adminOnly: false,
     afterCreateTab: 'videos',
-    createHint: '创建后在任务详情添加视频，再从下载工作台启动。',
+    createHint: '创建后进入任务详情添加视频，再从下载工作台选择实例并启动。',
   },
   huggingface: {
     detail: defineAsyncComponent(() => import('./DatasetJobDetail.vue')),
     form: defineAsyncComponent(() => import('./DatasetJobForm.vue')),
     adminOnly: true,
     afterCreateTab: '',
-    createHint: '创建后可在下载工作台选择并启动任务。',
+    createHint: '创建后进入任务详情确认配置，再从下载工作台选择实例并启动。',
   },
 } satisfies Record<
   TaskSource,

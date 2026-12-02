@@ -25,11 +25,10 @@ def schema_token(url):
     digest = hashlib.sha256(url.encode('utf-8'))
     digest.update(Path(__file__).read_bytes())
     return digest.hexdigest()
-# MySQL FLOAT loses seconds at Unix-epoch magnitudes; leases and media cursors
+# MySQL FLOAT loses seconds at Unix-epoch magnitudes; leases and time cursors
 # require double precision. JSON snapshots can exceed MySQL TEXT's 64 KiB.
 Float = SAFloat().with_variant(DOUBLE(asdecimal=False), 'mysql')
 Text = SAText().with_variant(LONGTEXT(), 'mysql')
-RootPath = SAText().with_variant(String(512), 'mysql')
 # 空时间使用小于所有合法日期的排序键，接口再显示为空。
 NO_DOWNLOAD_TIME = -62135596801
 
@@ -211,8 +210,6 @@ download_lists = Table('download_lists', metadata,
 Index('ix_download_lists_released', download_lists.c.released, download_lists.c.id)
 reservations = Table('download_reservations', metadata, Column('key', String(128), primary_key=True),
                      Column('task_id', String(32), nullable=False))
-archive = Table('download_archive', metadata, Column('key', String(512), primary_key=True),
-                Column('created_at', String(40), nullable=False), Column('path', Text))
 job_profiles = Table('job_profiles', metadata,
     Column('id', String(32), primary_key=True), Column('note', Text, nullable=False),
     Column('revision', Integer, nullable=False),
@@ -252,25 +249,26 @@ dataset_jobs = Table('dataset_jobs', metadata,
     Column('busy', Integer, nullable=False, server_default='0'),
     Column('created_at', Float, nullable=False),
     Column('cursor', Text),
-    Column('parallel', Integer, nullable=False, server_default='0'),
     Column('storage_mode', String(8), nullable=False, server_default='tos'),
     Column('transfer_started_at', Float),
     Column('finished_at', Float),
     Column('scan_owner', String(32)),
+    Column('scan_instance_id', String(64)),
     Column('scan_until', Float, nullable=False, server_default='0'),
     Column('error', Text),
     *(Column(key, BigInteger, nullable=False, server_default='0') for key in
       ('total', 'total_bytes', 'completed', 'completed_bytes', 'failed')), schema=dataset_schema)
 Index('ix_dataset_jobs_created', dataset_jobs.c.created_at, dataset_jobs.c.id)
-# 客户资料由任务中心维护，执行器只读取数据集任务和实例分配。
+# 客户资料由任务中心维护。实例在工作台启动时绑定任务，暂停后保留选择。
 dataset_job_profiles = Table('dataset_job_profiles', metadata,
     Column('job_id', String(32), primary_key=True),
     Column('customer', String(200), nullable=False),
     Column('storage', Text, nullable=False), schema=dataset_schema)
 dataset_instances = Table('dataset_instances', metadata,
-    Column('job_id', String(32), primary_key=True),
-    Column('instance_id', String(64), primary_key=True), schema=dataset_schema)
-Index('ix_dataset_instances_worker', dataset_instances.c.instance_id, dataset_instances.c.job_id)
+    Column('job_id', String(32), nullable=False),
+    Column('instance_id', String(64), primary_key=True),
+    Column('state', String(16), nullable=False), schema=dataset_schema)
+Index('ix_dataset_instances_job', dataset_instances.c.job_id, dataset_instances.c.state)
 dataset_objects = Table('dataset_objects', metadata,
     Column('seq', BigInteger().with_variant(Integer, 'sqlite'), primary_key=True, autoincrement=True),
     Column('job_id', String(32), nullable=False),
@@ -291,6 +289,7 @@ Index('ix_dataset_objects_claim', dataset_objects.c.job_id, dataset_objects.c.st
       dataset_objects.c.available_at, dataset_objects.c.seq)
 Index('ix_dataset_objects_page', dataset_objects.c.job_id, dataset_objects.c.state, dataset_objects.c.seq)
 Index('ix_dataset_objects_lease', dataset_objects.c.job_id, dataset_objects.c.state, dataset_objects.c.lease_until)
+Index('ix_dataset_objects_instance', dataset_objects.c.instance_id, dataset_objects.c.state, dataset_objects.c.lease_until)
 
 # 每个对象成功结算一次。交付图按执行实例和完成时间读取，独立于文件清单。
 dataset_delivery_receipts = Table('dataset_delivery_receipts', metadata,
@@ -324,26 +323,6 @@ imports = Table('imports', metadata, Column('id', String(32), primary_key=True),
                 Column('invalid', BigInteger, nullable=False, server_default='0'),
                 Column('samples', Text, nullable=False, default='[]', server_default=text("('[]')")),
                 Column('finished', Integer, nullable=False, server_default='0'))
-media = Table('media_catalog', metadata, Column('id', String(64), primary_key=True),
-              Column('root', RootPath, nullable=False), Column('name', Text, nullable=False),
-              Column('logical_key', Text, nullable=False), Column('title', Text, nullable=False),
-              Column('search_title', Text, nullable=False), Column('video_id', String(256)),
-              Column('size', BigInteger, nullable=False), Column('modified', Float, nullable=False),
-              Column('downloaded_at', Float, nullable=False, server_default='0'),
-              Column('cover', Text), Column('playable', Integer, nullable=False),
-              Column('prepared', Integer, nullable=False), Column('status', String(24)),
-              Column('scan_id', String(32)), Column('indexed_at', Float, nullable=False, server_default='0'))
-Index('ix_media_root_recent', media.c.root, media.c.modified, media.c.id, mysql_length={'root': 191})
-Index('ix_media_root_video', media.c.root, media.c.video_id, mysql_length={'root': 191})
-Index('ix_media_root_scan', media.c.root, media.c.scan_id, mysql_length={'root': 191})
-Index('ix_media_root_title', media.c.root, media.c.search_title,
-      mysql_length={'root': 191, 'search_title': 191})
-roots = Table('media_roots', metadata, Column('root', RootPath, primary_key=True),
-              Column('count', BigInteger, nullable=False, server_default='0'),
-              Column('bytes', BigInteger, nullable=False, server_default='0'),
-              Column('last_indexed', String(40)), Column('scan_id', String(32)),
-              Column('scanned', BigInteger, nullable=False, server_default='0'))
-
 download_sessions = Table('download_sessions', metadata,
     Column('id', String(32), primary_key=True), Column('seq', BigInteger, nullable=False, unique=True),
     Column('started_at', String(40), nullable=False), Column('ended_at', String(40)), Column('stop_requested_at', String(40)),

@@ -6,6 +6,7 @@ from unittest.mock import patch
 from tests import test_fleet
 from tests.account_cookie_fixture import (AccountCookieProfiles as CookieProfiles,
     sign_in_cookie_admin, upload_account_cookie)
+from webapp.account_routes import PREFIX
 
 
 class InstanceManagementTests(unittest.TestCase):
@@ -28,6 +29,7 @@ class InstanceManagementTests(unittest.TestCase):
                 with self.subTest(source=source, target=target):
                     selected = {**headers, 'X-Instance-ID': target}
                     saved = {'postprocess_limit': 3, 'disk_log_budget_mb': 72,
+                             'dataset_file_concurrency': 11,
                              'download_auto_reduce': False,
                              'youtube_cookie_pool_start_interval': 7, 'download_task_limit': 4}
                     before = {name: app.extensions['fleet'].local_settings()['config'].copy()
@@ -61,9 +63,9 @@ class InstanceManagementTests(unittest.TestCase):
                     profile = upload_account_cookie(self, client, headers, cookie, target)
                     library = CookieProfiles(self.root / target, app.extensions['task_store'])
                     item = next(i for i in library.items() if i['id'] == profile)
-                    response = client.get(f'/api/youtube/cookies/{item["id"]}/timeline?limit=3', headers=selected)
+                    response = client.get(f'{PREFIX}/cookies/{target}/{profile}/timeline', headers=selected)
                     self.assertEqual(response.status_code, 200, response.json)
-                    self.assertEqual(response.json['profile']['instance_id'], target)
+                    self.assertIsInstance(response.json['events'], list)
                     response = client.post('/api/youtube/cookies/export', json={'id': item['id']}, headers=selected)
                     self.assertEqual(response.status_code, 200)
                     self.assertIn(f'fixture-{source}-{target}'.encode(), response.data)
@@ -133,16 +135,13 @@ class InstanceManagementTests(unittest.TestCase):
                             json={'id': '0' * 32}).status_code, 403)
                         self.assertEqual(client.get('/api/instance-deployment', headers=selected).status_code, 403)
 
-    def test_timeline_rpc_allowlist_is_read_only_and_scoped(self):
+    def test_shared_account_timeline_is_not_an_instance_rpc(self):
         from webapp.console_auth import rpc_allowed
         app = self.apps['alpha']
         for identity in ('a' * 32, 'b' * 32):
             for method in ('GET', 'HEAD', 'POST', 'PUT', 'DELETE'):
-                with app.test_request_context(f'/api/youtube/cookies/{identity}/timeline', method=method):
-                    self.assertEqual(rpc_allowed(), method in ('GET', 'HEAD'))
-        for path in ('/api/youtube/cookies/legacy/timeline', '/api/youtube/cookies/invalid/timeline', '/api/auth/users', '/api/jobs', '/api/deployment'):
-            with app.test_request_context(path):
-                self.assertFalse(rpc_allowed())
+                with app.test_request_context(f'{PREFIX}/cookies/alpha/{identity}/timeline', method=method):
+                    self.assertFalse(rpc_allowed())
 
     def test_connection_check_does_not_wait_for_another_instances_downloads(self):
         from tests.test_jobs import JobTests

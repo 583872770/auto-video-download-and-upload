@@ -62,7 +62,7 @@ class SelectedJobTests(unittest.TestCase):
             self.assertEqual(self.start(b).status_code, 200)
         self.assertFalse(self.store.heartbeat(running['id'], self.store.owner))
         self.control(a, 'start')  # Even older clients may not escape the shared scope.
-        self.store.activate_download_lists()
+        self.store.set_downloads_paused(False)
         with self.store.connect() as db:
             self.assertEqual(self.store._released_queued_count(db), 2)
         self.assertEqual(self.store.claim('one')['batch_id'], b)
@@ -170,15 +170,6 @@ class SelectedJobTests(unittest.TestCase):
         self.assertEqual(response.status_code, 409, response.json)
         self.assertTrue(self.store.downloads_paused())
         self.assertFalse(self.detail(b)['released'])
-
-    def test_media_clear_started_during_preflight_blocks_release(self):
-        identity = self.create()
-        self.store.set_downloads_paused(True)
-        with patch('webapp.environment.require_native_environment', side_effect=lambda config: self.store.create('clear_media', {})):
-            response = self.start(identity)
-        self.assertEqual(response.status_code, 400, response.json)
-        self.assertTrue(self.store.downloads_paused())
-        self.assertFalse(self.detail(identity)['released'])
 
     def test_can_start_while_selected_job_is_still_importing(self):
         identity = self.create(urls='')

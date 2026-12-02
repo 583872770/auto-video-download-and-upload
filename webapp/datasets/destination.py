@@ -140,7 +140,7 @@ def publish_to_oss(store, settings, job, item, storage, token, guard, received):
 
 def publish_to_tos(store, settings, job, item, storage, token, guard, received):
     from webapp.datasets import io, stream
-    from webapp.datasets.transfer import LeaseLost
+    from webapp.datasets.transfer import LeaseLost, TransferStopped
     from webapp.disk_budget import DiskBudget, DiskPressure
 
     def open_client():
@@ -165,7 +165,7 @@ def publish_to_tos(store, settings, job, item, storage, token, guard, received):
                         lease.check(item['size'])
 
                     io.upload(client, job, item, path, check_upload)
-        except (TransferError, DiskPressure, LeaseLost):
+        except (TransferError, DiskPressure, LeaseLost, TransferStopped):
             raise
         except Exception:
             # 成功提交后的网络中断可通过同名对象的校验恢复结算。

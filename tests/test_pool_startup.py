@@ -28,32 +28,22 @@ class PoolStartupTests(unittest.TestCase):
 
     def test_cooling_account_does_not_block_healthy_pool_member(self):
         pool = self.pool()
-        identity, path, scope = pool.accounts[0]
+        cooling_identity, _, scope = pool.accounts[0]
         pool.outcome(scope, YouTubeAccountLimited('limited'))
         before = pool.status()['accounts'][0]
         config = dict(self.config)
-        with patch('webapp.youtube_auth.probe', return_value=('valid', 'fixture')) as probe:
+        with patch('webapp.youtube_auth.probe') as probe:
             value, status = self.startup(config)
-            result = YouTubeAuth(self.store).check_startup(config, self.base, force=True)
         self.assertEqual(status, 200, value)
-        self.assertEqual(result['state'], 'valid')
-        self.assertEqual(probe.call_count, 1)
-        self.assertEqual(probe.call_args.args[0], self.profiles.require(self.ids[1]).read_bytes())
+        probe.assert_not_called()
+        with pool.assignment() as selected:
+            self.assertIn(selected['_cookie_pool_selected'], set(self.ids) - {cooling_identity})
         self.assertNotIn('youtube_cookie', config)
         after = pool.status()['accounts'][0]
         for field in ('cooldown_until', 'limited_count', 'recovery_mode', 'interval'):
             self.assertEqual(before[field], after[field])
         with self.store.connect() as db:
             self.assertEqual(db.execute(select(download_permits)).all(), [])
-
-    def test_failed_login_of_first_available_member_does_not_hide_valid_member(self):
-        self.pool()
-        with patch('webapp.youtube_auth.probe', side_effect=[
-                ('not_logged_in', 'fixture rejected'), ('valid', 'fixture accepted')]) as probe:
-            result = YouTubeAuth(self.store).check_startup(self.config, self.base, force=True)
-        self.assertEqual(result['state'], 'valid')
-        self.assertEqual(result['profile_id'], self.ids[1])
-        self.assertEqual(probe.call_count, 2)
 
     def test_all_cooling_starts_in_waiting_state_without_network_or_resetting_state(self):
         pool = self.pool()
@@ -63,10 +53,7 @@ class PoolStartupTests(unittest.TestCase):
         with patch('webapp.youtube_auth.probe') as probe, \
                 patch.object(YouTubeAuth, 'clear_block') as clear:
             value, status = self.startup()
-            result = YouTubeAuth(self.store).check_startup(self.config, self.base, force=True)
         self.assertEqual(status, 200, value)
-        self.assertEqual(result['state'], 'waiting')
-        self.assertEqual(result['cooldown_until'], min(a['cooldown_until'] for a in before['accounts']))
         probe.assert_not_called()
         clear.assert_called_once()
         self.assertEqual(pool.status()['accounts'], before['accounts'])
@@ -91,25 +78,6 @@ class PoolStartupTests(unittest.TestCase):
         probe.assert_not_called()
         self.assertEqual(pool.status()['session_states'], before)
 
-    def test_racing_cooldown_skips_account_and_checks_next_member(self):
-        pool = self.pool()
-        auth = YouTubeAuth(self.store)
-        check = auth.check_profile
-        def race(identity, *args, **kwargs):
-            if identity == self.ids[0]:
-                pool.outcome(pool.accounts[0][2], YouTubeAccountLimited('limited'))
-            return check(identity, *args, **kwargs)
-        with patch.object(auth, 'check_profile', side_effect=race), \
-                patch('webapp.youtube_auth.probe', return_value=('valid', 'fixture')) as probe:
-            result = auth.check_startup(self.config, self.base, force=True)
-        self.assertEqual(result['profile_id'], self.ids[1])
-        self.assertEqual(probe.call_count, 1)
-
-    def test_no_verified_available_account_still_rejects_startup(self):
-        with patch('webapp.youtube_auth.probe', return_value=('not_logged_in', 'fixture rejected')):
-            result = YouTubeAuth(self.store).check_startup(self.config, self.base, force=True)
-        self.assertEqual(result['state'], 'not_logged_in')
-
     def test_manual_login_check_still_refuses_the_cooling_account(self):
         pool = self.pool()
         pool.outcome(pool.accounts[0][2], YouTubeAccountLimited('limited'))
@@ -118,28 +86,24 @@ class PoolStartupTests(unittest.TestCase):
                 YouTubeAuth(self.store).check_profile(self.ids[0], self.config, self.base, force=True)
         probe.assert_not_called()
 
-    def test_login_429_cools_each_account_then_allows_waiting_startup(self):
+    def test_manual_login_429_cools_each_account_then_allows_waiting_startup(self):
+        auth = YouTubeAuth(self.store)
         with patch('webapp.youtube_auth.probe', return_value=ProbeResult(
                 'rate_limited', 'fixture 429', http_status=429, retry_after=600)) as probe:
-            result = YouTubeAuth(self.store).check_startup(self.config, self.base, force=True)
-        self.assertEqual(result['state'], 'waiting')
+            for identity in self.ids:
+                result = auth.check_profile(identity, self.config, self.base, force=True)
+                self.assertEqual(result['state'], 'rate_limited')
+            value, status = self.startup()
+        self.assertEqual(status, 200, value)
         self.assertEqual(probe.call_count, len(self.ids))
         self.assertTrue(all(s['state'] == 'cooldown' for s in self.pool().status()['session_states']))
 
-    def test_duplicate_credentials_are_checked_once(self):
-        duplicate = self.profiles.add('copy', self.profiles.require(self.ids[0]).read_bytes())['id']
-        config = {**self.config, 'youtube_cookie_pool': [self.ids[0], duplicate]}
-        with patch('webapp.youtube_auth.probe', return_value=('not_logged_in', 'fixture rejected')) as probe:
-            result = YouTubeAuth(self.store).check_startup(config, self.base, force=True)
-        self.assertEqual(result['state'], 'not_logged_in')
-        self.assertEqual(probe.call_count, 1)
-
     def test_startup_without_account_pool_requires_assignment(self):
-        auth = YouTubeAuth(self.store)
         config = {**self.config, 'youtube_cookie_pool': []}
-        with patch.object(auth, 'check') as check:
-            self.assertEqual(auth.check_startup(config, self.base, force=True)['state'], 'missing')
-        check.assert_not_called()
+        with patch('webapp.youtube_auth.probe') as probe:
+            value, status = self.startup(config)
+        self.assertEqual(status, 409, value)
+        probe.assert_not_called()
 
 
 if __name__ == '__main__':

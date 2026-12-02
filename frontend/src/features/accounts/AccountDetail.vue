@@ -29,17 +29,21 @@ const op = useOperation(),
   tab = ref('profile'),
   login = ref(false),
   upload = ref<File>(),
-  confirmed = ref(false);
+  confirmed = ref(false),
+  extraOriginal = ref<string>(),
+  extraDraft = ref('');
 const form = reactive({
   email: '',
   password: '',
-  extra: '',
   note: '',
   instance_id: '',
 });
-const dirty = computed(
-  () => (!!baseline.value && JSON.stringify(form) !== baseline.value) || !!upload.value,
+const profileDirty = computed(
+  () =>
+    (!!baseline.value && JSON.stringify(form) !== baseline.value) ||
+    extraDraft.value !== (extraOriginal.value ?? ''),
 );
+const dirty = computed(() => profileDirty.value || !!upload.value);
 const events = useResource<CookieEvent[]>(),
   kind = ref('');
 const eventLabels: Record<string, string> = {
@@ -61,32 +65,40 @@ function fill() {
     note: item.value?.note || '',
     instance_id: item.value?.instance_id || '',
     password: '',
-    extra: '',
   });
   baseline.value = JSON.stringify(form);
   upload.value = undefined;
   confirmed.value = false;
+  extraDraft.value = '';
+  extraOriginal.value = undefined;
 }
-async function read() {
+async function read(id = item.value?.id || props.id) {
   loaded.value = false;
-  const id = item.value?.id || props.id;
   if (id) item.value = (await api.request<{ item: Account }>(base + '/' + id)).item;
   fill();
-  if (id && props.admin) {
-    const [password, extra] = await Promise.all(
-      ['password', 'extra'].map((field) =>
-        api.request<{ value: string }>(base + '/' + id + '/secrets', {
-          method: 'POST',
-          body: { field },
-        }),
-      ),
-    );
-    if (!alive) return;
-    form.password = password!.value;
-    form.extra = extra!.value;
-    baseline.value = JSON.stringify(form);
-  }
   loaded.value = true;
+}
+async function revealExtra() {
+  const id = item.value?.id;
+  if (!id || extraOriginal.value !== undefined) return;
+  await op.run(async () => {
+    const result = await api.request<{ value: string }>(base + '/' + id + '/secrets', {
+      method: 'POST',
+      body: { field: 'extra' },
+    });
+    if (!alive) return;
+    extraDraft.value = result.value;
+    extraOriginal.value = result.value;
+  });
+}
+async function hideExtra() {
+  if (
+    extraDraft.value !== extraOriginal.value &&
+    !(await confirmAction('隐藏附加信息会放弃未保存的修改，继续吗？'))
+  )
+    return;
+  extraDraft.value = '';
+  extraOriginal.value = undefined;
 }
 async function close() {
   if (await beforeClose()) emit('close');
@@ -101,17 +113,15 @@ async function save() {
       email: form.email,
       note: form.note,
       instance_id: form.instance_id,
-      password: form.password,
-      extra: form.extra,
+      ...(form.password ? { password: form.password } : {}),
+      ...(extraDraft.value !== (extraOriginal.value ?? '') ? { extra: extraDraft.value } : {}),
       ...(item.value ? { version: item.value.version } : {}),
     };
     const value = await api.request<{ id?: string; message: string }>(
       base + (item.value ? '/' + item.value.id : ''),
       { method: item.value ? 'PATCH' : 'POST', body },
     );
-    const id = item.value?.id || value.id;
-    item.value = (await api.request<{ item: Account }>(base + '/' + id)).item;
-    await read();
+    await read(item.value?.id || value.id);
     op.message.value = value.message;
     emit('saved');
   });
@@ -146,7 +156,9 @@ function requireOwner(cookie: Cookie) {
 let alive = true;
 onUnmounted(() => {
   alive = false;
-  Object.assign(form, { password: '', extra: '' });
+  form.password = '';
+  extraDraft.value = '';
+  extraOriginal.value = undefined;
 });
 async function cookieAction(cookie: Cookie, action: 'check' | 'export' | 'delete') {
   await op.run(async () => {
@@ -210,7 +222,7 @@ async function uploadCookie() {
   await op.run(async () => {
     if (!upload.value || !confirmed.value || !item.value) return;
     if (upload.value.size > 1024 * 1024) throw new Error('Cookie 文件最大 1 MB。');
-    if (JSON.stringify(form) !== baseline.value) throw new Error('请先保存账号资料。');
+    if (profileDirty.value) throw new Error('请先保存账号资料。');
     const data = new FormData();
     data.append('cookie', upload.value);
     data.append('confirmed', 'true');
@@ -287,12 +299,12 @@ onMounted(() => op.run(read));
           <label v-if="admin"
             >密码<input
               v-model="form.password"
-              type="text"
+              type="password"
               :required="!item"
               maxlength="16384"
-              autocomplete="off"
+              autocomplete="new-password"
               spellcheck="false"
-              placeholder="输入账号密码"
+              :placeholder="item ? '留空表示不修改' : '输入账号密码'"
           /></label>
           <label
             >所属实例<select v-model="form.instance_id" :disabled="!!item?.cookie_count">
@@ -310,16 +322,28 @@ onMounted(() => op.run(read));
               ><span class="account-fixed-label">系统固定</span>
             </div>
           </div>
-          <label v-if="admin"
-            >附加信息<textarea
-              v-model="form.extra"
+          <div v-if="admin && (!item || extraOriginal !== undefined)" class="account-secret-editor">
+            <div class="account-secret-editor-heading">
+              <label for="account-extra-field">附加信息</label>
+              <button v-if="item" type="button" @click="hideExtra">隐藏</button>
+            </div>
+            <textarea
+              id="account-extra-field"
+              v-model="extraDraft"
               maxlength="16384"
               rows="3"
               autocomplete="off"
               spellcheck="false"
               placeholder="未填写附加信息"
             ></textarea>
-          </label>
+          </div>
+          <div v-else-if="admin && item" class="account-secret-field">
+            <span>附加信息</span>
+            <div>
+              <span class="account-secret-placeholder">已隐藏，保存时不会读取或修改</span>
+              <button type="button" @click="revealExtra">查看附加信息</button>
+            </div>
+          </div>
           <label
             >备注<textarea
               v-model="form.note"
@@ -669,6 +693,56 @@ onMounted(() => op.run(read));
   border: 1px solid #e2e8f0;
   border-radius: 6px;
   background: #f8fafc;
+}
+.account-secret-field {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+  font-size: 12px;
+  color: #475569;
+}
+.account-secret-field > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 38px;
+  padding: 7px 11px;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  background: #f8fafc;
+}
+.account-secret-field button {
+  flex-shrink: 0;
+  color: #18796d;
+  font-size: 12px;
+}
+.account-secret-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+.account-secret-editor-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.account-secret-editor-heading label {
+  display: block;
+  font-size: 12px;
+  color: #475569;
+}
+.account-secret-editor-heading button {
+  padding: 0;
+  color: #18796d;
+  font-size: 12px;
+}
+.account-secret-placeholder {
+  color: #94a3b8;
+  font-size: 12px;
 }
 .account-fixed-field a {
   color: #18796d;

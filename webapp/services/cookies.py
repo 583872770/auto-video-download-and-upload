@@ -46,27 +46,6 @@ class CookieService:
             options = {'account': account, 'credentials': credentials} if account else {}
             return self.context.app.extensions['youtube_login'].start({'proxy': proxy, 'browser_executable': executable}, connection, **options)
 
-    def list_youtube_cookies(self):
-        from webapp.cookie_profiles import CookieProfiles
-        from webapp.youtube_cookie_history import list_events
-        with self.context.settings_lock:
-            config, base = self.context.settings()
-            profiles = CookieProfiles(base, self.context.store)
-            items = profiles.items()
-            for item in items:
-                item['auth'] = self.context.youtube_auth.profile_status(item['id'], base)
-                item['pooled'] = item['id'] in config.get('youtube_cookie_pool', [])
-            pool_status = None
-            if config.get('youtube_cookie_pool'):
-                from webapp.cookie_pool import CookiePool
-                pool_status = CookiePool(self.context.store, config, base, None, strict=False).status()
-            sessions = {row['id']: row for row in (pool_status or {}).get('session_states', [])}
-            for item in items:
-                item['session'] = sessions.get(item['id'])
-                recent = list_events(self.context.store, item['id'], limit=1)
-                item['latest_event'] = recent[0] if recent else None
-        return dict(items=items, pool=pool_status)
-
     def check_youtube_cookie_profile(self, identity):
         with self.context.media_lock:
             with self.context.settings_lock:

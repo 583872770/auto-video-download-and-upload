@@ -1,23 +1,17 @@
 """Flask extensions initialization."""
-import json
 import threading
 from pathlib import Path
 
 from Utils.config import DEFAULT_CONFIG, load_config
-from webapp.catalog import MediaCatalog
 from webapp.clash import ClashManager
 from webapp.console_auth import ConsoleAuth
 from webapp.youtube_auth import YouTubeAuth
-from webapp.startup import DownloadStartup
 from webapp.execution import ExecutionControlService
 from webapp.config.settings import DEFAULTS
 
 
 def init_extensions(app, store, config_path, service_role, instance_id, instance_url, instance_name, *, registered):
     """Initialize and register all extensions."""
-    catalog = MediaCatalog(store)
-    app.extensions['media_catalog'] = catalog
-
     settings_lock = threading.RLock()
     media_lock = threading.RLock()
     app.extensions['settings_lock'] = settings_lock
@@ -37,9 +31,6 @@ def init_extensions(app, store, config_path, service_role, instance_id, instance
     youtube_auth = YouTubeAuth(store)
     app.extensions['youtube_auth'] = youtube_auth
 
-    startup = DownloadStartup()
-    app.extensions['download_startup'] = startup
-
     execution_control = ExecutionControlService(store)
     app.extensions['execution_control'] = execution_control
 
@@ -47,13 +38,11 @@ def init_extensions(app, store, config_path, service_role, instance_id, instance
     app.extensions['console_auth'] = console_auth
 
     return {
-        'catalog': catalog,
         'settings_lock': settings_lock,
         'media_lock': media_lock,
         'clash': clash,
         'fleet': fleet,
         'youtube_auth': youtube_auth,
-        'startup': startup,
         'execution_control': execution_control,
         'console_auth': console_auth,
     }

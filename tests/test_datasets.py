@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 import os
+from threading import Event
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -10,7 +11,7 @@ from tests import test_fleet, test_mysql, test_scale
 from webapp.database import dataset_delivery_receipts, dataset_jobs, dataset_objects
 from webapp.datasets.io import TransferError, source_page
 from webapp.datasets.stream import RangeUnavailable, read_range
-from webapp.datasets.transfer import LeaseLost, claim, run_one, save_page, settle, worker_capacity
+from webapp.datasets.transfer import LeaseLost, claim, file_capacity_limits, run_one, save_page, settle, worker_capacity
 
 
 def object_row(job, number, size=100):
@@ -32,7 +33,7 @@ class DatasetPageTests(unittest.TestCase):
         youtube = jobs.create(dict(customer='共同客户', name='视频', urls='npNnbj46_ik'), {}, self.root)['id']
         with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
             response = self.client.post('/api/jobs/datasets', json=dict(source='nvidia/fixture',
-                customer='共同客户', name='数据集', storage={'storage_mode': 'test'}, instances=['local']),
+                customer='共同客户', name='数据集', storage={'storage_mode': 'test'}),
                 headers=self.headers)
         self.assertEqual(response.status_code, 201, response.json)
         dataset = response.json['id']
@@ -61,7 +62,7 @@ class DatasetPageTests(unittest.TestCase):
         scan, _, owner = claim(self.store, dataset)
         self.assertEqual(action('pause').status_code, 200)
         self.assertEqual(summary(youtube)['selection_lock'], {'job_id': dataset, 'reason': 'draining'})
-        self.assertEqual(action('resume').status_code, 200)
+        self.assertEqual(action('start').status_code, 200)
         save_page(self.store, scan, owner, [object_row(dataset, 1)], None)
         item = claim(self.store, dataset)
         self.assertEqual(action('pause').status_code, 200)
@@ -76,7 +77,7 @@ class DatasetPageTests(unittest.TestCase):
     def test_http_configuration_encrypted_then_explicitly_started(self):
         data = dict(source='https://huggingface.co/buckets/nvidia/human-1m-100k-oss',
                     customer='测试客户', name='数据集交付',
-                    storage=TOS, instances=['local'], parallel=32)
+                    storage=TOS)
         url = '/api/jobs/datasets'
         with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
             rejected = self.client.post(url, json={**data, 'instances': ['forged']}, headers=self.headers)
@@ -91,22 +92,24 @@ class DatasetPageTests(unittest.TestCase):
         self.assertEqual(self.client.get(catalog, query_string={'q': '测试客户'}).json['items'][0]['id'], identity)
         self.assertEqual(self.client.get(catalog, query_string={'q': '其他客户'}).json['items'], [])
         self.assertEqual(self.client.get(f'/api/jobs/{identity}').json['customer'], data['customer'])
-        self.assertEqual(self.client.get(f'/api/jobs/{identity}').json['parallel'], 32)
+        detail = self.client.get(f'/api/jobs/{identity}').json
+        self.assertNotIn('parallel', detail)
+        self.assertNotIn('instances', detail)
         self.assertEqual(self.client.get(f'{url}/instances').json['items'][0]['id'], 'local')
         with self.store.connect() as db:
             cipher = db.execute(select(dataset_jobs.c.secrets_ciphertext)).scalar_one()
         self.assertNotIn('private-', cipher)
         with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
             edited = self.client.post(f'{url}/{identity}/control', json={
-                'action': 'configure', 'instances': ['local'], 'customer': '更新客户', 'name': '更新任务', 'parallel': 48,
+                'action': 'configure', 'customer': '更新客户', 'name': '更新任务',
             }, headers=self.headers)
             self.assertEqual(edited.status_code, 200, edited.json)
             invalid = self.client.post(f'{url}/{identity}/control', json={
-                'action': 'configure', 'instances': ['local'], 'parallel': 2**31,
+                'action': 'configure', 'parallel': 4,
             }, headers=self.headers)
             self.assertEqual(invalid.status_code, 400, invalid.json)
         edited_job = self.client.get(f'/api/jobs/{identity}').json
-        self.assertEqual((edited_job['customer'], edited_job['parallel']), ('更新客户', 48))
+        self.assertEqual((edited_job['customer'], edited_job['name']), ('更新客户', '更新任务'))
         self.assertIsNone(claim(self.store, identity))
         action = self.client.post(f'{url}/{identity}/control', json={'action': 'start'}, headers=self.headers)
         self.assertEqual(action.status_code, 200, action.json)
@@ -129,7 +132,7 @@ class DatasetPageTests(unittest.TestCase):
 
     def test_task_storage_mode_processes_entire_manifest_without_cloud_upload(self):
         data = dict(source='nvidia/fixture', customer='测试客户', name='测试处理',
-                    storage={'storage_mode': 'test'}, instances=['local'], parallel=4)
+                    storage={'storage_mode': 'test'})
         url = '/api/jobs/datasets'
         with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
             created = self.client.post(url, json=data, headers=self.headers)
@@ -178,7 +181,7 @@ class DatasetPageTests(unittest.TestCase):
         target = self.root / 'dataset-output'
         with patch.dict(os.environ, key):
             response = self.client.post('/api/jobs/datasets', json=dict(source='nvidia/fixture',
-                customer='测试客户', name='本地保存', instances=['local'],
+                customer='测试客户', name='本地保存',
                 storage=dict(storage_mode='local', path=str(target), dir='customer')), headers=self.headers)
             self.assertEqual(response.status_code, 201, response.json)
             identity = response.json['id']
@@ -203,7 +206,7 @@ class DatasetPageTests(unittest.TestCase):
                        oss_access_key_secret='fixture-secret')
         with patch.dict(os.environ, key):
             response = self.client.post('/api/jobs/datasets', json=dict(source='nvidia/fixture',
-                customer='测试客户', name='OSS 交付', instances=['local'], storage=storage), headers=self.headers)
+                customer='测试客户', name='OSS 交付', storage=storage), headers=self.headers)
             self.assertEqual(response.status_code, 201, response.json)
             identity = response.json['id']
             endpoint = '/api/jobs/datasets/' + identity
@@ -288,12 +291,88 @@ class DatasetPageTests(unittest.TestCase):
         gib = 2**30
         self.assertEqual(worker_capacity({'cpu_cores': 4, 'memory_total': 12*gib, 'memory_available': 8*gib}), (34, 8))
         self.assertEqual(worker_capacity({'cpu_cores': 24, 'memory_total': 32*gib, 'memory_available': 24*gib}), (102, 16))
-        self.assertEqual(worker_capacity({'cpu_cores': 12, 'memory_total': gib, 'memory_available': gib // 2}), (2, 2))
+        restricted = {'cpu_cores': 12, 'memory_total': gib, 'memory_available': gib // 2}
+        self.assertEqual(worker_capacity(restricted), (2, 16))
+        self.assertEqual(file_capacity_limits(restricted, {'dataset_file_concurrency': 0}), (2, 16))
+        resources = {'cpu_cores': 4, 'memory_total': 12*gib, 'memory_available': 8*gib}
+        self.assertEqual(file_capacity_limits(resources, {'dataset_file_concurrency': 0}), (8, 8))
+        self.assertEqual(file_capacity_limits(resources, {'dataset_file_concurrency': 3}), (3, 3))
+        self.assertEqual(file_capacity_limits(resources, {'dataset_file_concurrency': 64}), (34, 64))
 
 
 class DatasetFleetTests(unittest.TestCase):
     setUp = test_fleet.FleetTests.setUp
     setup_fleet = test_fleet.FleetTests.setup_fleet
+
+    def test_instance_card_stop_releases_only_its_unfinished_files(self):
+        with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
+            created = self.client.post('/api/jobs/datasets', json=dict(source='nvidia/fixture',
+                customer='Fixture', name='Dataset stop', storage={'storage_mode': 'test'}), headers=self.headers)
+        self.assertEqual(created.status_code, 201, created.json)
+        job = created.json['id']
+        endpoint = f'/api/jobs/datasets/{job}/control'
+        for instance in ('alpha', 'beta'):
+            started = self.client.post(endpoint, json={'action': 'start'},
+                                       headers={**self.headers, 'X-Instance-ID': instance})
+            self.assertEqual(started.status_code, 200, started.json)
+        scan, _, owner = claim(self.a, job)
+        save_page(self.a, scan, owner, [object_row(job, n) for n in range(1, 4)], None)
+        alpha, beta = claim(self.a, job), claim(self.b, job)
+        def cards():
+            return {item['id']: item for item in self.manager.fleet.list()['items']}
+
+        cards_before = {item['id']: item for item in self.client.get('/api/instances').json['items']}
+        self.assertEqual(cards_before['alpha']['selected_job']['task_type'], 'huggingface')
+        self.assertIsNone(cards_before['manager']['selected_job'])
+        for identity in ('alpha', 'beta'):
+            item = cards_before[identity]
+            self.assertEqual((item['paused'], item['running'], item['transferring']), (False, 1, 1))
+
+        test_fleet.FleetTests.serve(self, 'alpha')
+        with patch('webapp.throughput.resource_limits', return_value={
+                'memory_available': 12 * 1024**3, 'memory_total': 16 * 1024**3, 'cpu_cores': 4}):
+            for target, inflight in [('manager', 0), ('alpha', 1)]:
+                capacity = self.client.get('/api/config/dataset-capacity', headers={'X-Instance-ID': target})
+                self.assertEqual(capacity.status_code, 200, capacity.json)
+                self.assertEqual(capacity.json, dict(configured_limit=0, effective_limit=8, inflight=inflight,
+                                                     memory_limited=False))
+        with patch('webapp.throughput.resource_limits', return_value={
+                'memory_available': 64 * 1024**2, 'memory_total': 1024**3, 'cpu_cores': 4}):
+            capacity = self.client.get('/api/config/dataset-capacity', headers={'X-Instance-ID': 'alpha'})
+            self.assertEqual(capacity.json, dict(configured_limit=0, effective_limit=1, inflight=1,
+                                                 memory_limited=True))
+
+        paused = self.client.post(endpoint, json={'action': 'pause'},
+                                  headers={**self.headers, 'X-Instance-ID': 'alpha'})
+        self.assertEqual(paused.status_code, 200, paused.json)
+        alpha_card = cards()['alpha']
+        self.assertEqual((alpha_card['paused'], alpha_card['stop_requested'], alpha_card['transferring']), (True, False, 1))
+        self.assertFalse(cards()['beta']['paused'])
+        self.assertIsNone(claim(self.a, job))
+        beta_next = claim(self.b, job)
+        self.assertIsNotNone(beta_next)
+
+        stopped = self.client.put('/api/instances/alpha', json={'action': 'stop'}, headers=self.headers)
+        self.assertEqual(stopped.status_code, 200, stopped.json)
+        self.assertTrue(cards()['alpha']['cleaning_temporary'])
+        self.assertIsNone(claim(self.a, job))
+        early = self.client.put('/api/instances/alpha', json={'action': 'resume'}, headers=self.headers)
+        self.assertEqual(early.status_code, 409, early.json)
+        cancellation = Event()
+        cancellation.set()
+        run_one(self.a, lambda: ({}, self.root), alpha, cancellation=cancellation)
+        settle(self.b, *beta)
+        settle(self.b, *beta_next)
+        with self.manager.connect() as db:
+            item = db.execute(select(dataset_objects).where(dataset_objects.c.seq == alpha[1]['seq'])).mappings().one()
+            self.assertEqual((item['state'], item['attempts']), ('queued', 0))
+            receipts = list(db.execute(select(dataset_delivery_receipts.c.instance_id)).scalars())
+            self.assertEqual(receipts, ['beta', 'beta'])
+        with patch('webapp.fleet_routes.rpc') as preflight:
+            resumed = self.client.put('/api/instances/alpha', json={'action': 'resume'}, headers=self.headers)
+            self.assertEqual(resumed.status_code, 200, resumed.json)
+            preflight.assert_not_called()
+        self.assertIsNotNone(claim(self.a, job))
 
     def test_header_reports_each_instance_session_and_discards_previous_session_after_resume(self):
         from webapp.datasets.metrics import read_session
@@ -305,14 +384,13 @@ class DatasetFleetTests(unittest.TestCase):
         self.manager.progress_cache = cache
         with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
             response = self.client.post('/api/jobs/datasets', json=dict(source='nvidia/fixture',
-                customer='Fixture', name='Dataset rates', storage={'storage_mode': 'test'},
-                instances=['alpha', 'beta']), headers=self.headers)
+                customer='Fixture', name='Dataset rates', storage={'storage_mode': 'test'}), headers=self.headers)
         self.assertEqual(response.status_code, 201, response.json)
         job = response.json['id']
         endpoint = f'/api/jobs/datasets/{job}/control'
 
-        def control(action):
-            result = self.client.post(endpoint, json={'action': action}, headers=self.headers)
+        def control(action, instance):
+            result = self.client.post(endpoint, json={'action': action}, headers={**self.headers, 'X-Instance-ID': instance})
             self.assertEqual(result.status_code, 200, result.json)
 
         def readings(instance, *, preview=False):
@@ -323,7 +401,9 @@ class DatasetFleetTests(unittest.TestCase):
             self.assertEqual(response.json['dataset']['id'], job)
             return response.json['dataset_metrics']
 
-        control('start')
+        control('start', 'alpha')
+        self.assertIsNone(claim(self.b, job))
+        control('start', 'beta')
         scan, _, owner = claim(self.a, job)
         save_page(self.a, scan, owner, [object_row(job, n, n * 1_000_000) for n in range(1, 6)], None)
         settle(self.a, *claim(self.a, job))
@@ -338,14 +418,14 @@ class DatasetFleetTests(unittest.TestCase):
         self.assertEqual((alpha['download_bps'], beta['download_bps']), (8_000_000, 2_000_000))
         self.assertGreater(alpha['output_mbps'], 0)
         self.assertGreater(beta['output_mbps'], alpha['output_mbps'])
-        control('pause')
+        control('pause', 'alpha')
         self.assertIsNotNone(readings('alpha')['output_mbps'])
-        self.assertIsNone(readings('beta', preview=True)['output_mbps'])
-        control('resume')
+        self.assertIsNotNone(readings('beta', preview=True)['output_mbps'])
+        control('start', 'alpha')
         settle(self.a, *old)
         with self.manager.connect() as db:
             self.assertEqual(read_session(db, job, 'alpha')['bytes'], 0)
-            self.assertEqual(read_session(db, job, 'beta')['bytes'], 0)
+            self.assertEqual(read_session(db, job, 'beta')['bytes'], 2_000_000)
         settle(self.b, *claim(self.b, job))
         self.assertGreater(readings('beta')['output_mbps'], 0)
 
@@ -359,7 +439,7 @@ class DatasetFleetTests(unittest.TestCase):
                                           {}, self.root)['id']
         with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
             response = self.client.post('/api/jobs/datasets', json=dict(source='nvidia/fixture',
-                customer='Fixture', name='Dataset', storage={'storage_mode': 'test'}, instances=['alpha']),
+                customer='Fixture', name='Dataset', storage={'storage_mode': 'test'}),
                 headers=self.headers)
         self.assertEqual(response.status_code, 201, response.json)
         dataset = response.json['id']
@@ -378,7 +458,7 @@ class DatasetFleetTests(unittest.TestCase):
         def start_dataset():
             gate.wait()
             return self.client.post(f'/api/jobs/datasets/{dataset}/control',
-                                    json={'action': 'start'}, headers=self.headers).status_code
+                                    json={'action': 'start'}, headers={**self.headers, 'X-Instance-ID': 'alpha'}).status_code
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             a, b = pool.submit(start_video), pool.submit(start_dataset)
@@ -387,12 +467,14 @@ class DatasetFleetTests(unittest.TestCase):
     def test_two_instances_claim_different_objects_and_recover_expired_lease(self):
         with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
             r = self.client.post('/api/jobs/datasets', json=dict(source='nvidia/fixture',
-                customer='测试客户', name='多实例任务', storage=TOS, instances=['alpha','beta']),
+                customer='测试客户', name='多实例任务', storage=TOS),
                 headers=self.headers)
         self.assertEqual(r.status_code, 201, r.json)
         identity = r.json['id']
-        with self.manager.connect() as db:
-            db.execute(dataset_jobs.update().where(dataset_jobs.c.id == identity).values(state='scanning'))
+        for instance in ('alpha', 'beta'):
+            response = self.client.post(f'/api/jobs/datasets/{identity}/control',
+                json={'action': 'start'}, headers={**self.headers, 'X-Instance-ID': instance})
+            self.assertEqual(response.status_code, 200, response.json)
         scan = claim(self.a, identity)
         save_page(self.a, scan[0], scan[2], [object_row(identity, 1)], 'next-page')
         scan = claim(self.b, identity)

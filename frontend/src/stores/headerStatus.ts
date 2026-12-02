@@ -10,7 +10,7 @@ import type {
   WorkbenchStatus,
 } from '../features/workbench/contracts';
 import { accountState } from '../features/workbench/accountState';
-import { datasetEndpoint, datasetStatus } from '../features/jobs/datasets';
+import { datasetEndpoint, datasetInstanceStatus } from '../features/jobs/datasets';
 
 export interface HeaderStatus extends WorkbenchStatus {
   account_summary?: { sample_time: number | null; accounts: RuntimeAccount[] } | null;
@@ -44,7 +44,7 @@ export const useHeaderStatus = defineStore('headerStatus', () => {
     () =>
       !!data.value &&
       !error.value &&
-      (!!dataset.value || !!data.value.online) &&
+      !!data.value.online &&
       now.value - receivedAt.value <= CONTROL_FRESH_SECONDS,
   );
   const displayFresh = computed(
@@ -70,8 +70,9 @@ export const useHeaderStatus = defineStore('headerStatus', () => {
       fresh.value &&
       !busy.value &&
       (dataset.value
-        ? ['draft', 'scan_failed'].includes(dataset.value.state) ||
-          (datasetActive.value && !!dataset.value.paused)
+        ? !dataset.value.stopping &&
+          (['draft', 'scan_failed'].includes(dataset.value.state) ||
+            (datasetActive.value && !!dataset.value.paused))
         : !!chosen.value &&
           !chosen.value.archived &&
           !chosen.value.deleted &&
@@ -89,7 +90,12 @@ export const useHeaderStatus = defineStore('headerStatus', () => {
   );
   const canStop = computed(
     () =>
-      editable && fresh.value && !busy.value && !dataset.value && !data.value?.cleaning_temporary,
+      editable &&
+      fresh.value &&
+      !busy.value &&
+      (dataset.value
+        ? datasetActive.value && dataset.value.selected_here && !dataset.value.stopping
+        : !data.value?.cleaning_temporary),
   );
   const download = computed(() => {
     if (dataset.value) {
@@ -144,11 +150,11 @@ export const useHeaderStatus = defineStore('headerStatus', () => {
   const label = computed(() => {
     if (busy.value) return '处理中';
     if (!data.value) return '读取中';
+    if (!data.value.online) return '实例离线';
     if (dataset.value)
       return now.value - receivedAt.value > DISPLAY_STALE_SECONDS
         ? '待更新'
-        : datasetStatus(dataset.value);
-    if (!data.value.online) return '实例离线';
+        : datasetInstanceStatus(dataset.value);
     if (data.value.cleaning_temporary) return '清理临时文件中';
     if (data.value.stop_requested && data.value.running) return '停止中';
     if (data.value.paused) return data.value.running ? '收尾中' : '已暂停';
@@ -234,7 +240,6 @@ export const useHeaderStatus = defineStore('headerStatus', () => {
     const scope = instances.scope();
     const jobId = selection.value;
     const datasetJob = dataset.value;
-    const taskAction = datasetActive.value && action === 'start' ? 'resume' : action;
     busy.value = true;
     error.value = '';
     message.value = '';
@@ -244,9 +249,8 @@ export const useHeaderStatus = defineStore('headerStatus', () => {
         datasetJob ? `${datasetEndpoint}/${jobId}/control` : '/api/jobs/workbench',
         {
           method: 'POST',
-          ...(datasetJob
-            ? { body: { action: taskAction } }
-            : { scope, body: { action, job_id: jobId } }),
+          scope,
+          body: datasetJob ? { action } : { action, job_id: jobId },
         },
       );
       if (scope.isCurrent())
@@ -255,7 +259,7 @@ export const useHeaderStatus = defineStore('headerStatus', () => {
           pause: datasetJob
             ? '已暂停领取，正在处理的文件会继续完成。'
             : '已暂停领取新任务，当前下载和本地待处理内容将继续完成。',
-          stop: '正在停止实例并清理未完成视频的临时文件。',
+          stop: '正在停止当前实例并清理未完成任务的临时文件。',
         }[action];
     } catch (failure) {
       if (scope.isCurrent())

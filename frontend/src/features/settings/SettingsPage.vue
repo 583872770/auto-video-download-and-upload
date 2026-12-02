@@ -12,8 +12,8 @@ import { useSettings } from '../../stores/settings';
 import { allFields, type Section } from './fields';
 import { validate } from './model';
 import ScopePanel from '../../components/ScopePanel.vue';
-import DownloadSettings from './DownloadSettings.vue';
-import PerformanceSettings from './PerformanceSettings.vue';
+import YouTubeSettings from './YouTubeSettings.vue';
+import HuggingFaceSettings from './HuggingFaceSettings.vue';
 import MaintenanceSettings from './MaintenanceSettings.vue';
 import DiagnosticsSettings from './DiagnosticsSettings.vue';
 const instances = useInstances(),
@@ -21,22 +21,24 @@ const instances = useInstances(),
 const boot = bootstrap(),
   admin = boot.role === 'admin';
 const sections: Array<[Section, string, string]> = [
-  ['download', '下载策略', '执行方式与失败重试'],
-  ['performance', '并发与资源', '任务、分片与本地处理'],
-  ['maintenance', '空间与日志', '空间水位、清理与日志'],
-  ['diagnostics', '运行诊断', '工具状态与风险排查'],
+  ['youtube', 'YouTube', '视频下载、后处理与重试'],
+  ['huggingface', 'Hugging Face', '文件并发与运行状态'],
+  ['maintenance', '通用资源', '磁盘保护、临时空间与诊断'],
 ];
-const section = ref<Section>('download'),
-  switching = ref(false);
+const section = ref<Section>('youtube'),
+  diagnosticsOpen = ref(false),
+  initialized = ref(false);
 const route = useRoute(),
   router = useRouter();
-const busy = computed(
-  () => settings.loading || settings.saving || instances.loading || switching.value,
-);
-const anyDirty = computed(() => settings.dirty);
+const busy = computed(() => settings.loading || settings.saving || instances.loading);
+const ready = computed(() => initialized.value && settings.loaded && !instances.error);
+const anyDirty = computed(() => ready.value && settings.dirty);
 function readHash() {
   const key = route.hash.slice(1);
-  section.value = sections.some(([id]) => id === key) ? (key as Section) : 'download';
+  diagnosticsOpen.value = key === 'diagnostics';
+  section.value = diagnosticsOpen.value
+    ? 'maintenance'
+    : (sections.find(([id]) => id === key)?.[0] ?? 'youtube');
 }
 function show(key: Section) {
   section.value = key;
@@ -59,24 +61,19 @@ async function changeInstance(event: Event) {
     id = input.value;
   input.value = instances.selectedId;
   if (id === instances.selectedId || busy.value) return;
-  switching.value = true;
-  try {
-    if (settings.dirty && !(await confirmDiscard('切换实例会放弃当前实例未保存的实例设置。')))
-      return;
-    settings.reset();
-    instances.select(id);
-    await settings.load(true);
-  } finally {
-    switching.value = false;
-  }
+  await router.replace({
+    path: route.path,
+    query: { ...route.query, instance_id: id },
+    hash: route.hash,
+  });
 }
 async function save() {
-  if (!admin || busy.value) return;
+  if (!admin || !ready.value || busy.value) return;
   const issues = validate(settings.draft);
   settings.issues = Object.fromEntries(issues.map((item) => [item.key, item.message]));
   if (issues.length) {
     const key = issues[0]!.key;
-    show(allFields.find((field) => field.key === key)?.section || 'download');
+    show(allFields.find((field) => field.key === key)?.section || 'youtube');
     await nextTick();
     const element = document.querySelector<HTMLElement>(`[name="${key}"]`);
     let parent = element?.parentElement;
@@ -94,8 +91,11 @@ async function discard() {
   if (await confirmDiscard('放弃当前实例所有分类的未保存修改？')) settings.reset();
 }
 async function initialize() {
-  await instances.load();
-  if (!instances.error) await settings.load(true);
+  initialized.value = false;
+  await instances.load({ updateAddress: false });
+  if (instances.error) return;
+  await settings.load(true);
+  initialized.value = true;
 }
 async function reload() {
   if (settings.dirty && !(await confirmDiscard('重新读取会放弃当前实例所有分类的未保存修改。')))
@@ -110,7 +110,7 @@ onMounted(() => {
 });
 </script>
 <template>
-  <main class="content" :data-ready="settings.loaded">
+  <main class="content" :data-ready="ready">
     <div class="page-heading">
       <div>
         <span class="eyebrow">WORKSPACE SETTINGS</span>
@@ -168,32 +168,40 @@ onMounted(() => {
         <p v-if="settings.message" class="notice success" role="status">
           {{ settings.message }}
         </p>
-        <template v-if="settings.loaded && !instances.error">
-          <DiagnosticsSettings v-if="section === 'diagnostics'" :key="instances.epoch" />
-          <form v-else novalidate @submit.prevent="save">
+        <template v-if="ready">
+          <form novalidate @submit.prevent="save">
             <fieldset :disabled="busy || (!admin && section !== 'maintenance')">
-              <DownloadSettings v-if="section === 'download'" /><PerformanceSettings
-                v-if="section === 'performance'"
-              /><MaintenanceSettings v-if="section === 'maintenance'" :key="instances.epoch" />
+              <YouTubeSettings v-if="section === 'youtube'" />
+              <HuggingFaceSettings v-else-if="section === 'huggingface'" :key="instances.epoch" />
+              <MaintenanceSettings v-else :key="instances.epoch" />
             </fieldset>
           </form>
+          <details
+            v-if="section === 'maintenance'"
+            class="card"
+            :open="diagnosticsOpen"
+            @toggle="diagnosticsOpen = ($event.target as HTMLDetailsElement).open"
+          >
+            <summary>运行诊断</summary>
+            <DiagnosticsSettings v-if="diagnosticsOpen" :key="instances.epoch" />
+          </details>
         </template>
       </div>
     </div>
   </main>
-  <footer v-if="section !== 'diagnostics'" class="savebar">
+  <footer class="savebar">
     <div>
       <strong>{{
-        settings.dirty ? `有 ${settings.changedCount} 项未保存修改` : '修改将在此统一保存'
+        anyDirty ? `有 ${settings.changedCount} 项未保存修改` : '修改将在此统一保存'
       }}</strong
       ><small>作用实例：{{ instances.name }} · 包含所有设置分类</small>
     </div>
     <div class="actions">
-      <ElButton :disabled="!settings.dirty || busy || !admin" @click="discard">放弃修改</ElButton
+      <ElButton :disabled="!anyDirty || busy || !admin" @click="discard">放弃修改</ElButton
       ><ElButton
         type="primary"
         :loading="settings.saving"
-        :disabled="!settings.loaded || !settings.dirty || busy || !admin"
+        :disabled="!anyDirty || busy || !admin"
         @click="save"
         >保存到 {{ instances.name }}</ElButton
       >

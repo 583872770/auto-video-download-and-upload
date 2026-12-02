@@ -31,11 +31,6 @@ def update_configuration(fleet, data):
     return jsonify(save(fleet, data, target=selected_id(), rpc=rpc))
 
 
-def preflight_instances(fleet, stage, cancelled):
-    from webapp.services.instances import preflight_instances as check
-    return check(fleet, stage, cancelled, rpc=rpc)
-
-
 def register_fleet(app, fleet):
     from webapp.display_cache import display_cache
     views = display_cache(app)
@@ -46,7 +41,7 @@ def register_fleet(app, fleet):
         if not fleet.can_manage or g.fleet_rpc or request.url_rule is None:
             return None
         path = request.path
-        resource = (path.startswith(('/api/media', '/media/', '/api/clash', '/api/youtube', '/api/disk'))
+        resource = (path.startswith(('/api/clash', '/api/youtube', '/api/disk'))
                     or path == '/api/downloads/connection'
                     or path == '/api/status' and selected_id())
         target = selected_id()
@@ -106,7 +101,6 @@ def register_fleet(app, fleet):
         detail = selected_id() if compact else None
         return jsonify(**views.read(('instances', compact, detail),
                        lambda: fleet.list(compact=compact, detail_id=detail)),
-                       startup=app.extensions['download_startup'].status(),
                        execution=app.extensions['execution_control'].status())
 
     @app.put('/api/instances/<identity>')
@@ -115,10 +109,14 @@ def register_fleet(app, fleet):
             return jsonify(error='此接口仅供管理端使用。'), 403
         data = request.get_json() or {}
         if data.get('action') == 'resume':
-            rpc(fleet, identity, '/api/fleet/preflight', method='POST', data={})
+            from webapp.datasets.control import selected_dataset
+            with fleet.store.connect() as db:
+                dataset = selected_dataset(db, identity)
+            if not dataset:
+                rpc(fleet, identity, '/api/fleet/preflight', method='POST', data={})
         fleet.control(identity, data)
         messages = {'resume': '实例已启动。', 'drain': '已暂停领取新任务，当前下载和本地待处理内容将继续完成。',
-                    'stop': '正在停止下载和本地处理，并清理未完成视频的临时文件。'}
+                    'stop': '正在停止下载和本地处理，并清理未完成的临时文件。'}
         return jsonify(message=messages.get(data.get('action'), '实例配置已保存。'))
 
     @app.put('/api/instances/limits')

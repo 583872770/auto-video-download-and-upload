@@ -54,9 +54,13 @@ describe('shared header execution state', () => {
   it('uses the current dataset selection for the switch and resumes a paused dataset', async () => {
     location.pathname = '/workbench';
     const store = useHeaderStatus();
-    const dataset = { id: 'dataset-a', name: 'Dataset', paused: 0, state: 'draft' } as NonNullable<
-      HeaderStatus['dataset']
-    >;
+    const dataset = {
+      id: 'dataset-a',
+      name: 'Dataset',
+      paused: 0,
+      state: 'draft',
+      selected_here: true,
+    } as NonNullable<HeaderStatus['dataset']>;
     request.mockResolvedValueOnce(snapshot({ dataset, job: null }));
     await store.refresh();
     expect(store.canStart).toBe(true);
@@ -88,9 +92,9 @@ describe('shared header execution state', () => {
       );
     await store.control('start');
     expect(request.mock.calls.filter(([, options]) => options?.method === 'POST')).toEqual(
-      ['start', 'pause', 'resume'].map((action) => [
+      ['start', 'pause', 'start'].map((action) => [
         '/api/jobs/datasets/dataset-a/control',
-        { method: 'POST', body: { action } },
+        { method: 'POST', scope: expect.objectContaining({ id: 'alpha' }), body: { action } },
       ]),
     );
   });

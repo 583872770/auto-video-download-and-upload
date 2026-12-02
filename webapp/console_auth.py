@@ -23,6 +23,7 @@ _DUMMY_HASH = generate_password_hash('not-a-login-password')
 LOCAL_RPC_METHODS = {
     '/health': {'GET', 'HEAD'},
     '/api/config': {'GET', 'HEAD', 'PUT'},
+    '/api/config/dataset-capacity': {'GET', 'HEAD'},
     '/api/instance-deployment': {'GET', 'HEAD', 'PUT'},
     '/api/instance-deployment/test': {'POST'},
     '/api/status': {'GET', 'HEAD'},
@@ -34,11 +35,6 @@ LOCAL_RPC_METHODS = {
     '/api/disk/cleanup': {'POST'},
     '/api/disk/failed-tests': {'GET', 'HEAD'},
     '/api/disk/failed-tests/resolve': {'POST'},
-    '/api/media': {'GET', 'HEAD', 'POST'},
-    '/api/media/groups': {'GET', 'HEAD'},
-    '/api/media/group-files': {'GET', 'HEAD'},
-    '/api/media/reindex': {'POST'},
-    '/api/media/clear': {'POST'},
     '/api/clash': {'GET', 'HEAD'},
     '/api/clash/subscription': {'POST'},
     '/api/clash/start': {'POST'},
@@ -49,11 +45,9 @@ LOCAL_RPC_METHODS = {
     '/api/clash/test': {'POST'},
     '/api/youtube/account-login': {'GET', 'HEAD', 'POST'},
     '/api/youtube/account-login/cancel': {'POST'},
-    '/api/youtube/cookies': {'GET', 'HEAD'},
     '/api/youtube/cookies/export': {'POST'},
     '/api/youtube/cookies/check': {'POST'},
     '/api/youtube/cookies/delete': {'POST'},
-    '/api/youtube/auth/check': {'POST'},
 }
 
 
@@ -94,8 +88,6 @@ def rpc_allowed():
     if path in LOCAL_RPC_METHODS:
         return method in LOCAL_RPC_METHODS[path]
 
-    # Allow check tasks submission
-
     if re.fullmatch(r'/api/delivery/files/[a-f0-9]{64}', path):
         return method in ('GET', 'HEAD')
     if re.fullmatch(r'/api/disk/samples/[a-f0-9]{32}/files/[a-f0-9]{64}', path):
@@ -106,11 +98,6 @@ def rpc_allowed():
     if re.fullmatch(r'/api/tasks/[a-f0-9]{32}/logs', path):
         return method in ('GET', 'HEAD')
 
-    if re.fullmatch(r'/api/youtube/cookies/[a-f0-9]{32}/timeline', path):
-        return method in ('GET', 'HEAD')
-
-    if path.startswith(('/media/videos/', '/media/covers/')):
-        return method in ('GET', 'HEAD')
     return False
 
 
@@ -154,7 +141,7 @@ class ConsoleAuth:
         if request.path == '/login' or request.path in ('/api/auth/status', '/api/auth/login', '/api/auth/setup'):
             return None
         if not user and not g.console_local_access:
-            if request.path.startswith('/api/') or request.path.startswith('/media/'):
+            if request.path.startswith('/api/'):
                 return jsonify(error='请先登录管理账户。', login_url='/login'), 401
             return redirect('/login')
         if request.path.startswith('/api/auth/users') and (not user or user['role'] != 'admin'):
@@ -165,7 +152,7 @@ class ConsoleAuth:
             if user['role'] == 'viewer':
                 raise Forbidden('当前账户为只读，不能执行修改或下载操作。')
             if user['role'] == 'operator' and not (
-                    request.path.startswith('/api/jobs') or request.path == '/api/downloads/stop'
+                    request.path.startswith('/api/jobs')
                     or request.path.startswith('/api/statistics/sessions/')):
                 raise Forbidden('此设置需要管理员权限。')
         return None

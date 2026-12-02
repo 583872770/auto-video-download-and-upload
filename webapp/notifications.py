@@ -139,17 +139,6 @@ def retry_task(store, db, row):
                      'action' if blocked else 'recovering', detail)
 
 
-def forget_tasks(store, db, task_ids):
-    """Material reset removes only incident members belonging to deleted work."""
-    rows = db.execute(select(members).where(members.c.task_id.in_(task_ids))
-        .order_by(members.c.group_id, members.c.task_id)).mappings().all()
-    for row in rows:
-        _remove(store, db, row, time.time())
-    identities = {row['group_id'] for row in rows}
-    if identities:
-        db.execute(groups.delete().where(groups.c.id.in_(identities), groups.c.active_count == 0))
-
-
 def settle_task(store, db, row, *, error=None, result=None, progress=None, retry_at=None,
                 resource=False, phase=None):
     if row['action'] != 'download':

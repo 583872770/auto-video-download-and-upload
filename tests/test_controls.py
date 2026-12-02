@@ -125,12 +125,9 @@ class ControlContract:
         payload = {'config': {}, 'base': str(self.root)}
         download = self.store.create('download', {**payload, 'urls': ['https://example.test/one.mp4']})
         imported = self.store.create('import', payload)
-        response = self.client.post('/api/downloads/stop')
-        self.assertEqual(response.status_code, 403)
         self.assertFalse(self.store.downloads_paused())
-        response = self.client.post('/api/downloads/stop', headers=self.headers)
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json['download_queue'], {'paused': True, 'running': 0, 'queued': 1, 'waiting_lists': 0, 'importing': 1})
+        self.store.set_downloads_paused(True)
+        self.assertEqual(self.store.download_queue(), {'paused': True, 'running': 0, 'queued': 1, 'waiting_lists': 0, 'importing': 1})
         self.assertTrue(TaskStore(self.store.directory).downloads_paused())
         self.assertTrue(self.store.pending())
         self.assertTrue(self.store.pending(runnable=True))
@@ -141,19 +138,15 @@ class ControlContract:
         check = self.store.create('check', payload)
         self.assertEqual(self.store.claim('worker')['id'], check['id'])
         self.store.finish(check['id'], result={'message': 'done'}, worker_id='worker')
-        self.assertEqual(self.client.post('/api/downloads/stop', headers=self.headers).status_code, 200)
-        # 恢复前的账号检查由专门用例覆盖。这里验证队列恢复后可重新领取。
-        with patch('webapp.services.preflight.DownloadPreflight.verify_youtube'):
-            response = self.client.post('/api/jobs/system/resume', headers=self.headers)
-        self.assertEqual(response.status_code, 200, response.json)
+        self.store.set_downloads_paused(False)
         self.assertEqual(self.store.claim('worker')['id'], download['id'])
 
     def test_running_owners_are_fenced_and_manual_stop_does_not_consume_attempts_or_rotation(self):
         task = self.store.create('download', {'config': {}, 'base': str(self.root), 'urls': ['https://example.test/one.mp4']})
         self.store.claim('simulated-owner')
         self.store.update_progress(task['id'], {'rotation_id': 'generation', 'percent': 42, 'speed': 100}, 'simulated-owner')
-        self.assertEqual(self.client.post('/api/downloads/stop', headers=self.headers).status_code, 202)
-        self.assertEqual(self.client.post('/api/jobs/system/resume', headers=self.headers).status_code, 409)
+        self.store.set_downloads_paused(True, discard_temporary=True)
+        self.assertIsNone(self.store.claim('new-owner'))
         self.assertEqual(self.store.stop_running_downloads(lambda owner: True), 1)
         current = self.store.get(task['id'])
         self.assertEqual((current['status'], current['attempts'], current['progress']['percent']), ('queued', 0, 42))
@@ -162,9 +155,9 @@ class ControlContract:
         self.assertFalse(self.store.update_progress(task['id'], {}, 'simulated-owner'))
         self.assertEqual(self.store.rotation_completed('generation'), 0)
         self.assertEqual(self.store.counts(), {'queued': 1, 'running': 0, 'total': 1})
-        with patch('webapp.services.preflight.DownloadPreflight.verify_youtube'):
-            response = self.client.post('/api/jobs/system/resume', headers=self.headers)
-        self.assertEqual(response.status_code, 200, response.json)
+        from webapp.disk_budget import DiskBudget
+        self.assertTrue(DiskBudget(self.store.directory, self.store.runtime()).cleanup_stopped_downloads(self.store))
+        self.store.set_downloads_paused(False)
         claimed = self.store.claim('new-owner')
         self.assertIsNone(claimed['progress'].get('rotation_id'))
         # The resumed attempt reports its own node generation; a stopped
@@ -208,8 +201,9 @@ class SQLiteControlTests(ControlContract, unittest.TestCase):
         try:
             self.store.create('download', {'config': {}, 'base': str(self.root)})
             self.store.claim(f'{socket.gethostname()}:{child.pid}:unrelated')
-            response = self.client.post('/api/downloads/stop', headers=self.headers)
-            self.assertEqual(response.status_code, 202)
+            from webapp.control import stop_downloads
+            self.store.set_downloads_paused(True, discard_temporary=True)
+            stop_downloads(self.store)
             self.assertIsNone(child.poll())
         finally:
             child.kill()

@@ -119,7 +119,7 @@ class HybridTests(unittest.TestCase):
         self.assertEqual(result.status_code, 200, result.json)
         self.assertEqual(self.b.fleet.local_settings()['config']['youtube_start_interval'], 90)
 
-    def test_cookie_and_media_can_be_accessed_from_either_management_page(self):
+    def test_cookie_can_be_accessed_from_either_management_page(self):
         cookie = b'# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t2147483647\tSID\tfixture\n'
         for identity, client in self.clients.items():
             sign_in_cookie_admin(self, client, self.headers[identity])
@@ -130,17 +130,6 @@ class HybridTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.json)
         self.assertEqual(response.data, cookie)
         response.close()
-        for identity in ('alpha', 'beta'):
-            root = self.root / identity / f'videos-{identity}'
-            root.mkdir()
-            (root / 'video.mp4').write_bytes(identity.encode() * 20)
-            self.apps[identity].extensions['media_catalog'].reindex(root)
-        for origin in ('alpha', 'beta'):
-            for target in ('alpha', 'beta'):
-                result = self.clients[origin].get('/media/videos/video.mp4?instance_id=' + target,
-                                                  headers={'Range': 'bytes=0-3'})
-                self.assertEqual(result.status_code, 206)
-                self.assertEqual(result.data, target.encode()[:4])
 
     def test_local_rpc_protocol_matches_real_routes_and_excludes_shared_management(self):
         from webapp.console_auth import LOCAL_RPC_METHODS, rpc_allowed
@@ -153,7 +142,7 @@ class HybridTests(unittest.TestCase):
                     with app.test_request_context(path, method=method):
                         self.assertTrue(rpc_allowed())
         for path, method in [('/api/jobs', 'POST'), ('/api/auth/users', 'GET'),
-                             ('/api/statistics', 'GET'), ('/api/downloads/stop', 'POST'),
+                             ('/api/statistics', 'GET'), ('/api/jobs/system/status', 'GET'),
                              ('/api/clash/proxies/node', 'PUT'), ('/api/youtube/status', 'GET')]:
             with app.test_request_context(path, method=method):
                 self.assertFalse(rpc_allowed(), (path, method))
@@ -185,7 +174,8 @@ class HybridTests(unittest.TestCase):
             self.a.create('download', {'urls': ['https://youtu.be/' + f'{number:011d}']})
         with self.a.connect() as db:
             db.execute(settings.update().where(settings.c.key == 'fleet_budget').values(value='3'))
-        self.a.activate_download_lists()
+            self.a.fleet.activate(db)
+        self.a.set_downloads_paused(False)
         with ThreadPoolExecutor(6) as pool:
             claimed = [item for item in pool.map(lambda store: store.claim(), [self.a, self.b] * 3) if item]
         self.assertEqual(len(claimed), 3)
@@ -201,7 +191,7 @@ class HybridTests(unittest.TestCase):
         self.assertEqual(self.clients['alpha'].get('/api/instances').status_code, 200)
         self.assertFalse(self.a.downloads_paused())
 
-    def test_local_management_and_background_preflight_do_not_call_own_http_server(self):
+    def test_local_management_does_not_call_own_http_server(self):
         for store in (self.a, self.b):
             store.fleet.control(store.fleet.id, {'action': 'resume'})
         self.a.create('download', {'urls': ['https://youtu.be/npNnbj46_ik']})
@@ -211,13 +201,6 @@ class HybridTests(unittest.TestCase):
             response = self.clients['alpha'].put('/api/config', json={'download_task_limit': 1},
                                                  headers=self.headers['alpha'])
             self.assertEqual(response.status_code, 200, response.json)
-        self.client = self.clients['alpha']
-        with patch('webapp.environment.require_native_environment') as check:
-            response = self.client.post('/api/downloads/start', headers=self.headers['alpha'])
-            self.assertEqual(response.status_code, 202, response.json)
-            result = test_fleet.FleetTests.wait_startup(self)
-            self.assertEqual(result['state'], 'succeeded', result)
-            self.assertEqual(check.call_count, 2)
 
     def test_job_created_on_one_page_executes_and_is_billed_on_shared_task(self):
         for store in (self.a, self.b):

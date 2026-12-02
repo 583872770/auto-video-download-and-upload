@@ -15,13 +15,8 @@ class DownloadLists:
             raise ValueError('客户和清单名称最多 200 个字符。')
         self.store.db.ensure(db, batches, dict(id=identity, seq=self.store.db.sequence(db, 'batch'),
                                              created_at=stamp(), name=label))
-        defaults = self.store.statistics.defaults(db)
         db.execute(download_lists.insert().values(id=identity, customer=customer.strip(), name=label.strip(),
-            released=0, tracking_since=stamp(), **pricing({**defaults, **{key: data[key] for key in ('price', 'unit') if key in data}})))
-
-    def release(self, db):
-        db.execute(download_lists.update().where(download_lists.c.released == 0,
-            ~select(job_profiles.c.id).where(job_profiles.c.id == download_lists.c.id).exists()).values(released=1))
+            released=0, tracking_since=stamp(), **pricing(data)))
 
     def record_file(self, db, task, size, test):
         if not task.get('batch_id'):

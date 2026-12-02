@@ -13,7 +13,7 @@ export interface RuntimeTask extends VideoTask {
   };
 }
 export interface WorkbenchStatus {
-  dataset?: import('../jobs/datasets').DatasetJob | null;
+  dataset?: import('../jobs/datasets').DatasetSelection | null;
   dataset_metrics?: {
     download_bps: number | null;
     output_mbps: number | null;

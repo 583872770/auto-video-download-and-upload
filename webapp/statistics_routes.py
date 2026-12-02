@@ -141,10 +141,6 @@ def register_statistics(app, store):
         return Response(generate(), mimetype='text/csv', headers={
             'Content-Disposition': 'attachment; filename="download-sessions.csv"', 'Cache-Control': 'no-store'})
 
-    @app.put('/api/statistics/pricing', endpoint='statistics_pricing')
-    def defaults():
-        return jsonify(pricing=statistics.set_defaults(body()), message='默认单价已保存，仅影响以后使用默认单价创建的任务。')
-
     @app.get('/api/statistics/sessions/<identity>', endpoint='statistics_details')
     def details(identity):
         return jsonify(session=session(identity), **statistics.details(identity,

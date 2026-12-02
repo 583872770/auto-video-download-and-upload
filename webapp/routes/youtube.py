@@ -4,27 +4,14 @@ from flask import g, jsonify, request, send_file
 from webapp.helpers import get_body, json_result
 
 
-def register_youtube_routes(context, cookies, preflight):
+def register_youtube_routes(context, cookies):
     app = context.app
-    media_lock = context.media_lock
-    require_login_idle = cookies.require_login_idle
     settings = context.settings
     settings_lock = context.settings_lock
     start_browser_login = cookies.start_browser_login
     store = context.store
-    verify_youtube = preflight.verify_youtube
-    youtube_auth = context.youtube_auth
     youtube_login = context.app.extensions['youtube_login']
     body = get_body
-
-    @app.post('/api/youtube/auth/check')
-    def check_youtube_auth():
-        with media_lock:
-            require_login_idle()
-            config, base = settings()
-            result = verify_youtube(config, base, ['https://www.youtube.com/'], force=True)
-            youtube_auth.clear_block()
-        return jsonify(auth=result, message=result['message'])
 
     @app.get('/api/youtube/account-login')
     def youtube_login_status():
@@ -68,10 +55,6 @@ def register_youtube_routes(context, cookies, preflight):
                     raise Conflict('登录窗口已变化，请刷新状态；未取消其他登录。')
             return jsonify(youtube_login.cancel())
 
-    @app.get('/api/youtube/cookies')
-    def list_youtube_cookies():
-        return json_result(cookies.list_youtube_cookies())
-
     @app.post('/api/youtube/cookies/export')
     def export_youtube_cookie():
         from webapp.cookie_profiles import CookieProfiles
@@ -85,30 +68,6 @@ def register_youtube_routes(context, cookies, preflight):
     @app.post('/api/youtube/cookies/check')
     def check_youtube_cookie_profile():
         return json_result(cookies.check_youtube_cookie_profile(body().get('id')))
-
-    @app.get('/api/youtube/cookies/<identity>/timeline')
-    def youtube_cookie_timeline(identity):
-        """Return bounded, secret-free history for one saved Cookie profile."""
-        from webapp.cookie_profiles import CookieProfiles
-        from webapp.youtube_cookie_history import list_events
-        with settings_lock:
-            config, base = settings()
-            profile = next((item for item in CookieProfiles(base, store).items() if item['id'] == identity), None)
-            if profile is None:
-                raise ValueError('Cookie 配置不存在。')
-            def number(name):
-                value = request.args.get(name)
-                try:
-                    return float(value) if value not in (None, '') else None
-                except ValueError:
-                    return None
-            events = list_events(store, identity, since=number('from'), until=number('to'),
-                kind=request.args.get('kind'), phase=request.args.get('phase'),
-                event_type=request.args.get('event_type'),
-                only_interval_changes=request.args.get('only_interval_changes') in ('1', 'true', 'yes'),
-                limit=request.args.get('limit', 100))
-        return jsonify(profile=profile, events=events)
-
 
     @app.post('/api/youtube/cookies/delete')
     def delete_youtube_cookie():

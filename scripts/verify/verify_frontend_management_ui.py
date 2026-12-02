@@ -31,7 +31,7 @@ def token(client):
     return {'X-CSRF-Token': re.search(r'name="csrf-token" content="([^"]+)"', client.get('/login').text)[1]}
 
 
-def main():
+def main(*, settings_only=False):
     output = Path('.runtime/verify/frontend-management')
     output.mkdir(parents=True, exist_ok=True)
     environment = {k: v for k, v in os.environ.items() if not k.startswith(('VIDEO_', 'MYSQL_', 'LOGIN_', 'REDIS_'))}
@@ -115,7 +115,9 @@ def main():
         settings = apps['alpha'].extensions['fleet'].local_settings()
         store.set_download_settings(settings['config'], root / 'alpha', store.directory / 'clash')
         store.create('download', {'base': str(root / 'alpha'), 'urls': ['https://youtu.be/npNnbj46_ik']})
-        store.activate_download_lists()
+        with store.connect() as db:
+            store.fleet.activate(db)
+        store.set_downloads_paused(False)
         store.fleet.control('alpha', {'action': 'resume'})
         task = store.claim(store.owner)
         assert task, 'Session fixture did not claim'
@@ -151,28 +153,77 @@ def main():
                 page.on('dialog', lambda dialog: dialog.accept())
                 base = addresses['alpha']
 
+                page.goto(base + '/settings?instance_id=alpha#youtube')
+                picker = page.get_by_label('当前实例', exact=True)
+                expect(picker).to_have_value('alpha')
+                expect(picker).to_be_enabled()
+                picker.select_option('beta')
+                expect(picker).to_have_value('beta')
+                expect(page).to_have_url(re.compile(r'/settings\?instance_id=beta#youtube$'))
+                page.get_by_role('button', name=re.compile('^Hugging Face')).click()
+                expect(page).to_have_url(re.compile(r'/settings\?instance_id=beta#huggingface$'))
+                expect(page.get_by_role('heading', name='文件并发')).to_be_visible()
+                page.reload()
+                expect(picker).to_have_value('beta')
+                mode = page.locator('[name="dataset-concurrency-mode"]')
+                limit = page.locator('[name="dataset_file_concurrency"]')
+                mode.select_option('manual')
+                limit.fill('3')
+                page.get_by_role('button', name=re.compile('^通用资源')).click()
+                expect(page).to_have_url(re.compile(r'/settings\?instance_id=beta#maintenance$'))
+                page.get_by_role('button', name=re.compile('^Hugging Face')).click()
+                expect(limit).to_have_value('3')
+                page.get_by_role('button', name='保存到 beta').click()
+                expect(page.get_by_role('status')).to_contain_text('「beta」实例设置已保存')
+                for identity, expected in [('alpha', 0), ('beta', 3)]:
+                    config = client.get('/api/config', headers={'X-Instance-ID': identity}).json['config']
+                    assert config['dataset_file_concurrency'] == expected, config['dataset_file_concurrency']
+
+                page.route('**/api/config/dataset-capacity', lambda route: route.fulfill(json={
+                    'configured_limit': 3, 'effective_limit': 2, 'inflight': 4, 'memory_limited': True,
+                }))
+                page.reload()
+                expect(page.get_by_text('受当前内存预算限制，有效上限已降低。')).to_be_visible()
+                expect(page.get_by_text('在途文件正在收尾。', exact=False)).to_be_visible()
+                page.unroute('**/api/config/dataset-capacity')
+
+                limit.fill('5')
+                picker.select_option('alpha')
+                page.get_by_role('button', name='继续编辑', exact=True).click()
+                expect(picker).to_have_value('beta')
+                expect(limit).to_have_value('5')
+                picker.select_option('alpha')
+                page.get_by_role('button', name='放弃并继续', exact=True).click()
+                expect(picker).to_have_value('alpha')
+                expect(mode).to_have_value('auto')
+                assert not errors, errors
+                if settings_only:
+                    print('Instance settings navigation, scoped save and capacity messages passed.')
+                    return
+
                 page.goto(base + '/accounts?instance_id=alpha')
                 expect(page.get_by_role('heading', name='账号管理', exact=True)).to_be_visible()
                 expect(page.get_by_role('row').filter(has_text='account0@example.com')).to_be_visible()
-                page.get_by_role('row').filter(has_text='account0@example.com').get_by_role('button', name='详情 / 编辑 / 登录').click()
-                detail = page.get_by_role('dialog', name='account0@example.com', exact=True)
+                page.get_by_role('row').filter(has_text='account0@example.com').get_by_role('button', name='管理', exact=True).click()
+                detail = page.get_by_role('dialog', name='账号详情', exact=True)
                 expect(detail.get_by_label('密码', exact=True)).to_have_value('')
                 page.get_by_role('button', name='查看附加信息', exact=True).click()
-                expect(detail.get_by_label('按需读取的资料')).to_have_value('private-extra')
+                expect(detail.get_by_label('附加信息', exact=True)).to_have_value('private-extra')
                 detail.get_by_role('button', name='隐藏', exact=True).click()
-                expect(detail.get_by_label('按需读取的资料')).to_have_count(0)
+                expect(detail.get_by_label('附加信息', exact=True)).to_have_count(0)
 
                 # An optimistic-lock conflict preserves all input and never silently rebases.
                 current = client.get(PREFIX + '/' + accounts[0]).json['item']
                 response = client.patch(PREFIX + '/' + accounts[0], headers=headers, json={'version': current['version'], 'note': 'Concurrent note'})
                 assert response.status_code == 200
                 detail.get_by_label('备注', exact=True).fill('Unsaved note')
-                detail.get_by_role('button', name='保存账号', exact=True).click()
-                expect(detail.get_by_role('alert')).to_contain_text('输入已保留')
+                detail.get_by_role('button', name='保存修改', exact=True).click()
+                expect(detail.get_by_role('alert')).to_contain_text('账号资料已被其他管理端修改，请重新读取后再保存。')
                 expect(detail.get_by_label('备注', exact=True)).to_have_value('Unsaved note')
-                detail.get_by_role('button', name='放弃修改并重新读取', exact=True).click()
+                detail.get_by_role('button', name='重新读取', exact=True).click()
+                page.get_by_role('button', name='确认', exact=True).click()
                 expect(detail.get_by_label('备注', exact=True)).to_have_value('Concurrent note')
-                detail.get_by_role('button', name='Cookie 与登录', exact=True).click()
+                detail.get_by_role('button', name='登录与凭据', exact=True).click()
                 with page.expect_download() as download:
                     detail.get_by_role('button', name='导出 Cookie', exact=True).click()
                 assert 'fixture-0' in Path(download.value.path()).read_text()
@@ -181,41 +232,42 @@ def main():
                 other = {'id': 'other-session', 'state': 'waiting', 'active': True, 'message': 'Other account',
                          'account': {'account_id': accounts[1], 'instance_id': 'alpha', 'version': 1}}
                 with patch.object(apps['alpha'].extensions['youtube_login'], 'status', return_value=other):
-                    detail.get_by_role('button', name='登录 / 重新登录', exact=True).click()
-                    login = page.get_by_role('dialog', name='登录：account0@example.com', exact=True)
-                    expect(login).to_contain_text('已有其他登录窗口')
+                    detail.get_by_role('button', name='重新登录', exact=True).click()
+                    login = page.get_by_role('dialog', name='登录账号', exact=True)
+                    expect(login).to_contain_text('该实例已有其他登录窗口')
                     expect(login.get_by_role('button', name='取消此会话')).to_have_count(0)
-                    login.get_by_role('button', name='开始登录', exact=True).is_disabled()
+                    expect(login.get_by_role('button', name='正在登录…', exact=True)).to_be_disabled()
                     login.get_by_role('button', name='关闭对话框', exact=True).click()
                 detail.get_by_role('button', name='关闭对话框', exact=True).click()
 
                 page.get_by_role('button', name='导入账号', exact=True).click()
                 importing = page.get_by_role('dialog', name='批量导入账号', exact=True)
-                importing.get_by_label('导入文本', exact=True).fill('new@example.com----import-fixture-secret')
-                importing.get_by_role('button', name='预览', exact=True).click()
-                expect(importing.get_by_role('button', name='确认导入', exact=True)).to_be_enabled()
+                import_text = importing.get_by_label('账号资料', exact=False)
+                confirm_import = importing.get_by_role('button', name='确认导入 1 个账号', exact=True)
+                import_text.fill('new@example.com----import-fixture-secret')
+                importing.get_by_role('button', name='预览账号', exact=True).click()
+                expect(confirm_import).to_be_enabled()
                 assert 'import-fixture-secret' not in importing.inner_text(), 'Import preview leaked a password'
-                importing.get_by_label('导入文本', exact=True).fill('changed@example.com----import-fixture-secret')
-                expect(importing.get_by_role('button', name='确认导入', exact=True)).to_have_count(0)
-                importing.get_by_role('button', name='预览', exact=True).click()
-                importing.get_by_role('button', name='确认导入', exact=True).click()
+                import_text.fill('changed@example.com----import-fixture-secret')
+                expect(confirm_import).to_have_count(0)
+                importing.get_by_role('button', name='预览账号', exact=True).click()
+                confirm_import.click()
                 expect(importing).to_have_count(0)
-                expect(page.get_by_role('cell', name='changed@example.com', exact=True)).to_be_visible()
+                expect(page.get_by_role('button', name='changed@example.com', exact=True)).to_be_visible()
 
-                # Saving pacing leaves membership drafts, and vice versa.
-                page.get_by_role('button', name='实例账号池与节奏', exact=True).click()
-                assert not errors, errors
-                page.get_by_label('启用账号池（至少 2 份 Cookie，仅 yt-dlp）', exact=True).check()
-                for checkbox in page.get_by_role('checkbox', name=re.compile('加入账号池 ')).all():
-                    checkbox.check()
+                # Membership and pacing each update only the intended instance.
+                for email in ('account0@example.com', 'account1@example.com'):
+                    page.get_by_role('checkbox', name='选择账号 ' + email, exact=True).check()
+                page.get_by_role('button', name='加入下载', exact=True).click()
+                membership = page.get_by_role('dialog', name='加入下载', exact=True)
+                membership.get_by_role('button', name='确认加入', exact=True).click()
+                expect(membership.get_by_role('button', name='确认加入', exact=True)).to_have_count(0)
+                membership.get_by_role('button', name='关闭', exact=True).click()
+                page.get_by_role('button', name='请求节奏', exact=True).click()
                 interval = page.get_by_label('两次任务启动最小间隔（秒）', exact=False)
                 interval.fill('111')
                 page.get_by_role('button', name='保存节奏', exact=True).click()
-                expect(page.get_by_role('status')).to_contain_text('节奏已保存')
-                expect(page.get_by_label('当前实例', exact=True)).to_be_disabled()
-                page.get_by_role('button', name='保存账号池', exact=True).click()
-                expect(page.get_by_role('status')).to_contain_text('账号池已保存')
-                expect(page.get_by_label('当前实例', exact=True)).to_be_enabled()
+                expect(page.get_by_text('请求节奏已保存', exact=False)).to_be_visible()
                 expect(interval).to_have_value('111')
                 alpha = client.get('/api/config', headers={'X-Instance-ID': 'alpha'}).json['config']
                 beta = client.get('/api/config', headers={'X-Instance-ID': 'beta'}).json['config']
@@ -225,7 +277,7 @@ def main():
 
                 page.get_by_role('link', name='下载实例', exact=True).click()
                 expect(page.get_by_role('heading', name='下载实例', exact=True)).to_be_visible()
-                page.get_by_label('全局并发上限', exact=True).fill('7')
+                page.get_by_label('YouTube 全局并发上限', exact=True).fill('7')
                 page.get_by_role('button', name='保存全局上限', exact=True).click()
                 expect(page.get_by_role('status')).to_contain_text('全局并发上限已保存')
                 card = page.locator('section.card').filter(has=page.get_by_role('heading', name='beta', exact=True))
@@ -268,8 +320,8 @@ def main():
                 expect(page.get_by_label('新密码', exact=True)).to_have_value('')
                 assert 'mysql-fixture-secret' not in page.content() and 'redis-fixture-secret' not in page.content()
                 page.get_by_label('实例显示名称', exact=True).fill('Beta deployment')
-                page.get_by_role('button', name='保存部署配置', exact=True).click()
-                expect(page.get_by_text('配置已保存，等待重启本机服务生效。', exact=True)).to_be_visible()
+                page.get_by_role('button', name=re.compile('^保存到 ')).click()
+                expect(page.get_by_text('显示名称已立即生效', exact=False)).to_be_visible()
                 assert gateways['beta'].profile['instance_name'] == 'Beta deployment'
                 assert gateways['alpha'].profile['instance_name'] == 'alpha'
                 assert gateways['beta'].profile['mysql_password'] == 'mysql-fixture-secret'
@@ -348,4 +400,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    main(settings_only='--settings-only' in sys.argv[1:])

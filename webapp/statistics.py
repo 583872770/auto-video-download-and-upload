@@ -3,13 +3,12 @@ from datetime import datetime
 from contextlib import nullcontext
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import hashlib
-import json
 from pathlib import Path
 import uuid
 
 from sqlalchemy import func, literal, or_, select
 
-from webapp.database import deliveries, delivery_artifacts, download_sessions as sessions, session_tasks, settings, tasks, test_files, test_totals
+from webapp.database import deliveries, download_sessions as sessions, session_tasks, settings, tasks, test_files, test_totals
 from webapp.task_sources import SOURCES
 
 
@@ -94,10 +93,6 @@ class DownloadStatistics:
         statement = select(settings.c.value).where(settings.c.key == key)
         value = db.execute(self.store._locked(statement) if lock else statement).scalar_one_or_none()
         return value or ''
-
-    def defaults(self, db):
-        value = db.execute(select(settings.c.value).where(settings.c.key == 'download_billing_defaults')).scalar_one_or_none()
-        return json.loads(value) if value else {'price': '0', 'unit': 'GB'}
 
     def dashboard(self):
         return self._dashboard_cache.read('totals', self._dashboard)
@@ -190,20 +185,10 @@ class DownloadStatistics:
         def window(ledger):
             return (ledger.c.session_id == sessions.c.id, ledger.c.created_epoch >= start, ledger.c.created_epoch < end)
 
-        def legacy_owner(ledger):
-            # 旧会话最多读取一条交付回执来确定归属。文件已删除也可使用账本记录。
-            source = (ledger.outerjoin(delivery_artifacts, delivery_artifacts.c.id == ledger.c.id)
-                      .outerjoin(tasks, (tasks.c.id == ledger.c.task_id) & delivery_artifacts.c.id.is_(None)))
-            return (select(func.coalesce(delivery_artifacts.c.instance_id, tasks.c.instance_id)).select_from(source)
-                    .where(*window(ledger)).order_by(ledger.c.created_epoch).limit(1).correlate(sessions).scalar_subquery())
-
-        active = {value: key.split(':', 1)[1] for key, value in db.execute(select(settings.c.key, settings.c.value)
-            .where(settings.c.key.startswith('download_statistics_active:'))) if value}
-        owner = func.coalesce(settings.c.value, legacy_owner(deliveries), legacy_owner(test_files), 'local')
-        source = sessions.outerjoin(settings, settings.c.key == literal(SESSION_OWNER_PREFIX) + sessions.c.id)
+        source = sessions.join(settings, settings.c.key == literal(SESSION_OWNER_PREFIX) + sessions.c.id)
         relevant = or_(*(select(ledger.c.id).where(*window(ledger)).exists() for ledger in (deliveries, test_files)))
-        return [identity for identity, recorded_owner in db.execute(select(sessions.c.id, owner).select_from(source)
-                .where(relevant)) if active.get(identity, recorded_owner) == scope]
+        return db.execute(select(sessions.c.id).select_from(source)
+                          .where(settings.c.value == scope, relevant)).scalars().all()
 
     def _create_session(self, db, scope):
         identity = uuid.uuid4().hex
@@ -435,14 +420,13 @@ class DownloadStatistics:
             active = db.execute(session_select().where(sessions.c.id == active_id, condition)).mappings().first() if active_id else None
             since = db.execute(select(settings.c.value).where(settings.c.key == 'download_statistics_since')).scalar_one()
             test_since = db.execute(select(settings.c.value).where(settings.c.key == 'download_test_statistics_since')).scalar_one()
-            defaults = self.defaults(db)
         return {'summary': {**with_test_sizes({**{key: int(value) for key, value in totals.items()}, **test_summary}),
                             'file_bytes_exact': str(int(totals['file_bytes'])),
                             'amount': billing['amount'], 'unpriced_bytes': billing['unpriced_bytes'],
                             'billing_scope': billing['scope']},
                 'active': describe(active) if active else None,
                 'items': [describe(row) for row in rows[:20]], 'next_cursor': str(rows[19]['seq']) if len(rows) > 20 else None,
-                'pricing': defaults, 'tracking_since': since, 'test_tracking_since': test_since,
+                'tracking_since': since, 'test_tracking_since': test_since,
                 'billing': billing}
 
 
@@ -485,9 +469,3 @@ class DownloadStatistics:
         with self.store.connect() as db:
             db.execute(sessions.update().where(sessions.c.id == identity).values(label=label.strip()))
         return self.session(identity)
-
-    def set_defaults(self, data):
-        values = pricing(data)
-        with self.store.connect() as db:
-            db.execute(self.db.upsert(settings, {'key': 'download_billing_defaults', 'value': json.dumps(values)}, ['key']))
-        return values

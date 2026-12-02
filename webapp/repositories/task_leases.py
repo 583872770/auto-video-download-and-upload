@@ -81,22 +81,18 @@ class TaskLeases:
                     and_(tasks.c.target_instance_id.is_(None), tasks.c.action.in_(self.fleet.untargeted_actions()))))
                 if not processing and not self.fleet.admission(db):
                     statement = statement.where(tasks.c.action != 'download')
-            # Destructive cleanup runs only in the Web instance that accepted confirmation.
-            statement = statement.where(tasks.c.action != 'clear_media')
             statement = statement.where(self.released_condition())
             if not processing and (self.claims_paused(db, lock=True) or not self._released_queued_count(db)):
                 statement = statement.where(tasks.c.action != 'download')
             from webapp.disk_budget import resource_blocked
             if not processing and resource_blocked(self, db):
                 statement = statement.where(tasks.c.action != 'download')
-            if self.media_clear_busy(db):
-                statement = statement.where(~tasks.c.action.in_(('download', 'import', 'index')))
             if actions:
                 statement = statement.where(tasks.c.action.in_(actions))
             if exclude:
                 statement = statement.where(~tasks.c.action.in_(exclude))
             download_only = actions and set(actions) == {'download'}
-            regular_worker = actions is None and set(exclude or ()) == {'import', 'index'}
+            regular_worker = actions is None and set(exclude or ()) == {'import'}
             workbench_download = self.workbench_job(db) if not processing and self.fleet and (download_only or regular_worker) else None
             row = None
             if workbench_download and regular_worker:
@@ -494,7 +490,7 @@ class TaskLeases:
             for row in rows:
                 scopes.add(row.get('instance_id'))
                 local = db.execute(select(delivery_work.c.attempts).where(delivery_work.c.task_id == row['id'])).scalar_one_or_none()
-                retry = expired_only and row['action'] in ('download', 'import', 'index') and (local if local is not None else row['attempts']) < row['max_attempts']
+                retry = expired_only and row['action'] in ('download', 'import') and (local if local is not None else row['attempts']) < row['max_attempts']
                 status = 'queued' if retry else 'failed' if local is not None else 'interrupted'
                 self._transition(db, row, status)
                 db.execute(tasks.update().where(tasks.c.id == row['id']).values(status=status, lease_until=None, worker_id=None,

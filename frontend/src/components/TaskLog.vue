@@ -5,7 +5,7 @@ import { api } from '../api';
 import { useResource } from '../composables/resource';
 import { usePolling } from '../composables/polling';
 import { stageLabel } from '../features/workbench/contracts';
-import { videoStates, formatGB } from '../features/jobs/contracts';
+import { videoStates } from '../features/jobs/contracts';
 import { logTime, readableLog } from '../features/logs/presentation';
 import { appendLog, readTaskData, type LogResponse, type LogState } from '../features/logs/reading';
 import WorkspaceDialog from './WorkspaceDialog.vue';
@@ -23,10 +23,6 @@ interface Detail {
     stage?: string;
     percent?: number;
     speed?: number;
-    deleted_files?: number;
-    deleted_bytes?: number;
-    failed_files?: number;
-    scanned?: number;
     added?: number;
     duplicates?: number;
     invalid?: number;
@@ -134,12 +130,6 @@ usePolling(
           new Date(detail.risk.available_at * 1000).toLocaleString('zh-CN')
         }}；到期后仍需满足资源条件。
       </p>
-      <p v-if="detail.action === 'clear_media'">
-        已删除 {{ detail.progress?.deleted_files || 0 }} 个文件 · 释放
-        {{ formatGB(detail.progress?.deleted_bytes) }} · 删除失败
-        {{ detail.progress?.failed_files || 0 }} 个
-      </p>
-      <p v-if="detail.progress?.scanned">已扫描 {{ detail.progress.scanned }} 个文件</p>
       <p v-if="detail.action === 'import'">
         已添加 {{ detail.progress?.added || 0 }} 条 · 重复 {{ detail.progress?.duplicates || 0 }} 条
         · 无效 {{ detail.progress?.invalid || 0 }} 条

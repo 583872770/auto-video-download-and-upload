@@ -68,7 +68,7 @@ class DispatchContract:
         self.assertEqual(self.store.runnable_roles(), set())
         self.store.release(task['id'], self.store.owner, 'fixture backoff', delay=60)
         self.assertEqual(self.store.runnable_roles(), set())
-        self.store.create('index', {'config': {}})
+        self.store.create('import', {'config': {}})
         self.assertEqual(self.store.runnable_roles(), {'maintenance'})
         self.store.create('check', {'config': {}})
         self.assertEqual(self.store.runnable_roles(), {'maintenance', 'regular'})

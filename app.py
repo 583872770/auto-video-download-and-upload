@@ -15,8 +15,7 @@ def create_app(config_path=None, state_dir=None, *, start_worker=True, env_file=
     dependencies = WebDependencies(
         save_settings=lambda *args, **kwargs: save_settings(*args, **kwargs),
         selected_id=lambda: fleet_routes.selected_id(),
-        rpc=lambda *args, **kwargs: fleet_routes.rpc(*args, **kwargs),
-        preflight_instances=lambda *args, **kwargs: fleet_routes.preflight_instances(*args, **kwargs))
+        rpc=lambda *args, **kwargs: fleet_routes.rpc(*args, **kwargs))
     return build_application(__name__, config_path, state_dir, start_worker=start_worker, env_file=env_file,
                              role=role, instance_id=instance_id, instance_url=instance_url,
                              instance_name=instance_name, database_url=database_url,

@@ -54,7 +54,7 @@ class DashboardService:
                                        error=snapshot['error'])
         concurrency['auth_checked_at'] = youtube['auth'].get('checked_at')
         concurrency['local_processing'] = snapshot['local_processing']
-        return dict(tools=tools, startup=self.context.startup.status(), python=sys.version.split()[0], database=self.context.store.db.engine.dialect.name,
+        return dict(tools=tools, python=sys.version.split()[0], database=self.context.store.db.engine.dialect.name,
                        throughput=rate, concurrency=concurrency,
                        workers=self.context.store.workers(), download_queue=queue,
                        execution=self.context.app.extensions['execution_control'].status(queue),

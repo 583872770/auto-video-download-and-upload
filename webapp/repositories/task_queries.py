@@ -218,7 +218,7 @@ class TaskQueries:
             paused = self.claims_paused(db)
             counts = {}
             stamp = self.fleet.clock(db) if self.fleet else time.time()
-            if not self.downloads_stopped(db) and not self.media_clear_busy(db):
+            if not self.downloads_stopped(db):
                 local_id = self.fleet.id if self.fleet else 'local'
                 local = select(tasks.c.id).select_from(tasks.join(delivery_work,
                     tasks.c.id == delivery_work.c.task_id)).where(tasks.c.status == 'queued',
@@ -227,7 +227,7 @@ class TaskQueries:
                 count = len(db.execute(local).all())
                 if count:
                     counts['processing'] = count
-            for role, actions in (('download', ('download',)), ('maintenance', ('import', 'index')),
+            for role, actions in (('download', ('download',)), ('maintenance', ('import',)),
                                   ('regular', ('check',))):
                 if self.fleet and role == 'download' and not self.fleet.admission(db, lock=False):
                     continue
