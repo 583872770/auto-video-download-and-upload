@@ -19,4 +19,4 @@ cookies.txt
 !.env.remote.example
 !.env.local.example
 docker-data/
-.idea/claudeCodeTabState.xml
+.idea/
