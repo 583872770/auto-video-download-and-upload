@@ -14,6 +14,7 @@ from webapp.database import download_instance_tasks as assignments, dataset_jobs
 from webapp.disk_budget import DiskBudget, DiskPressure, file_lock, is_disk_full
 from webapp.fleet import database_time
 from webapp.datasets.destination import DATASET_DESTINATIONS, storage_settings
+from webapp.datasets.cleanup import clean_next, workspace_task
 
 
 LEASE = 120
@@ -137,7 +138,9 @@ def heartbeat(store, job, item, owner):
 
 
 def checked_job(db, store, job, item, owner):
-    saved = db.execute(select(jobs).where(jobs.c.id == job['id']).with_for_update()).mappings().one()
+    saved = db.execute(select(jobs).where(jobs.c.id == job['id']).with_for_update()).mappings().first()
+    if not saved or saved['state'] == 'deleted':
+        raise LeaseLost()
     current_instance(db, store)
     table, predicate = lease_where(job, item, owner, clock(db, store))
     if not db.execute(select(table).where(predicate).with_for_update()).first():
@@ -218,7 +221,8 @@ def verify_source(store, settings, job, item, token, guard, received=None):
     except stream.RangeUnavailable:
         # 不支持范围读取的源仍须完整下载验证。工作区退出时回收测试临时文件。
         with DiskBudget(store.directory, settings()[0]).lease(
-                'test', reserve=max(io.MIB, item['size'])) as lease:
+                'test', task=workspace_task(job['id']),
+                reserve=max(io.MIB, item['size'])) as lease:
             guard()
             io.download(job, item, token, lease.path / 'payload', received=received)
             guard()
@@ -315,8 +319,16 @@ def start_worker(store, settings):
             meter = metrics.DownloadMeter()
             next_sample = 0
             with ThreadPoolExecutor(max_workers=MAX_FILE_CONCURRENCY, thread_name_prefix='dataset-transfer') as pool:
-                pending = set()
+                pending = {}
+                pending_lock = threading.Lock()
+                cleanup = None
+                next_cleanup = 0
                 cancellation = threading.Event()
+
+                def busy_jobs():
+                    with pending_lock:
+                        return tuple(set(pending.values()))
+
                 while True:
                     try:
                         now = time.monotonic()
@@ -326,13 +338,21 @@ def start_worker(store, settings):
                             next_sample = now + 1.5
                         for future in tuple(pending):
                             if future.done():
-                                pending.remove(future)
+                                with pending_lock:
+                                    del pending[future]
                                 try:
                                     future.result()
                                 except LeaseLost:
                                     pass
                                 except Exception as error:
                                     LOGGER.warning('数据集文件执行暂不可用（%s）。', type(error).__name__)
+                        if now >= next_cleanup and (cleanup is None or cleanup.done()):
+                            if cleanup is not None:
+                                completed_cleanup, cleanup = cleanup, None
+                                completed_cleanup.result()
+                            # 已过期但仍在本进程执行的文件退出后，才能回收同任务的本地工作区。
+                            cleanup = pool.submit(clean_next, store, settings, busy_jobs)
+                            next_cleanup = now + 3
                         selected = selection(store, identity)
                         if selected and selected.selection_state == 'stopping':
                             cancellation.set()
@@ -342,10 +362,12 @@ def start_worker(store, settings):
                                 and selected.state in ('scanning', 'transferring') and not cancellation.is_set()):
                             capacity, _ = file_capacity_limits(resource_limits(), settings()[0])
                             for _ in range(capacity - len(pending)):
-                                work = claim(store, selected.id)
-                                if work is None:
-                                    break
-                                pending.add(pool.submit(run_one, store, settings, work, meter.received, cancellation))
+                                with pending_lock:
+                                    work = claim(store, selected.id)
+                                    if work is None:
+                                        break
+                                    future = pool.submit(run_one, store, settings, work, meter.received, cancellation)
+                                    pending[future] = selected.id
                                 if work[1] is None:
                                     break
                         if pending:

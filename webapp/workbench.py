@@ -217,7 +217,8 @@ class Workbench:
             require_video_idle(db, self.store, [instance])
             if job_id is None:
                 db.execute(assignments.delete().where(assignments.c.instance_id == instance))
-            elif db.execute(select(dataset_jobs.c.id).where(dataset_jobs.c.id == job_id)).scalar_one_or_none():
+            elif db.execute(select(dataset_jobs.c.id).where(dataset_jobs.c.id == job_id,
+                    dataset_jobs.c.state != 'deleted')).scalar_one_or_none():
                 assign(db, self.store, instance, job_id, 'huggingface', dataset_state='paused')
             else:
                 self.jobs.require(db, job_id)

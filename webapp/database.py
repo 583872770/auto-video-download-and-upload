@@ -148,6 +148,7 @@ youtube_accounts = Table('youtube_accounts', metadata,
     Column('secrets_ciphertext', Text, nullable=False), Column('key_id', String(32), nullable=False),
     Column('note', Text, nullable=False), Column('instance_id', String(64)),
     Column('version', Integer, nullable=False),
+    Column('disabled_at', BigInteger),
     Column('created_at', Float, nullable=False), Column('updated_at', Float, nullable=False))
 Index('ix_youtube_accounts_instance', youtube_accounts.c.instance_id)
 youtube_account_owners = Table('youtube_account_owners', metadata,
@@ -286,13 +287,23 @@ dataset_objects = Table('dataset_objects', metadata,
     Column('owner', String(32)),
     Column('instance_id', String(64)),
     Column('attempts', Integer, nullable=False, server_default='0'),
-    Column('error', Text), schema=dataset_schema)
+    Column('error', Text), schema=dataset_schema, sqlite_autoincrement=True)
 Index('uq_dataset_objects_path', dataset_objects.c.job_id, dataset_objects.c.path_hash, unique=True)
 Index('ix_dataset_objects_claim', dataset_objects.c.job_id, dataset_objects.c.state,
       dataset_objects.c.available_at, dataset_objects.c.seq)
 Index('ix_dataset_objects_page', dataset_objects.c.job_id, dataset_objects.c.state, dataset_objects.c.seq)
 Index('ix_dataset_objects_lease', dataset_objects.c.job_id, dataset_objects.c.state, dataset_objects.c.lease_until)
 Index('ix_dataset_objects_instance', dataset_objects.c.instance_id, dataset_objects.c.state, dataset_objects.c.lease_until)
+
+dataset_cleanup = Table('dataset_cleanup', metadata,
+    Column('id', String(32), primary_key=True),
+    Column('job_id', String(32), nullable=False),
+    Column('instance_id', String(64), nullable=False),
+    Column('object_key', Text),
+    Column('upload_id', Text),
+    Column('retry_at', Float, nullable=False, server_default='0'), schema=dataset_schema)
+Index('ix_dataset_cleanup_job', dataset_cleanup.c.job_id)
+Index('ix_dataset_cleanup_instance', dataset_cleanup.c.instance_id, dataset_cleanup.c.retry_at)
 
 # 每个对象成功结算一次。交付图按执行实例和完成时间读取，独立于文件清单。
 dataset_delivery_receipts = Table('dataset_delivery_receipts', metadata,

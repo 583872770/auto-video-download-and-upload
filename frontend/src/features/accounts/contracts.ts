@@ -61,6 +61,7 @@ export interface Account {
   version: number;
   cookies: Cookie[];
   cookie_count: number;
+  disabled_at?: number | null;
   auth_state: string;
   download_state: string;
   cooling: boolean;
@@ -87,6 +88,7 @@ export interface CookieEvent {
   http_status?: number;
 }
 export const authLabels: Record<string, string> = {
+  disabled: '已封禁',
   unlinked: '尚未登录',
   unchecked: '待检测',
   valid: '最近验证通过',

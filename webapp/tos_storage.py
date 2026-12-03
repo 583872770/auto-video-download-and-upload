@@ -33,8 +33,9 @@ def open_tos(config):
         enable_crc=True, connection_time=10, socket_timeout=30)
 
 
-def write_file(client, bucket, key, path, size, *, metadata=None, content_type=None, guard=lambda: None):
+def write_file(client, bucket, key, path, size, *, metadata=None, content_type=None, guard=lambda: None, track=None):
     from tos.models2 import UploadedPart
+    from webapp.datasets.cleanup import multipart
 
     guard()
     if size <= 32 * MIB:
@@ -45,8 +46,7 @@ def write_file(client, bucket, key, path, size, *, metadata=None, content_type=N
     upload_id = client.create_multipart_upload(bucket, key, meta=metadata, content_type=content_type).upload_id
     parts = []
     part_size = max(32 * MIB, (size + 9999) // 10000)
-    complete = False
-    try:
+    with multipart(key, upload_id, lambda: client.abort_multipart_upload(bucket, key, upload_id), track):
         for number, offset in enumerate(range(0, size, part_size), start=1):
             guard()
             result = client.upload_part_from_file(bucket, key, upload_id, number, file_path=str(path),
@@ -56,14 +56,6 @@ def write_file(client, bucket, key, path, size, *, metadata=None, content_type=N
             parts.append(UploadedPart(number, result.etag))
         guard()
         client.complete_multipart_upload(bucket, key, upload_id, parts, forbid_overwrite=True)
-        complete = True
-    finally:
-        if not complete:
-            try:
-                client.abort_multipart_upload(bucket, key, upload_id)
-            except Exception:
-                # SDK 连接断开时由存储桶的未完成分片生命周期规则回收。
-                pass
 
 
 def head(client, bucket, key):

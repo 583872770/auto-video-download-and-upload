@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from sqlalchemy import select
 
+from scripts.login_youtube import GoogleAccountDisabled
 from tests import test_account_library as library_tests, test_account_library_fleet as fleet_tests
 from webapp.account_routes import PREFIX
 from webapp.database import cookie_profiles, youtube_account_cookies, youtube_account_owners
@@ -16,6 +17,7 @@ class BrowserFixture:
     def __init__(self):
         self.ready, self.complete = threading.Event(), threading.Event()
         self.options, self.account_name = None, None
+        self.disabled = False
 
     async def run(self, config, output, *, on_status, cancelled, **options):
         from scripts.login_youtube import LoginCancelled
@@ -26,6 +28,8 @@ class BrowserFixture:
             if cancelled.is_set():
                 raise LoginCancelled('登录已取消。')
             await asyncio.sleep(0.01)
+        if self.disabled:
+            raise GoogleAccountDisabled('Google 已停用此账号。')
         output.write_bytes(library_tests.COOKIE)
         return {'account_name': self.account_name or options['expected_email']}
 
@@ -141,6 +145,49 @@ class AccountBrowserLoginTests(unittest.TestCase):
         self.assertEqual(deleted.status_code, 200, deleted.json)
         self.assertEqual(self.finish(identity)['state'], 'failed')
         self.assertEqual(self.detail(identity)['cookie_count'], 0)
+
+    def test_disabled_relogin_persists_and_verified_relogin_clears_the_mark(self):
+        identity = self.add(instance_id=self.scope)
+        self.assertEqual(self.start(identity).status_code, 202)
+        self.assertEqual(self.finish(identity)['state'], 'succeeded')
+        before = self.detail(identity)
+        self.fixture.disabled = True
+        self.assertEqual(self.start(identity).status_code, 202)
+        state = self.finish(identity)
+        self.assertEqual(state['state'], 'disabled')
+        self.assertFalse(state['active'])
+        self.assertIn('已封禁', state['message'])
+        disabled = self.detail(identity)
+        self.assertEqual(disabled['auth_state'], 'disabled')
+        self.assertGreater(disabled['disabled_at'], 0)
+        self.assertEqual(disabled['cookies'], before['cookies'])
+        overview = self.client.get(PREFIX + '/overview?status=disabled').json
+        self.assertEqual(overview['summary']['disabled'], 1)
+        self.assertEqual([row['id'] for row in overview['items']], [identity])
+        self.fixture.disabled = False
+        self.assertEqual(self.start(identity).status_code, 202)
+        self.assertEqual(self.finish(identity)['state'], 'succeeded')
+        self.assertIsNone(self.detail(identity)['disabled_at'])
+        self.assertEqual(self.client.get(PREFIX + '/overview?auth=disabled').json['total'], 0)
+
+    def test_disabled_result_is_fenced_and_mark_does_not_follow_a_changed_email(self):
+        identity = self.add(instance_id=self.scope)
+        self.fixture.disabled = True
+        self.assertEqual(self.start(identity).status_code, 202)
+        self.assertTrue(self.fixture.ready.wait(5))
+        changed = self.client.patch(PREFIX + '/' + identity, headers=self.headers,
+            json={'version': self.detail(identity)['version'], 'email': 'updated@example.test'})
+        self.assertEqual(changed.status_code, 200, changed.json)
+        self.assertEqual(self.finish(identity)['state'], 'failed')
+        self.assertIsNone(self.detail(identity)['disabled_at'])
+        self.assertEqual(self.start(identity).status_code, 202)
+        self.assertEqual(self.finish(identity)['state'], 'disabled')
+        changed = self.client.patch(PREFIX + '/' + identity, headers=self.headers,
+            json={'version': self.detail(identity)['version'], 'email': 'replacement@example.test'})
+        self.assertEqual(changed.status_code, 200, changed.json)
+        self.assertIsNone(self.detail(identity)['disabled_at'])
+        self.assertEqual(self.client.get(PREFIX + '/' + identity + '/login').json['state'], 'idle')
+        self.assertEqual(self.count(cookie_profiles), 0)
 
     def test_edit_during_login_fences_commit_and_leaves_no_orphan_cookie(self):
         identity=self.add(instance_id=self.scope)

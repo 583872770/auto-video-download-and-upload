@@ -127,14 +127,14 @@ def download(job, item, token, path, *, received=None):
         raise TransferError('下载文件的大小与清单不一致。')
 
 
-def upload(client, job, item, path, guard):
+def upload(client, job, item, path, guard, *, track=None):
     from tos.exceptions import TosClientError
     from webapp.tos_storage import write_file
     bucket, key = job['bucket'], object_key(job, item['path'])
     metadata = {'hf-xet-hash': item['content_hash']}
     try:
         write_file(client, bucket, key, path, item['size'], metadata=metadata,
-                   content_type=item['content_type'], guard=guard)
+                   content_type=item['content_type'], guard=guard, track=track)
     except TosClientError as error:
         if error.message.startswith('Check CRC failed'):
             raise TransferError('目标对象 CRC 校验失败，请检查目标对象后重试。', retry=False) from None

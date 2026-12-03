@@ -217,7 +217,7 @@ def register_accounts(app):
         lib, item, target = login_target(identity)
         result = read_account_login(target)
         from webapp.account_login import status_for
-        return jsonify(status_for(result, identity))
+        return jsonify(status_for(result, identity, email=item['email']))
 
     @app.post(PREFIX + '/<identity>/login/cancel')
     def youtube_account_login_cancel(identity):

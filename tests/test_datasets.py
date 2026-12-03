@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import os
 from threading import Event
 from types import SimpleNamespace
@@ -8,7 +9,9 @@ from unittest.mock import Mock, patch
 from sqlalchemy import select
 
 from tests import test_fleet, test_mysql, test_scale
-from webapp.database import dataset_delivery_receipts, dataset_jobs, dataset_objects
+from webapp.database import (batches, dataset_cleanup, dataset_delivery_receipts, dataset_job_profiles,
+                             dataset_jobs, dataset_objects, settings)
+from webapp.datasets.cleanup import clean_next, multipart, track_upload, workspace_task
 from webapp.datasets.io import TransferError, source_page
 from webapp.datasets.stream import RangeUnavailable, read_range
 from webapp.datasets.transfer import LeaseLost, claim, file_capacity_limits, run_one, save_page, settle, worker_capacity
@@ -25,6 +28,73 @@ TOS = dict(storage_mode='tos', tos_region='cn-beijing', tos_bucket='customer-buc
 
 class DatasetPageTests(unittest.TestCase):
     setUp = test_scale.ScaleTests.setUp
+
+    def test_delete_draft_only_removes_the_confirmed_task(self):
+        data = dict(source='nvidia/fixture', customer='Fixture', name='Same name', storage={'storage_mode': 'test'})
+        with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
+            first, second = [self.client.post('/api/jobs/datasets', json=data, headers=self.headers) for _ in range(2)]
+        self.assertEqual((first.status_code, second.status_code), (201, 201))
+        identity = first.json['id']
+        endpoint = f'/api/jobs/datasets/{identity}'
+        detail = f'/api/jobs/{identity}'
+        response = self.client.post(endpoint + '/control', headers=self.headers,
+                                    json={'action': 'delete', 'confirmation': 'Wrong name'})
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.client.get(detail).status_code, 200)
+        self.assertEqual(self.client.get(endpoint + '/objects').status_code, 200)
+        selection = '/api/jobs/workbench/selection'
+        choice = {'job_id': identity, 'expected_job_id': None}
+        self.assertEqual(self.client.put(selection, headers=self.headers, json=choice).status_code, 200)
+        response = self.client.post(endpoint + '/control', headers=self.headers,
+                                    json={'action': 'delete', 'confirmation': data['name']})
+        self.assertEqual(response.status_code, 200, response.json)
+        for url in (detail, endpoint + '/objects'):
+            self.assertEqual(self.client.get(url).status_code, 404, url)
+        self.assertEqual(self.client.post(endpoint + '/control', headers=self.headers,
+                                         json={'action': 'start'}).status_code, 404)
+        self.assertEqual(self.client.put(selection, headers=self.headers, json=choice).status_code, 400)
+        items = self.client.get('/api/jobs/catalog').json['items']
+        self.assertEqual([item['id'] for item in items], [second.json['id']])
+        with self.store.connect() as db:
+            self.assertIsNone(db.execute(select(dataset_jobs.c.id).where(dataset_jobs.c.id == identity)).scalar())
+            self.assertIsNone(db.execute(select(dataset_job_profiles.c.job_id)
+                .where(dataset_job_profiles.c.job_id == identity)).scalar())
+            self.assertIsNone(db.execute(select(batches.c.id).where(batches.c.id == identity)).scalar())
+
+    def test_delete_retries_only_recorded_multipart_uploads(self):
+        name = 'Failed upload'
+        runtime = lambda: ({'disk_min_free_gb': 0, 'disk_resume_free_gb': 0}, self.root)
+        with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
+            created = self.client.post('/api/jobs/datasets', json=dict(source='nvidia/fixture', customer='Fixture',
+                name=name, storage=TOS), headers=self.headers)
+            self.assertEqual(created.status_code, 201, created.json)
+            identity = created.json['id']
+            job = dict(id=identity)
+            track = lambda key, upload_id: track_upload(self.store, job, key, upload_id)
+            with multipart('delivery/complete.tar', 'completed-upload', Mock(), track):
+                pass
+            with self.assertRaisesRegex(ConnectionError, 'transfer failed'):
+                with multipart('delivery/pending.tar', 'pending-upload', Mock(side_effect=OSError), track):
+                    raise ConnectionError('transfer failed')
+            response = self.client.post(f'/api/jobs/datasets/{identity}/control', headers=self.headers,
+                json={'action': 'delete', 'confirmation': name})
+            self.assertEqual(response.status_code, 202, response.json)
+            client = Mock()
+            client.abort_multipart_upload.side_effect = OSError
+            with patch('webapp.datasets.io.tos_client', return_value=client):
+                clean_next(self.store, runtime)
+            with self.store.connect() as db:
+                saved = db.execute(select(dataset_cleanup)).mappings().one()
+                self.assertEqual((saved['object_key'], saved['upload_id']), ('delivery/pending.tar', 'pending-upload'))
+                self.assertGreater(saved['retry_at'], 0)
+                db.execute(dataset_cleanup.update().values(retry_at=0))
+            client.abort_multipart_upload.reset_mock(side_effect=True)
+            with patch('webapp.datasets.io.tos_client', return_value=client):
+                clean_next(self.store, runtime)
+            client.abort_multipart_upload.assert_called_once_with('customer-bucket', 'delivery/pending.tar', 'pending-upload')
+        with self.store.connect() as db:
+            self.assertIsNone(db.execute(select(dataset_cleanup.c.id)).scalar())
+            self.assertIsNone(db.execute(select(dataset_jobs.c.id)).scalar())
 
     def test_catalog_lists_both_types_and_workbench_switch_waits_for_active_files(self):
         from webapp.jobs import Jobs
@@ -172,7 +242,7 @@ class DatasetPageTests(unittest.TestCase):
         with patch('webapp.datasets.stream.verify_source', side_effect=RangeUnavailable), \
              patch('webapp.datasets.io.download', side_effect=download):
             verify_source(self.store, lambda: ({'disk_min_free_gb': 0, 'disk_resume_free_gb': 0}, None),
-                          {}, {'size': 4}, '', lambda: None)
+                          {'id': 'a' * 32}, {'size': 4}, '', lambda: None)
         self.assertTrue(workspaces[0].is_relative_to(self.store.directory / 'test-downloads'))
         self.assertFalse(workspaces[0].exists())
 
@@ -303,6 +373,97 @@ class DatasetPageTests(unittest.TestCase):
 class DatasetFleetTests(unittest.TestCase):
     setUp = test_fleet.FleetTests.setUp
     setup_fleet = test_fleet.FleetTests.setup_fleet
+
+    def test_delete_waits_for_all_instances_and_preserves_delivery_receipts(self):
+        from webapp.datasets.metrics import session_key
+        from webapp.disk_budget import DiskBudget
+        from webapp.instance_tasks import selection
+
+        name = 'Dataset delete'
+        storage = dict(storage_mode='local', path='results', dir='customer')
+        environment = {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}
+        with patch.dict(os.environ, environment):
+            created = self.client.post('/api/jobs/datasets', json=dict(source='nvidia/fixture',
+                customer='Fixture', name=name, storage=storage), headers=self.headers)
+        self.assertEqual(created.status_code, 201, created.json)
+        identity = created.json['id']
+        endpoint = f'/api/jobs/datasets/{identity}/control'
+
+        def control(action, instance='alpha'):
+            return self.client.post(endpoint, json={'action': action, 'confirmation': name},
+                                    headers={**self.headers, 'X-Instance-ID': instance})
+
+        self.assertEqual(control('start').status_code, 200)
+        self.assertEqual(control('delete').status_code, 409)
+        scan, _, owner = claim(self.a, identity)
+        self.assertEqual(control('pause').status_code, 200)
+        self.assertEqual(control('delete').status_code, 409)
+        file_rows = [object_row(identity, number) for number in range(1, 4)]
+        delivered_path = 'data/.frameflow-publish1.partial'
+        file_rows[0].update(path=delivered_path, path_hash=hashlib.sha256(delivered_path.encode()).hexdigest())
+        save_page(self.a, scan, owner, file_rows, None)
+        self.assertEqual(control('start').status_code, 200)
+        self.assertEqual(control('start', 'beta').status_code, 200)
+        finished = claim(self.a, identity)
+        settle(self.a, *finished)
+        draining = claim(self.a, identity)
+        expired = claim(self.b, identity)
+        self.assertEqual(control('pause').status_code, 200)
+        self.assertEqual(control('delete', 'beta').status_code, 409)
+        self.assertEqual(control('stop', 'beta').status_code, 200)
+        self.assertEqual(control('delete').status_code, 409)
+        settle(self.a, *draining)
+        with self.manager.connect() as db:
+            db.execute(dataset_objects.update().where(dataset_objects.c.seq == expired[1]['seq']).values(lease_until=0))
+
+        response = control('delete')
+        self.assertEqual(response.status_code, 202, response.json)
+        with self.assertRaises(LeaseLost):
+            settle(self.b, *expired)
+        with self.manager.connect() as db:
+            self.assertIsNone(selection(db, 'alpha'))
+            self.assertIsNone(selection(db, 'beta'))
+            self.assertEqual(db.execute(select(dataset_jobs.c.state, dataset_jobs.c.busy)
+                .where(dataset_jobs.c.id == identity)).one(), ('deleted', 0))
+            self.assertEqual(db.execute(select(dataset_objects.c.state, dataset_objects.c.owner,
+                dataset_objects.c.lease_until).where(dataset_objects.c.seq == expired[1]['seq'])).one(),
+                ('queued', None, 0))
+            self.assertEqual(db.execute(select(dataset_delivery_receipts.c.object_seq)
+                .order_by(dataset_delivery_receipts.c.object_seq)).scalars().all(),
+                [finished[1]['seq'], draining[1]['seq']])
+        runtime = {'disk_min_free_gb': 0, 'disk_resume_free_gb': 0, 'min_free_gb': 0}
+        root = self.root / 'alpha' / 'results' / 'customer' / 'huggingface' / identity
+        delivered = root / delivered_path
+        delivered.parent.mkdir(parents=True)
+        delivered.write_bytes(b'delivered')
+        partial = delivered.parent / '.frameflow-broken12.partial'
+        partial.write_bytes(b'partial')
+        with DiskBudget(self.a.directory, runtime).lease('downloads', task=workspace_task(identity), reserve=1) as lease:
+            workspace = lease.path
+            (workspace / 'payload').write_bytes(b'unfinished')
+            lease.preserve = True
+        with patch.dict(os.environ, environment):
+            with patch('webapp.datasets.cleanup.clear_local_partials', side_effect=OSError):
+                clean_next(self.a, lambda: (runtime, self.root / 'alpha'), lambda: (identity,))
+            self.assertTrue(workspace.exists())
+            clean_next(self.a, lambda: (runtime, self.root / 'alpha'))
+            self.assertFalse(partial.exists())
+            self.assertFalse(workspace.exists())
+            self.assertEqual(delivered.read_bytes(), b'delivered')
+            with self.manager.connect() as db:
+                self.assertIsNotNone(db.execute(select(dataset_jobs.c.id)
+                    .where(dataset_jobs.c.id == identity)).scalar())
+            clean_next(self.b, lambda: (runtime, self.root / 'beta'))
+        with self.manager.connect() as db:
+            self.assertIsNone(db.execute(select(dataset_jobs.c.id).where(dataset_jobs.c.id == identity)).scalar())
+            self.assertIsNone(db.execute(select(dataset_objects.c.seq).where(dataset_objects.c.job_id == identity)).scalar())
+            self.assertIsNone(db.execute(select(dataset_cleanup.c.id).where(dataset_cleanup.c.job_id == identity)).scalar())
+            self.assertIsNone(db.execute(select(settings.c.key)
+                .where(settings.c.key.in_([session_key(identity, 'alpha'), session_key(identity, 'beta')]))).scalar())
+            self.assertEqual(db.execute(select(dataset_delivery_receipts.c.object_seq)
+                .order_by(dataset_delivery_receipts.c.object_seq)).scalars().all(), [finished[1]['seq'], draining[1]['seq']])
+            new_object = db.execute(dataset_objects.insert().values(**object_row('b' * 32, 1)))
+            self.assertGreater(new_object.inserted_primary_key[0], expired[1]['seq'])
 
     def test_saved_selection_is_shared_by_both_views_and_scoped_to_the_instance(self):
         from webapp.instance_tasks import selection

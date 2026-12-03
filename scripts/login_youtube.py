@@ -24,6 +24,10 @@ class AutomaticLoginNeedsUser(RuntimeError):
     pass
 
 
+class GoogleAccountDisabled(RuntimeError):
+    pass
+
+
 def navigating(error):
     detail = str(error).lower()
     return 'execution context was destroyed' in detail or 'cannot find context' in detail
@@ -273,6 +277,19 @@ class GoogleSignIn:
             self.hand_off('自动填写未完成，请在浏览器窗口继续登录；不会重复提交密码。')
 
 
+async def account_disabled(page, expected_email):
+    if not GoogleSignIn.trusted(page):
+        return False
+    address = page.url
+    heading = page.get_by_role('heading', name=re.compile(
+        r'^(?:Your account (?:has been|is) disabled|[你您]的[账帐]号已(?:被)?停用|[你您]的帳戶已遭停用)$',
+        re.IGNORECASE))
+    if not await heading.first.is_visible():
+        return False
+    email = page.get_by_text(re.compile(rf'^{re.escape(expected_email)}$', re.IGNORECASE))
+    return await email.first.is_visible() and page.url == address
+
+
 async def _login(config, output, report, *, credentials=None, expected_email=None, automatic_only=False):
     async with async_playwright() as driver:
         async with (
@@ -298,6 +315,8 @@ async def _login(config, output, report, *, credentials=None, expected_email=Non
             credentials = None
             while True:
                 try:
+                    if expected_email and await account_disabled(page, expected_email):
+                        raise GoogleAccountDisabled('Google 已停用此账号。')
                     refused = await rejected.is_visible()
                 except BrowserError as error:
                     if not navigating(error):

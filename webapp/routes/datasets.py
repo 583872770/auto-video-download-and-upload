@@ -54,9 +54,9 @@ def register_datasets(app, store):
                 for r in db.execute(select(instances.c.id, instances.c.name, instances.c.heartbeat)
                                     .where(instances.c.role.in_(DOWNLOAD_ROLES)).order_by(instances.c.name))]
 
-    def administrator():
+    def administrator(message='数据集目的地和凭据需要管理员配置。'):
         if (g.get('console_user') or {}).get('role', 'admin') != 'admin':
-            raise Forbidden('数据集目的地和凭据需要管理员配置。')
+            raise Forbidden(message)
 
     @app.get('/api/jobs/datasets/instances')
     def dataset_instances():
@@ -104,7 +104,7 @@ def register_datasets(app, store):
         after = request.args.get('after', default=0, type=int)
         fields = ('seq', 'path', 'size', 'state', 'instance_id', 'attempts', 'error')
         with store.connect() as db:
-            if not db.execute(select(jobs.c.id).where(jobs.c.id == identity)).scalar():
+            if not db.execute(select(jobs.c.id).where(jobs.c.id == identity, jobs.c.state != 'deleted')).scalar():
                 abort(404, description='Hugging Face 任务不存在。')
             rows = db.execute(select(*(objects.c[k] for k in fields)).where(
                 objects.c.job_id == identity, objects.c.state == mode, objects.c.seq > after)
@@ -119,9 +119,14 @@ def register_datasets(app, store):
             from webapp.source_admission import lock_selection
             lock_selection(db, store)
             row = db.execute(select(jobs).where(jobs.c.id == identity).with_for_update()).mappings().first()
-            if not row:
+            if not row or row['state'] == 'deleted':
                 abort(404)
-            if action == 'configure':
+            if action == 'delete':
+                from webapp.datasets.control import delete_job
+                administrator('仅管理员可以删除 Hugging Face 任务。')
+                finished = delete_job(db, store, row, data.get('confirmation'))
+                return jsonify(ok=True, cleanup_pending=not finished), 200 if finished else 202
+            elif action == 'configure':
                 administrator()
                 validate_task_settings(data)
                 change = dict(name=field({**row, **data}, 'name', 100, required=True))

@@ -929,6 +929,28 @@ class DiskBudget:
         store.progress_cache.discard([task['id']])
         return True
 
+    def cleanup_dataset(self, task):
+        with self.connect(write=False) as db:
+            rows = db.execute('SELECT * FROM leases WHERE task=?', (task,)).fetchall()
+        complete = True
+        for row in rows:
+            lock = self.directory / 'disk-locks' / (row['id'] + '.lock')
+            with file_lock(lock) as owned:
+                if not owned or alive(json.loads(row['owner'])) or any(map(alive, json.loads(row['children']))):
+                    complete = False
+                    continue
+                path = self._safe(row['path'])
+                if path.exists():
+                    shutil.rmtree(path)
+                with self.connect() as db:
+                    db.execute('DELETE FROM leases WHERE id=? AND task=?', (row['id'], task))
+                    db.execute('DELETE FROM state WHERE key IN (?,?,?)', tuple(
+                        prefix + row['id'] for prefix in ('completion:', 'refinement:', 'scratch:')))
+        if complete:
+            with self.connect() as db:
+                db.execute('DELETE FROM requirements WHERE task=?', (task,))
+        return complete
+
     def cleanup(self, store=None, *, grace=300):
         """Only delete owned, unlocked directories after verifying all owners."""
         removed, freed, failed, pending = 0, 0, 0, 0

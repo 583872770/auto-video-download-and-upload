@@ -105,7 +105,7 @@ class AccountWorkspaceTests(unittest.TestCase):
         self.assertEqual(pooled['summary']['all'], pooled['total'])
 
     def test_manual_pause_can_also_have_a_live_cooldown(self):
-        item = AccountLibrary.account_item({'instance_id': 'fixture'}, [{
+        item = AccountLibrary.account_item({'instance_id': 'fixture', 'disabled_at': None}, [{
             'auth': {'state': 'verification_required'}, 'download_state': 'manual',
             'session': {'cooldown_until': 9999999999}}], {})
         self.assertEqual(item['download_state'], 'manual')

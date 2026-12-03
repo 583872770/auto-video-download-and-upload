@@ -254,7 +254,13 @@ onMounted(() => op.run(read));
             }}<span v-if="item.instance_id"> · {{ item.online ? '在线' : '离线' }}</span>
           </p>
         </div>
-        <span class="account-status" :class="{ success: item.auth_state === 'valid' }">
+        <span
+          class="account-status"
+          :class="{
+            success: item.auth_state === 'valid',
+            disabled: item.auth_state === 'disabled',
+          }"
+        >
           <i></i>{{ authLabels[item.auth_state] || item.auth_state }}
         </span>
       </header>
@@ -359,6 +365,7 @@ onMounted(() => op.run(read));
           <div>
             <h3>登录凭据</h3>
             <p>重新登录成功后替换当前 Cookie，保留账号池与冷却状态。</p>
+            <p v-if="item?.disabled_at">Google 停用确认时间 {{ at(item.disabled_at) }}</p>
           </div>
           <button
             v-if="admin && item"
@@ -615,6 +622,10 @@ onMounted(() => op.run(read));
 .account-status.success {
   background: #ecf8f1;
   color: #198252;
+}
+.account-status.disabled {
+  background: #fff1f1;
+  color: #be5151;
 }
 .account-status i {
   width: 5px;

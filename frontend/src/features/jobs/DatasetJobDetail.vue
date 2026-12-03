@@ -7,6 +7,7 @@ import { bootstrap } from '../../bootstrap';
 import { usePolling } from '../../composables/polling';
 import { useResource } from '../../composables/resource';
 import TaskDetailLayout from './TaskDetailLayout.vue';
+import TaskConfirmation from './TaskConfirmation.vue';
 import { jobEndpoint, type CustomerTask } from './contracts';
 import DatasetJobForm from './DatasetJobForm.vue';
 import {
@@ -28,6 +29,7 @@ interface DatasetFile {
 const route = useRoute();
 const props = defineProps<{ initialJob: CustomerTask }>();
 const router = useRouter();
+const deleting = ref(false);
 const admin = !bootstrap().role || bootstrap().role === 'admin';
 const endpoint = computed(() => datasetEndpoint + '/' + route.params.id);
 const detail = useResource<DatasetJob>();
@@ -215,7 +217,15 @@ const rate = computed(() => {
       <section v-if="tab === 'settings'" class="card">
         <h2>任务信息与保存设置</h2>
         <DatasetJobForm :job="job" @saved="saved" />
+        <button class="danger" @click="deleting = true">删除任务</button>
       </section>
+      <TaskConfirmation
+        v-if="deleting"
+        :job="job"
+        action="delete"
+        @close="deleting = false"
+        @completed="router.push({ name: 'jobs' })"
+      />
     </template>
   </TaskDetailLayout>
 </template>

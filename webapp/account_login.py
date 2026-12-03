@@ -55,8 +55,11 @@ def install(store, base, config, data, account, account_name):
     return 'YouTube 登录成功，已保存此账号唯一的 Cookie；重新登录会替换旧凭据，账号池选择和冷却保留。'
 
 
-def status_for(status, identity):
-    if (status.get('account') or {}).get('account_id') == identity:
+def status_for(status, identity, *, email=None):
+    account = status.get('account') or {}
+    stale_disabled = (status['state'] == 'disabled' and email is not None
+                      and account.get('email', '').lower() != email.lower())
+    if account.get('account_id') == identity and not stale_disabled:
         return {**status, 'can_cancel': status['active'] and status['state'] not in ('committing', 'cancelling')}
     return {'state': 'busy' if status['active'] else 'idle', 'active': status['active'],
             'can_cancel': False, 'message': '该实例已有其他登录窗口，请完成或取消后再试。' if status['active'] else '尚未启动此账号的浏览器登录。'}

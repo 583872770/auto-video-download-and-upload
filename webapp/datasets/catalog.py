@@ -34,7 +34,7 @@ def catalog_rows(db, ids):
             assignments.c.task_type == 'huggingface', assignments.c.job_id.in_(ids)).distinct()):
         assigned.setdefault(job_id, set()).add(state)
     return [public(row, assigned.get(row['id'], set())) for row in
-            db.execute(display_jobs.where(jobs.c.id.in_(ids))).mappings()]
+            db.execute(display_jobs.where(jobs.c.id.in_(ids), jobs.c.state != 'deleted')).mappings()]
 
 
 def instance_rows(db, now):

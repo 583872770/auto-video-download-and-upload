@@ -24,7 +24,7 @@ def main():
     server = None
 
     async def browser(config, destination, *, cancelled, expected_email, **options):
-        from scripts.login_youtube import AutomaticLoginNeedsUser, LoginCancelled
+        from scripts.login_youtube import AutomaticLoginNeedsUser, GoogleAccountDisabled, LoginCancelled
         entered.set()
         while not release.is_set():
             if cancelled.is_set():
@@ -32,6 +32,8 @@ def main():
             await asyncio.sleep(.02)
         if expected_email.startswith('manual'):
             raise AutomaticLoginNeedsUser('需要在浏览器中完成短信验证，请单独登录此账号。')
+        if expected_email.startswith('backup'):
+            raise GoogleAccountDisabled('Google 已停用此账号。')
         destination.write_bytes(COOKIE.replace(b'account-library-fixture', expected_email.encode()))
         return {'account_name': expected_email}
 
@@ -74,11 +76,23 @@ def main():
             page.get_by_role('button', name='查看进度', exact=True).click()
             expect(popup.get_by_role('button', name='停止批量登录')).to_be_visible()
             release.set()
-            expect(popup.locator('.batch-success')).to_have_text('成功 2', timeout=12000)
+            expect(popup.locator('.batch-success')).to_have_text('成功 1', timeout=12000)
             expect(popup.locator('.batch-summary')).to_contain_text('需人工处理 1')
+            expect(popup.locator('.batch-summary')).to_contain_text('已封禁 1')
             expect(popup).to_contain_text('短信验证')
             popup.screenshot(path=str(output / 'batch-login-results.png'))
             popup.get_by_role('button', name='关闭', exact=True).click()
+            page.reload()
+            disabled = page.get_by_role('row', name='backup.demo@example.test', exact=False)
+            expect(disabled.locator('.account-auth-cell')).to_contain_text('已封禁')
+            page.get_by_label('按登录状态筛选').select_option('disabled')
+            expect(page.locator('.account-table tbody tr')).to_have_count(1)
+            disabled.get_by_role('button', name='backup.demo@example.test', exact=True).click()
+            detail = page.get_by_role('dialog', name='账号详情')
+            expect(detail.locator('.account-summary')).to_contain_text('已封禁')
+            detail.get_by_role('button', name='登录与凭据', exact=True).click()
+            expect(detail).to_contain_text('Google 停用确认时间')
+            detail.screenshot(path=str(output / 'disabled-account.png'))
             raw = '\n'.join(f'extra{i}@example.test----DemoPass!2026' for i in range(51))
             preview = fixture.preview(raw)
             result = fixture.client.post(PREFIX+'/import', headers=fixture.headers, json={'text': raw, 'token': preview['token']})

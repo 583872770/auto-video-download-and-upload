@@ -18,6 +18,12 @@ class CookieService:
             config, base = self.context.settings()
             return install(self.context.store, base, config, data, account, account_name)
 
+    def mark_browser_account_disabled(self, account):
+        from webapp.account_library import AccountLibrary
+        with self.context.media_lock, self.context.settings_lock:
+            config, base = self.context.settings()
+            AccountLibrary(self.context.store, base, config).mark_disabled(account)
+
     def require_login_idle(self):
         if self.context.app.extensions['youtube_login'].status()['active']:
             raise LoginBusy('请先完成或取消 YouTube 登录，再执行此操作。')

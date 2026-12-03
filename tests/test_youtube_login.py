@@ -46,6 +46,48 @@ class YoutubeCookieTests(unittest.TestCase):
 
 
 class YoutubeBrowserTests(unittest.IsolatedAsyncioTestCase):
+    async def test_disabled_page_requires_google_origin_exact_heading_and_matching_visible_email(self):
+        from scripts.login_youtube import account_disabled
+
+        page = MagicMock(url='https://accounts.google.com/signin/v2/disabled')
+        for origin, heading, displayed_email, visible, expected in (
+                ('https://accounts.google.com', 'Your account has been disabled', 'SAMPLE@example.com', True, True),
+                ('https://accounts.google.com', '您的帐号已停用', 'sample@example.com', True, True),
+                ('https://accounts.google.com.evil.test', 'Your account has been disabled', 'sample@example.com', True, False),
+                ('http://accounts.google.com', 'Your account has been disabled', 'sample@example.com', True, False),
+                ('https://accounts.google.com', 'Wrong password', 'sample@example.com', True, False),
+                ('https://accounts.google.com', 'Your account has been disabled', 'other@example.com', True, False),
+                ('https://accounts.google.com', 'Your account has been disabled', 'sample@example.com', False, False)):
+            with self.subTest(origin=origin, heading=heading, email=displayed_email, visible=visible):
+                page.url = origin + '/signin/v2/disabled'
+                page.get_by_role.side_effect = lambda role, name: MagicMock(first=MagicMock(
+                    is_visible=AsyncMock(return_value=role == 'heading' and bool(name.fullmatch(heading)))))
+                page.get_by_text.side_effect = lambda name: MagicMock(first=MagicMock(
+                    is_visible=AsyncMock(return_value=visible and bool(name.fullmatch(displayed_email)))))
+                self.assertEqual(await account_disabled(page, 'sample@example.com'), expected)
+
+    async def test_disabled_page_finishes_before_autofill_and_cookie_export(self):
+        from scripts.login_youtube import GoogleAccountDisabled, login
+
+        page = AsyncMock(url='https://accounts.google.com/signin/v2/disabled')
+        visible = MagicMock(first=MagicMock(is_visible=AsyncMock(return_value=True)))
+        page.get_by_role = MagicMock(return_value=visible)
+        page.get_by_text = MagicMock(return_value=visible)
+        context = AsyncMock()
+        context.new_page.return_value = page
+        session = AsyncMock()
+        session.__aenter__.return_value = context
+        with patch('scripts.login_youtube.async_playwright'), \
+                patch('scripts.login_youtube.browser_session', return_value=session), \
+                patch('scripts.login_youtube.GoogleSignIn.advance', new_callable=AsyncMock) as advance, \
+                patch('scripts.login_youtube.save_youtube_cookies') as save:
+            with self.assertRaises(GoogleAccountDisabled):
+                await login({}, Path('unused.txt'), expected_email='sample@example.com')
+            advance.assert_not_awaited()
+            context.cookies.assert_not_awaited()
+            save.assert_not_called()
+            session.__aexit__.assert_awaited_once()
+
     async def test_automatic_fields_submit_once_only_on_google_and_challenges_hand_off(self):
         from scripts.login_youtube import GoogleSignIn
         elements = {}

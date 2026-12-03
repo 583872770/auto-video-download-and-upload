@@ -69,7 +69,8 @@ SOURCES = {
                                                job_profiles.c.archived == int(lifecycle == 'archived')),
                          video_details, video_detail, video_receipts),
     'huggingface': TaskSource(dataset_jobs, dataset_job_profiles, dataset_job_profiles.c.job_id,
-                             dataset_job_profiles.c.customer, lambda lifecycle: lifecycle == 'active',
+                             dataset_job_profiles.c.customer,
+                             lambda lifecycle: and_(lifecycle == 'active', dataset_jobs.c.state != 'deleted'),
                              dataset_details, dataset_detail, dataset_receipts),
 }
 

@@ -6,6 +6,7 @@ from urllib.parse import quote, urlsplit
 import requests
 
 from webapp.datasets.io import HF, MIB, TransferError, object_key
+from webapp.datasets.cleanup import multipart
 
 
 PART = 8 * MIB
@@ -102,7 +103,7 @@ def verify_source(job, item, token, guard, *, received=None):
         list(pool.map(read_lane, range(min(RANGES_PER_OBJECT, count))))
 
 
-def transfer_oss(bucket, key, job, item, token, guard, headers, *, received=None):
+def transfer_oss(bucket, key, job, item, token, guard, headers, *, received=None, track=None):
     size = item['size']
     part_size = max(PART, (size + MAX_PARTS - 1) // MAX_PARTS)
     if part_size > MAX_PART:
@@ -119,16 +120,15 @@ def transfer_oss(bucket, key, job, item, token, guard, headers, *, received=None
         def read(offset, length):
             return bytes(read_range(url, item, offset, length, guard, get=source.get, received=received))
 
-        upload_oss_parts(bucket, key, size, part_size, read, guard, headers)
+        upload_oss_parts(bucket, key, size, part_size, read, guard, headers, track=track)
 
 
-def upload_oss_parts(bucket, key, size, part_size, read, guard, headers):
+def upload_oss_parts(bucket, key, size, part_size, read, guard, headers, *, track=None):
     from oss2.models import PartInfo
 
     guard()
     upload_id = bucket.init_multipart_upload(key, headers=headers).upload_id
-    complete = False
-    try:
+    with multipart(key, upload_id, lambda: bucket.abort_multipart_upload(key, upload_id), track):
         parts = []
         for number, offset in enumerate(range(0, size, part_size), start=1):
             guard()
@@ -142,17 +142,9 @@ def upload_oss_parts(bucket, key, size, part_size, read, guard, headers):
             del data
         guard()
         bucket.complete_multipart_upload(key, upload_id, parts, headers={'x-oss-forbid-overwrite': 'true'})
-        complete = True
-    finally:
-        if not complete:
-            try:
-                bucket.abort_multipart_upload(key, upload_id)
-            except Exception:
-                # 连接断开时由 OSS 的未完成分片生命周期规则兜底。
-                pass
 
 
-def transfer(client, job, item, token, guard, open_client, *, received=None):
+def transfer(client, job, item, token, guard, open_client, *, received=None, track=None):
     from tos.exceptions import TosClientError
     from tos.models2 import UploadedPart
 
@@ -203,20 +195,11 @@ def transfer(client, job, item, token, guard, open_client, *, received=None):
             raise
         return results
 
-    completed = False
-    try:
+    with multipart(key, upload.upload_id, lambda: client.abort_multipart_upload(bucket, key, upload.upload_id), track):
         # 每路复用源站与目标连接。每路只持有一个分片，上传慢时自然限制读取。
         with ThreadPoolExecutor(max_workers=RANGES_PER_OBJECT) as pool:
             parts = [part for lane in pool.map(upload_ranges, range(1, RANGES_PER_OBJECT + 1)) for part in lane]
         parts.sort(key=lambda item: item.part_number)
         guard()
         client.complete_multipart_upload(bucket, key, upload.upload_id, parts, forbid_overwrite=True)
-        completed = True
-    finally:
-        if not completed:
-            try:
-                client.abort_multipart_upload(bucket, key, upload.upload_id)
-            except Exception:
-                # 客户端被强制退出时，由 TOS 的未完成上传生命周期规则回收。
-                pass
 

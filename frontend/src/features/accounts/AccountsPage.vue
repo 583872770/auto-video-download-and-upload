@@ -59,6 +59,7 @@ const statusTabs = [
   ['all', '全部账号'],
   ['valid', '已验证登录'],
   ['needs_login', '未登录 / 失效'],
+  ['disabled', '已封禁'],
   ['cooldown', '冷却中'],
   ['attention', '需人工处理'],
   ['unchecked', '待确认登录'],
@@ -77,7 +78,8 @@ function cooldown(item: Account) {
   return `${Math.floor(seconds / 3600) ? Math.floor(seconds / 3600) + '时 ' : ''}${Math.floor((seconds % 3600) / 60)}分 ${String(seconds % 60).padStart(2, '0')}秒后检查恢复`;
 }
 function checkedAt(item: Account) {
-  const stamp = Math.max(0, ...item.cookies.map((cookie) => cookie.auth.checked_at || 0));
+  const stamp =
+    item.disabled_at || Math.max(0, ...item.cookies.map((cookie) => cookie.auth.checked_at || 0));
   return stamp
     ? new Date(stamp * 1000).toLocaleString('zh-CN', {
         month: '2-digit',
@@ -323,7 +325,9 @@ usePolling(
               {{ entry.value?.counts.succeeded || 0 }} · 失败
               {{ entry.value?.counts.failed || 0 }} · 需处理
               {{ entry.value?.counts.needs_attention || 0
-              }}<template v-if="entry.mode === 'check'">
+              }}<template v-if="entry.value?.counts.disabled">
+                · 已封禁 {{ entry.value.counts.disabled }}</template
+              ><template v-if="entry.mode === 'check'">
                 · 跳过 {{ entry.value?.counts.skipped || 0 }}</template
               ><template
                 v-if="(entry.value?.counts.cancelled || 0) + (entry.value?.counts.interrupted || 0)"

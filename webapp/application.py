@@ -153,7 +153,8 @@ def build_application(import_name, config_path=None, state_dir=None, *, start_wo
     preflight = DownloadPreflight(context)
     configuration = ConfigurationService(context, cookies)
     dashboard = DashboardService(context)
-    app.extensions['youtube_login'] = YouTubeLogin(context.store.directory, cookies.install_browser_cookie)
+    app.extensions['youtube_login'] = YouTubeLogin(context.store.directory, cookies.install_browser_cookie,
+                                                   cookies.mark_browser_account_disabled)
     app.extensions['start_account_browser_login'] = cookies.start_browser_login
 
     register_blueprints(app)

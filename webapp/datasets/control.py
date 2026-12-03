@@ -3,7 +3,8 @@ from werkzeug.exceptions import Conflict
 
 from webapp.database import download_instance_tasks as assignments, dataset_jobs as jobs, dataset_objects as objects
 from webapp.database import instances, settings
-from webapp.datasets.metrics import start_session
+from webapp.datasets.cleanup import enqueue, finish, session_rows
+from webapp.datasets.metrics import session_prefix, start_session
 from webapp.fleet import DOWNLOAD_ROLES, ONLINE_SECONDS, database_time
 from webapp.instance_tasks import assign, selection
 from webapp.source_admission import DATASET_ACTIVE_STATES, dataset_in_flight, require_dataset_idle, require_video_idle
@@ -16,6 +17,43 @@ def selected_dataset(db, instance, *, lock=False):
     if not identity:
         return None
     return db.execute(statement.with_for_update() if lock else statement).mappings().first()
+
+
+def delete_job(db, store, job, confirmation):
+    if confirmation != job['name']:
+        raise ValueError('请输入完整任务名称确认删除。')
+    identity = job['id']
+    selected = (assignments.c.job_id == identity) & (assignments.c.task_type == 'huggingface')
+    accepting = job['state'] in DATASET_ACTIVE_STATES and not job['paused'] and db.execute(
+        select(assignments.c.instance_id).where(selected, assignments.c.dataset_state == 'running').limit(1)
+    ).first()
+    running = (objects.c.job_id == identity) & (objects.c.state == 'running')
+    # 先锁执行中的文件租约，再判断是否过期，避免待删除任务的租约被迟到续租。
+    leases = db.execute(select(objects.c.lease_until).where(running).with_for_update()).scalars().all()
+    now = database_time(db, store.db.mysql)
+    scanning = job['scan_owner'] and job['scan_until'] > now
+    transferring = any(lease > now for lease in leases)
+    if accepting or scanning or transferring:
+        raise Conflict('请先在下载工作台或下载实例暂停此任务，等在途文件处理完毕后再删除。')
+    participants = {key.removeprefix(session_prefix(identity)) for key in
+                    db.execute(select(settings.c.key).where(session_rows(identity))).scalars()}
+    if job['storage_mode'] == 'local':
+        participants.update(db.execute(select(objects.c.instance_id).where(objects.c.job_id == identity,
+            objects.c.instance_id.is_not(None)).distinct()).scalars())
+    if job['scan_instance_id']:
+        participants.add(job['scan_instance_id'])
+    for instance in participants:
+        enqueue(db, identity, instance)
+    # 文件清单用于识别同名正式文件。仅在各实例完成回收后移除清单与任务凭据。
+    if leases:
+        db.execute(objects.update().where(running).values(state='queued', owner=None, lease_until=0, instance_id=None))
+    db.execute(jobs.update().where(jobs.c.id == identity).values(state='deleted', paused=1, busy=0,
+        scan_owner=None, scan_instance_id=None, scan_until=0))
+    if store.fleet:
+        stopped = select(assignments.c.instance_id).where(selected, assignments.c.dataset_state == 'stopping')
+        db.execute(instances.update().where(instances.c.id.in_(stopped)).values(stop_requested=0))
+    db.execute(assignments.delete().where(selected))
+    return finish(db, identity)
 
 
 def control(db, store, job, instance, action):

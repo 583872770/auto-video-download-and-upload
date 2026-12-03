@@ -25,7 +25,7 @@ class AccountBulkTests(unittest.TestCase):
         self.calls = []
 
         async def browser(config, output, *, on_status, cancelled, credentials, expected_email, **options):
-            from scripts.login_youtube import AutomaticLoginNeedsUser, LoginCancelled
+            from scripts.login_youtube import AutomaticLoginNeedsUser, GoogleAccountDisabled, LoginCancelled
             self.assertTrue(options.get('automatic_only'))
             self.calls.append(expected_email)
             self.entered.set()
@@ -36,6 +36,8 @@ class AccountBulkTests(unittest.TestCase):
                 await asyncio.sleep(.01)
             if expected_email.startswith('manual'):
                 raise AutomaticLoginNeedsUser('此账号需要短信验证。')
+            if expected_email.startswith('disabled'):
+                raise GoogleAccountDisabled('Google 已停用此账号。')
             output.write_bytes(fixtures.COOKIE)
             return {'account_name': expected_email}
 
@@ -99,6 +101,16 @@ class AccountBulkTests(unittest.TestCase):
         self.assertEqual([row['state'] for row in status['items']], ['failed', 'succeeded'])
         self.assertIn('变化', status['items'][0]['message'])
         self.assertEqual(self.calls, ['next@example.test'])
+
+    def test_single_account_batch_reports_disabled_as_a_finished_outcome(self):
+        identity = self.add('disabled@example.test', instance_id=self.scope)
+        self.assertEqual(self.start([identity]).status_code, 202)
+        status = self.finish()
+        self.assertEqual(status['finished'], 1)
+        self.assertEqual(status['counts']['disabled'], 1)
+        self.assertEqual(status['counts']['failed'], 0)
+        self.assertEqual(status['items'][0]['state'], 'disabled')
+        self.assertEqual(self.detail(identity)['auth_state'], 'disabled')
 
     def test_stop_cancels_only_owned_session_and_no_later_account_starts(self):
         self.release.clear()

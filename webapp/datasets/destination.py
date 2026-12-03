@@ -4,9 +4,11 @@ import errno
 import os
 import shutil
 import tempfile
+from functools import partial
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from webapp import task_storage
+from webapp.datasets.cleanup import track_upload, workspace_task
 from webapp.datasets.io import MIB, TransferError, download
 
 
@@ -41,7 +43,8 @@ def publish_local(store, settings, job, item, storage, token, guard, received=No
         validate_local(target, item)
         return
     # 使用实例共享的临时额度，同盘发布不复制内容。跨盘时在目标磁盘上完成副本后再发布。
-    with DiskBudget(store.directory, runtime).lease('downloads', reserve=max(MIB, item['size'])) as lease:
+    with DiskBudget(store.directory, runtime).lease(
+            'downloads', task=workspace_task(job['id']), reserve=max(MIB, item['size'])) as lease:
         lease.check_media_space(target.parent)
         guard()
         temporary = lease.path / 'payload'
@@ -92,6 +95,7 @@ def oss_existing(bucket, key, item):
 def publish_oss(bucket, key, job, item, token, guard, store, settings, storage, received=None):
     import oss2
     from webapp.datasets import stream
+    track = partial(track_upload, store, job)
 
     if len(key.encode('utf-8')) > 1023:
         raise TransferError('OSS 对象键超过 1023 字节，请缩短前缀。', retry=False)
@@ -102,11 +106,11 @@ def publish_oss(bucket, key, job, item, token, guard, store, settings, storage, 
         headers['Content-Type'] = item['content_type']
     try:
         try:
-            stream.transfer_oss(bucket, key, job, item, token, guard, headers, received=received)
+            stream.transfer_oss(bucket, key, job, item, token, guard, headers, received=received, track=track)
         except stream.RangeUnavailable:
             from webapp.disk_budget import DiskBudget
             budget = DiskBudget(store.directory, settings()[0])
-            with budget.lease('downloads', reserve=max(MIB, item['size'])) as lease:
+            with budget.lease('downloads', task=workspace_task(job['id']), reserve=max(MIB, item['size'])) as lease:
                 temporary = lease.path / 'payload'
                 guard()
                 download(job, item, token, temporary, received=received)
@@ -122,7 +126,7 @@ def publish_oss(bucket, key, job, item, token, guard, store, settings, storage, 
 
                         # 与内存路径共用禁止覆盖和终止分片逻辑，避免 SDK 续传默认行为覆盖同名对象。
                         part_size = max(storage['oss_part_size_mb'] * MIB, (size + 9999) // 10000)
-                        stream.upload_oss_parts(bucket, key, size, part_size, read, guard, headers)
+                        stream.upload_oss_parts(bucket, key, size, part_size, read, guard, headers, track=track)
     except oss2.exceptions.OssError:
         if not oss_existing(bucket, key, item):
             raise
@@ -142,6 +146,7 @@ def publish_to_tos(store, settings, job, item, storage, token, guard, received):
     from webapp.datasets import io, stream
     from webapp.datasets.transfer import LeaseLost, TransferStopped
     from webapp.disk_budget import DiskBudget, DiskPressure
+    track = partial(track_upload, store, job)
 
     def open_client():
         return io.tos_client(job, {'storage': storage})
@@ -151,11 +156,11 @@ def publish_to_tos(store, settings, job, item, storage, token, guard, received):
             return
         try:
             try:
-                stream.transfer(client, job, item, token, guard, open_client, received=received)
+                stream.transfer(client, job, item, token, guard, open_client, received=received, track=track)
             except stream.RangeUnavailable:
                 # 源站不支持安全分段时才使用受磁盘预算约束的 Xet 临时文件。
                 with DiskBudget(store.directory, settings()[0]).lease(
-                        'downloads', reserve=max(MIB, item['size'])) as lease:
+                        'downloads', task=workspace_task(job['id']), reserve=max(MIB, item['size'])) as lease:
                     path = lease.path / 'payload'
                     guard()
                     io.download(job, item, token, path, received=received)
@@ -164,7 +169,7 @@ def publish_to_tos(store, settings, job, item, storage, token, guard, received):
                         guard()
                         lease.check(item['size'])
 
-                    io.upload(client, job, item, path, check_upload)
+                    io.upload(client, job, item, path, check_upload, track=track)
         except (TransferError, DiskPressure, LeaseLost, TransferStopped):
             raise
         except Exception:

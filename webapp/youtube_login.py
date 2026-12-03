@@ -12,7 +12,7 @@ import uuid
 from playwright.async_api import Error as BrowserError
 from werkzeug.exceptions import Conflict, NotFound
 
-from scripts.login_youtube import login, LoginCancelled, AutomaticLoginNeedsUser
+from scripts.login_youtube import login, LoginCancelled, AutomaticLoginNeedsUser, GoogleAccountDisabled
 from web_worker import worker_lock
 from webapp.runtime.supervisor import now
 
@@ -53,12 +53,13 @@ def browser_failure_message(error, stage):
 
 
 class YouTubeLogin:
-    def __init__(self, directory, install):
+    def __init__(self, directory, install, mark_disabled):
         self.directory = Path(directory) / 'youtube-login'
         self.directory.mkdir(parents=True, exist_ok=True)
         self.path = self.directory / 'status.json'
         self.lock = threading.RLock()
         self.install = install
+        self.mark_disabled = mark_disabled
         self.thread = None
 
     def _read(self):
@@ -141,17 +142,25 @@ class YouTubeLogin:
                     options.update(credentials=credentials, expected_email=state['account']['email'])
                     if state['account'].get('automatic_only'):
                         options['automatic_only'] = True
-                result = asyncio.run(login(config, output, on_status=report, cancelled=Cancellation(), **options))
+                disabled = False
+                try:
+                    result = asyncio.run(login(config, output, on_status=report, cancelled=Cancellation(), **options))
+                except GoogleAccountDisabled:
+                    disabled = True
                 credentials = None
                 with self.lock:
                     if cancel_file.exists():
                         raise LoginCancelled('登录已取消，已有 Cookie 保持不变。')
                     state.update(state='committing', message='正在保存登录结果…')
                     self._write(state)
-                account_name = result.get('account_name') if isinstance(result, dict) else None
-                options = {'account': state['account']} if state.get('account') else {}
-                message = self.install(output.read_bytes(), account_name=account_name, **options)
-                state.update(state='succeeded', message=message or 'YouTube 登录成功，Cookie 已保存，后续下载将自动使用。')
+                if disabled:
+                    self.mark_disabled(state['account'])
+                    state.update(state='disabled', message='Google 已停用此账号，已在账号管理中标记为「已封禁」。')
+                else:
+                    account_name = result.get('account_name') if isinstance(result, dict) else None
+                    options = {'account': state['account']} if state.get('account') else {}
+                    message = self.install(output.read_bytes(), account_name=account_name, **options)
+                    state.update(state='succeeded', message=message or 'YouTube 登录成功，Cookie 已保存，后续下载将自动使用。')
         except LoginCancelled as error:
             state.update(state='cancelled', message=str(error))
         except AutomaticLoginNeedsUser as error:

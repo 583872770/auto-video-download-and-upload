@@ -41,6 +41,7 @@ const labels: Record<string, string> = {
   running: checking ? '检测中' : '登录中',
   succeeded: '成功',
   failed: '失败',
+  disabled: '已封禁',
   needs_attention: '需人工处理',
   skipped: '已跳过',
   cancelled: '已取消',
@@ -208,6 +209,8 @@ const nodeName = (identity?: string | null) =>
       <span class="batch-success"
         >成功 {{ status?.counts.succeeded || binding?.succeeded || 0 }}</span
       ><span class="batch-failed">失败 {{ status?.counts.failed || binding?.failed || 0 }}</span
+      ><span v-if="status?.counts.disabled" class="batch-failed"
+        >已封禁 {{ status.counts.disabled }}</span
       ><span v-if="status">需人工处理 {{ status.counts.needs_attention || 0 }}</span
       ><span v-if="status && checking">已跳过 {{ status.counts.skipped || 0 }}</span
       ><span v-if="status"
@@ -395,7 +398,8 @@ const nodeName = (identity?: string | null) =>
 .batch-state.succeeded {
   color: #168578;
 }
-.batch-state.failed {
+.batch-state.failed,
+.batch-state.disabled {
   color: #be5151;
 }
 .batch-state.needs_attention {

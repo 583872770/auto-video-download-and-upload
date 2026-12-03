@@ -123,7 +123,7 @@ class AccountLoginBatch:
                                 row.update(state='interrupted', message='服务已重启，请检查账号当前状态后重试。')
                         self._write(state)
             counts = {key: sum(row['state'] == key for row in state['items']) for key in
-                      ('succeeded', 'failed', 'needs_attention', 'skipped', 'cancelled', 'interrupted')}
+                      ('succeeded', 'failed', 'disabled', 'needs_attention', 'skipped', 'cancelled', 'interrupted')}
             return {**state, 'active': state['state'] in ACTIVE, 'total': len(state['items']),
                     'finished': sum(counts.values()), 'counts': counts}
 
@@ -202,7 +202,7 @@ class AccountLoginBatch:
                 raise ValueError('登录窗口已被替换，请检查此账号结果；未取消其他登录。')
             if not current.get('active'):
                 outcome = current.get('state')
-                self._update(state, row, state=outcome if outcome in {'succeeded', 'needs_attention', 'cancelled'} else 'failed',
+                self._update(state, row, state=outcome if outcome in {'succeeded', 'disabled', 'needs_attention', 'cancelled'} else 'failed',
                              message=current.get('message', '登录未完成。'))
                 return
             self._update(state, row, message=current.get('message', '正在登录。'), session_id=session)

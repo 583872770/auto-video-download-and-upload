@@ -12,7 +12,6 @@ import {
   jobStates,
   taskSources,
   type CustomerTask,
-  type Job,
   type Page,
 } from './contracts';
 import { outputLabels } from '../delivery/model';
@@ -25,8 +24,9 @@ type Task = CustomerTask;
 const props = defineProps<{ suspended: boolean }>();
 const { query, lifecycle, cursor, history } = storeToRefs(useJobList());
 const list = useResource<Page<Task>>();
-const deleting = ref<Job>();
+const deleting = ref<Task>();
 const editable = bootstrap().role !== 'viewer';
+const admin = !bootstrap().role || bootstrap().role === 'admin';
 
 function refresh(signal?: AbortSignal) {
   const params = new URLSearchParams({ q: query.value, lifecycle: lifecycle.value });
@@ -171,7 +171,7 @@ function bytesText(task: Task) {
                   >前往下载 ↗</RouterLink
                 >
                 <button
-                  v-if="task.task_type === 'youtube'"
+                  v-if="task.task_type === 'youtube' || admin"
                   class="danger"
                   data-action="delete"
                   :data-job-id="task.id"

@@ -32,8 +32,12 @@ class DownloadMeter:
             return sum(size for bucket, size in self.buckets if second - 4 <= bucket < second) / 4
 
 
+def session_prefix(job):
+    return f'dataset_session:{job}:'
+
+
 def session_key(job, instance):
-    return f'dataset_session:{job}:{instance}'
+    return session_prefix(job) + instance
 
 
 def read_session(db, job, instance):

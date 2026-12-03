@@ -22,6 +22,12 @@ const item = ref(props.item),
   automatic = ref(true),
   status = ref<Login>(),
   op = useOperation();
+const statusTitle = computed(() => {
+  if (status.value?.active) return '登录进行中';
+  if (status.value?.state === 'succeeded') return '登录成功';
+  if (item.value.disabled_at || status.value?.state === 'disabled') return '已封禁';
+  return '登录状态';
+});
 useLeaveGuard(() => ({ dirty: false, busy: op.busy.value }));
 async function refresh(signal?: AbortSignal) {
   const latest = (await api.request<{ item: Account }>(base + '/' + item.value.id, { signal }))
@@ -30,9 +36,11 @@ async function refresh(signal?: AbortSignal) {
     ? await api.request<Login>(base + '/' + latest.id + '/login', { signal })
     : { state: 'idle', message: '请选择实例后开始登录。', active: false, can_cancel: false };
   if (!signal?.aborted) {
+    const disabledChanged = latest.disabled_at !== item.value.disabled_at;
     item.value = latest;
     if (latest.instance_id) target.value = latest.instance_id;
     status.value = value;
+    if (disabledChanged) emit('changed');
   }
 }
 async function action(cancel: boolean) {
@@ -122,11 +130,12 @@ usePolling(
       </div>
     </div>
     <div class="login-status" role="status">
-      <span class="login-status-dot" :class="{ active: status?.active }"></span>
+      <span
+        class="login-status-dot"
+        :class="{ active: status?.active, disabled: statusTitle === '已封禁' }"
+      ></span>
       <div>
-        <strong>{{
-          status?.active ? '登录进行中' : status?.state === 'succeeded' ? '登录成功' : '登录状态'
-        }}</strong>
+        <strong>{{ statusTitle }}</strong>
         <p>{{ status?.message || '正在核对登录状态…' }}</p>
       </div>
     </div>
@@ -235,6 +244,9 @@ usePolling(
 .login-status-dot.active {
   background: #168578;
   box-shadow: 0 0 0 3px #16857815;
+}
+.login-status-dot.disabled {
+  background: #be5151;
 }
 .login-status strong {
   font-size: 12px;

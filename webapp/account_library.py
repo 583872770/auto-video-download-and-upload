@@ -135,6 +135,8 @@ class AccountLibrary:
             connected = db.execute(select(links.c.profile_id).where(links.c.account_id == identity).limit(1)).first()
             if connected and fields['normalized_email'] != row['normalized_email']:
                 raise Conflict('已有登录凭据的账号不能更换邮箱，请新增另一个账号。')
+            if fields['normalized_email'] != row['normalized_email']:
+                fields['disabled_at'] = None
             if connected:
                 self.owner(db, fields['normalized_email'], target, claim=True)
             if target != row['instance_id'] and connected:
@@ -159,6 +161,18 @@ class AccountLibrary:
 
     def associate(self, identity, data, actor):
         raise ValueError('不再支持独立 Cookie 关联，请从账号登录或在账号下更新 Cookie。')
+
+    def mark_disabled(self, account):
+        identity = account['account_id']
+        with self.transaction() as db:
+            row = self.get_row(db, identity, account['version'])
+            if (row['instance_id'] != self.local_id or row['instance_id'] != account['instance_id']
+                    or row['normalized_email'] != account['email'].lower()):
+                raise Conflict('登录期间账号邮箱或绑定实例已变化，请重新登录。')
+            stamp = time.time()
+            db.execute(accounts.update().where(accounts.c.id == identity).values(
+                disabled_at=int(stamp), version=row['version'] + 1, updated_at=stamp))
+            self.record(db, identity, account['actor'], 'browser_login_disabled')
 
     def save_cookie(self, identity, version, data, actor, *, target=None, expected_email=None,
                     action='cookie_replaced'):
@@ -217,8 +231,9 @@ class AccountLibrary:
                 db.execute(links.update().where(links.c.account_id == identity).values(
                     confirmed_by=actor, created_at=time.time()))
             db.execute(auth_table.delete().where(auth_table.c.instance_id == scope, auth_table.c.profile_id == profile))
+            fields = {'disabled_at': None} if expected_email else {}
             db.execute(accounts.update().where(accounts.c.id == identity).values(
-                version=row['version'] + 1, updated_at=time.time()))
+                version=row['version'] + 1, updated_at=time.time(), **fields))
             self.record(db, identity, actor, action)
         return profile
 
@@ -303,6 +318,8 @@ class AccountLibrary:
         states = {p['auth']['state'] for p in members}
         auth = ('unlinked' if not members else next((s for s in ('valid', 'verification_required', 'not_logged_in',
             'invalid', 'missing', 'network_error', 'rate_limited', 'unconfirmed', 'expired', 'checking', 'unchecked') if s in states), 'unchecked'))
+        if row['disabled_at'] is not None:
+            auth = 'disabled'
         downloads = {p['download_state'] for p in members}
         download = next((s for s in ('manual', 'cooldown', 'recovery', 'ready', 'unknown') if s in downloads), 'inactive')
         until = max(((p.get('session') or {}).get('cooldown_until', 0) for p in members), default=0)
@@ -327,7 +344,7 @@ class AccountLibrary:
         search = str(filters.get('q', '')).strip().lower()[:254]
         target = filters.get('instance', '')
         fields = (accounts.c.id, accounts.c.email, accounts.c.note, accounts.c.instance_id,
-            accounts.c.version, accounts.c.created_at, accounts.c.updated_at)
+            accounts.c.version, accounts.c.created_at, accounts.c.updated_at, accounts.c.disabled_at)
         with self.store.connect() as db:
             account_query = select(*fields)
             if target:
@@ -360,13 +377,14 @@ class AccountLibrary:
                 'needs_login': row['auth_state'] in {'unlinked', 'not_logged_in', 'invalid', 'missing'},
                 'cooldown': row['cooling'],
                 'attention': row['download_state'] == 'manual' or row['auth_state'] == 'verification_required',
+                'disabled': row['auth_state'] == 'disabled',
                 'unchecked': row['auth_state'] in {'unchecked', 'expired', 'unconfirmed', 'network_error', 'rate_limited', 'checking'},
             }.get(status, True)
         auth, download, linked, pooled = (filters.get(k, '') for k in ('auth', 'download', 'linked', 'pooled'))
         items = [r for r in items if (not auth or r['auth_state'] == auth)
                  and (pooled not in ('0', '1') or any(p['pooled'] for p in r['cookies']) == (pooled == '1'))]
         summary = {key: sum(matches(r, key) for r in items) for key in
-                   ('all', 'valid', 'needs_login', 'cooldown', 'attention', 'unchecked')}
+                   ('all', 'valid', 'needs_login', 'disabled', 'cooldown', 'attention', 'unchecked')}
         items = [r for r in items if matches(r, filters.get('status', 'all'))
             and (not download or r['download_state'] == download)
             and (linked != 'account' or r['kind'] == 'account')
@@ -400,7 +418,7 @@ class AccountLibrary:
         # batch snapshot of matching candidates, never per-account queries.
         sql_paged = not identity and not auth and not download
         fields = (accounts.c.id, accounts.c.email, accounts.c.note, accounts.c.instance_id,
-            accounts.c.version, accounts.c.created_at, accounts.c.updated_at)
+            accounts.c.version, accounts.c.created_at, accounts.c.updated_at, accounts.c.disabled_at)
         with self.store.connect() as db:
             query = select(*fields).order_by(accounts.c.created_at.desc(), accounts.c.id)
             if cookies:
