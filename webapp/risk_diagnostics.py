@@ -22,8 +22,8 @@ GUIDE = [
     entry('http_404', '上游限流与验证', 'HTTP 404 / 410：请求资源不存在或已失效', '可能是视频、媒体分片、临时链接或源站资源不存在，不能只看状态码就认定源视频被删除。', '临时链接可能需要重新解析；固定接口或内容缺失通常需要人工核对。', '查看发生阶段和请求服务，确认原视频仍可访问，再检查 yt-dlp 版本。'),
     entry('bot_check', '上游限流与验证', '登录或访问验证未通过', '登录检查被拒绝、页面跳转或下载器要求机器人验证，都会产生此类记录；请查看具体失败经过。', '用该实例的同一网络出口打开原视频，按页面提示完成登录或验证。', '重新检测登录，通过后再按实例当前状态恢复下载或重试任务。'),
     entry('auth_missing', '登录与视频权限', 'Cookie 缺失、无效或未登录', '使用 yt-dlp 的实例可能无法通过开始前登录检查；不代表源视频已删除。', '登录成功并重新检测后，恢复受影响实例。', '在对应实例上传有效 Cookie 或使用登录窗口。'),
-    entry('auth_unknown', '登录与视频权限', '登录状态未确认或验证已过期', '网络、TLS、页面变化或检测过期会使状态未知，不能直接判定 Cookie 失效。', '开始前或下次领取时重新检测；检测暂时不可用时会退避。', '检查下载出口和网络，在当前实例重新检测登录。'),
-    entry('auth_valid', '登录与视频权限', '最近一次登录检查通过（有有效期）', '只确认检查时该连接的登录状态；不保证所有视频都满足权限、地区和源站验证要求。', '结果到期后重新检测；Cookie 仍可能在后续会话中被轮换或拒绝。', '遇到具体视频失败时结合源站播放结果和错误判断，不把检测通过当作免限流保证。'),
+    entry('auth_unknown', '登录与视频权限', '登录状态未确认或登录 Cookie 已到期', '网络、TLS、页面变化或登录 Cookie 到期都需要重新检测，不能仅据此判断账号被停用。', '开始前或下次领取时重新检测；检测暂时不可用时会退避。', '检查下载出口和网络，在当前实例重新检测登录。'),
+    entry('auth_valid', '登录与视频权限', '最近一次登录检查通过', '只确认检查时该连接的登录状态；不保证所有视频都满足权限、地区和源站验证要求。', '登录 Cookie 到期时重新检测；Cookie 仍可能在后续会话中被轮换或拒绝。', '遇到具体视频失败时结合源站播放结果和错误判断，不把检测通过当作免限流保证。'),
     entry('cookie_rotation', '登录与视频权限', 'Cookie 被轮换或被 YouTube 拒绝', '导出后的浏览器会话仍可能轮换 Cookie；本系统检测通过也不能保证后续视频都可访问。', '需要新的有效会话；不能靠增加重试次数保证恢复。', '按上传页说明重新导出并上传 Cookie，用同一出口验证播放。'),
     entry('content_unavailable', '登录与视频权限', 'Video unavailable / 视频不可用', '可能为删除、私有、地区限制、登录验证或服务响应异常；这条通用错误不能确认永久下架。', '一般不作为瞬时错误自动重试；确认原因后可手动重试。', '在同一出口打开该视频，结合登录状态与源站具体提示判断。'),
     entry('content_permission', '登录与视频权限', '年龄、地区、私有、会员或付费权限', '当前账号和出口需要满足源站访问条件；不应将单个视频限制扩大为整个渠道故障。', '等待并发名额不会解除访问限制。', '核对视频权限、账号资格和源站提示；只处理有权访问的内容。'),
@@ -117,7 +117,7 @@ def read_auth(db, identities, *, standalone=False):
         try:
             value = json.loads(raw)
             if isinstance(value, dict):
-                result[keys[key]] = {k: value.get(k) for k in ('state', 'checked_at', 'expires_at')}
+                result[keys[key]] = {k: value.get(k) for k in ('state', 'checked_at', 'cookie_expires_at')}
                 # Keep only structured evidence; messages and connection metadata may contain secrets.
                 result[keys[key]].update({k: value[k] for k in
                     ('source', 'request_mode', 'verification_reason', 'http_status') if k in value})
@@ -191,7 +191,8 @@ def observed(config, diagnostic, auth, stamp, *, error=''):
         for code in classify(error):
             add(code, '依据：该实例记录的检查错误；具体原因仍需结合任务和源站验证。', 'warning')
     state = (auth or {}).get('state', 'unchecked')
-    expired = state == 'valid' and (auth.get('expires_at') or 0) <= stamp
+    expiry = auth.get('cookie_expires_at') if auth else None
+    expired = state == 'valid' and expiry is not None and expiry <= stamp
     if state in ('missing', 'invalid', 'not_logged_in'):
         add('auth_missing', '最近一次登录检查未通过；这是登录检查结果，不是对全部视频可用性的判断。', 'warning')
     elif state == 'verification_required':

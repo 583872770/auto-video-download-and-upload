@@ -49,6 +49,13 @@ class PlayerExtractionError(RuntimeError):
     retry_after = 60
 
 
+def cookie_rejection(message):
+    return any(phrase in message.lower() for phrase in (
+        'account cookies are no longer valid', 'account cookies have expired', 'account cookie has expired',
+        'youtube cookies have expired', 'youtube cookie has expired',
+    ))
+
+
 class DownloadFailure:
     """Retain yt-dlp's cause even when download() only returns a failure code."""
     def __init__(self):
@@ -59,7 +66,7 @@ class DownloadFailure:
 
     def warning(self, message):
         text = str(message).lower()
-        category = ('invalid_session' if 'account cookies are no longer valid' in text else
+        category = ('invalid_session' if cookie_rejection(text) else
                     'drm_only' if 'drm protected' in text and 'only images' in text else
                     'drm_formats_skipped' if 'drm protected' in text and 'skipped' in text else
                     'signature_challenge' if 'signature' in text or 'challenge' in text else 'other')

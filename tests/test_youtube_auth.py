@@ -146,11 +146,35 @@ class AuthContract:
             self.assertEqual(network.call_count, 4)
             with patch('webapp.youtube_auth.time.time', return_value=time.time() + 1801):
                 auth.require(config, self.root, proxy='http://127.0.0.1:18888', node='B')
-            self.assertEqual(network.call_count, 5)
+                self.assertEqual(auth.status()['state'], 'valid')
+            self.assertEqual(network.call_count, 4)
         public = self.client.get('/api/status').text
         self.assertNotIn('TEST_ONLY_COOKIE_SECRET', public)
         self.assertNotIn('UPDATED_FIXTURE', public)
 
+    def test_positive_check_expires_only_at_cookie_timestamp(self):
+        stamp = int(time.time())
+        expiry = stamp + 3600
+        config = self.cookie(COOKIE.replace(b'\t0\tSID', f'\t{expiry}\tSID'.encode()))
+        auth = YouTubeAuth(self.store)
+        with patch('webapp.youtube_auth.probe', return_value=('valid', 'Fixture verified')) as network:
+            self.assertEqual(auth.require(config, self.root)['cookie_expires_at'], expiry)
+            with patch('webapp.youtube_auth.time.time', return_value=stamp + 2400):
+                self.assertEqual(auth.require(config, self.root)['state'], 'valid')
+                network.assert_called_once()
+            with patch('webapp.youtube_auth.time.time', return_value=expiry):
+                self.assertEqual(auth.status()['state'], 'unchecked')
+                self.assertEqual(auth.check(config, self.root)['state'], 'invalid')
+                network.assert_called_once()
+
+    def test_manual_account_check_ignores_positive_cache(self):
+        config = self.cookie()
+        auth = YouTubeAuth(self.store)
+        with patch('webapp.youtube_auth.probe', side_effect=[('valid', 'Fixture verified'),
+                                                            ('not_logged_in', 'Fixture rejected')]) as network:
+            self.assertEqual(auth.check_profile('d'*32, config, self.root)['state'], 'valid')
+            self.assertEqual(auth.check_profile('d'*32, config, self.root, recover=True)['state'], 'not_logged_in')
+            self.assertEqual(network.call_count, 2)
 
 
 

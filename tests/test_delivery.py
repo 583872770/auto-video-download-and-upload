@@ -1462,11 +1462,15 @@ class DeliveryTests(unittest.TestCase):
         import yt_dlp
         from web_worker import execute
         from webapp.download_policy import failure_evidence
-        for message,kind in [('HTTP Error 403: Forbidden','access_denied'),('HTTP Error 429: Too Many Requests','request_rate_limit'),('Your account has been rate-limited','account_rate_limit')]:
+        for message,kind in [('HTTP Error 403: Forbidden','access_denied'),
+                             ('HTTP Error 429: Too Many Requests','request_rate_limit'),
+                             ('Your account has been rate-limited','account_rate_limit'),
+                             ('The YouTube account associated with this video has been terminated','content_restriction')]:
             job=self.create(['audio_only']);task=self.store.claim(self.store.owner)
             with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',side_effect=yt_dlp.utils.DownloadError(message)),patch('webapp.request_scheduler.RequestScheduler.outcome'):
                 with self.assertRaises(RuntimeError) as caught:self.run_task(task)
             self.assertEqual(failure_evidence(caught.exception).kind,kind)
+            self.assertIsNone(self.download_login_observation())
             self.store.finish(task['id'],error=message,worker_id=self.store.owner)
             from webapp.cookie_pool import CookiePool
             pool=CookiePool(self.store,self.store.runtime(),self.root,None)
@@ -1474,15 +1478,68 @@ class DeliveryTests(unittest.TestCase):
 
 
     def test_rejected_cookie_warning_stops_before_anonymous_fallback(self):
-        from types import SimpleNamespace
-        from webapp.delivery.executor import DeliveryDownloader
-        from webapp.downloads import DownloadFailure
         from webapp.youtube_auth import YouTubeAuthRequired
-        session=SimpleNamespace(failure=DownloadFailure(),progress=SimpleNamespace(state={}),config={'_cookie_pool_selected':'fixture'},store=self.store)
-        with patch('webapp.youtube_auth.YouTubeAuth.reject',return_value={'state':'invalid','message':'rejected'}) as reject:
-            with DeliveryDownloader(session, {'quiet':True}) as downloader:
-                with self.assertRaises(YouTubeAuthRequired):downloader.report_warning('The provided YouTube account cookies are no longer valid')
-            self.assertEqual(reject.call_args.kwargs['profile_id'],'fixture')
+        self.create(['audio_only'])
+        task = self.store.claim(self.store.owner)
+
+        def rejected(downloader, *args, **kwargs):
+            downloader.report_warning('The provided YouTube account cookies are no longer valid')
+            self.fail('Cookie rejection must stop the anonymous fallback')
+
+        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info', autospec=True, side_effect=rejected):
+            with self.assertRaises(YouTubeAuthRequired) as caught:
+                self.run_task(task)
+        self.assertEqual(caught.exception.result['state'], 'invalid')
+        self.assertEqual(self.download_login_observation()['state'], 'invalid')
+
+    def download_login_observation(self):
+        from webapp.database import youtube_profile_auth
+        with self.store.connect() as db:
+            value = db.execute(select(youtube_profile_auth.c.auth).where(
+                youtube_profile_auth.c.profile_id == self.profile)).scalar_one_or_none()
+        return json.loads(value) if value else None
+
+    def test_expired_cookie_reported_as_terminal_error_updates_profile(self):
+        import yt_dlp
+        self.create(['audio_only'])
+        task = self.store.claim(self.store.owner)
+        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',
+                   side_effect=yt_dlp.utils.DownloadError('Your YouTube account cookies have expired')):
+            with self.assertRaises(RuntimeError):
+                self.run_task(task)
+        self.assertEqual(self.download_login_observation()['state'], 'invalid')
+
+    def test_download_verification_does_not_mark_google_account_disabled(self):
+        import yt_dlp
+        from webapp.database import youtube_accounts
+        self.create(['audio_only'])
+        task = self.store.claim(self.store.owner)
+        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',
+                   side_effect=yt_dlp.utils.DownloadError('Sign in to confirm you’re not a bot')):
+            with self.assertRaises(RuntimeError):
+                self.run_task(task)
+        self.assertEqual(self.download_login_observation()['state'], 'verification_required')
+        with self.store.connect() as db:
+            self.assertTrue(all(value is None for value in db.execute(select(youtube_accounts.c.disabled_at)).scalars()))
+
+    def test_rejected_download_snapshot_cannot_change_replaced_cookie(self):
+        import yt_dlp
+        from webapp.database import cookie_profiles
+        self.create(['audio_only'])
+        task = self.store.claim(self.store.owner)
+
+        def replaced(*args, **kwargs):
+            with self.store.connect() as db:
+                content = db.execute(select(cookie_profiles.c.content).where(
+                    cookie_profiles.c.id == self.profile)).scalar_one()
+                db.execute(cookie_profiles.update().where(cookie_profiles.c.id == self.profile).values(
+                    content=content.replace('delivery_fixture', 'replaced_fixture')))
+            raise yt_dlp.utils.DownloadError('Your YouTube account cookies have expired')
+
+        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info', side_effect=replaced):
+            with self.assertRaises(RuntimeError):
+                self.run_task(task)
+        self.assertIsNone(self.download_login_observation())
 
     def test_tos_publishes_youtube_output_and_streams_registered_object(self):
         from pathlib import Path

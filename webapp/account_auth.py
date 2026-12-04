@@ -9,8 +9,8 @@ from webapp.account_library import context_key
 from webapp.database import cookie_profiles, youtube_profile_auth as table
 
 
-def publish_profile_auth(store, config, base, result, generation, observed_data):
-    if observed_data is None:
+def publish_profile_auth(store, config, base, result, generation, observed_fingerprint):
+    if observed_fingerprint is None:
         return
     from webapp.cookie_profiles import CookieProfiles
     identity = config.get('_cookie_pool_selected')
@@ -26,7 +26,7 @@ def publish_profile_auth(store, config, base, result, generation, observed_data)
         if content is None:
             return
         fingerprint = hashlib.sha256(content.encode()).hexdigest()
-        if fingerprint != hashlib.sha256(observed_data).hexdigest():
+        if fingerprint != observed_fingerprint:
             return  # A Cookie replacement during the request invalidates it.
         old = db.execute(select(table).where(table.c.instance_id == scope,
             table.c.profile_id == identity).with_for_update()).mappings().first()

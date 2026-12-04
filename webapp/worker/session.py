@@ -17,6 +17,7 @@ class DownloadSession:
     youtube: bool
     test_mode: bool
     oss_mode: bool
+    cookie_fingerprint: str | None = None
     output_files: dict = field(default_factory=dict)
     current_video: dict = field(default_factory=dict)
     failure: Any = None

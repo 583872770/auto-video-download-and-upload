@@ -17,6 +17,7 @@ from yt_dlp.networking.exceptions import IncompleteRead as YtdlpIncompleteRead
 from yt_dlp.networking.exceptions import CertificateVerifyError, TransportError
 
 from webapp.diagnostics import safe_text
+from webapp.downloads import cookie_rejection
 
 
 def retry_after(value, now=None):
@@ -94,6 +95,7 @@ def failure_evidence(error, *, phase=None, source=None, task_id=None, profile_id
             status, evidence = int(match[1]), 'http_message'
     result = next((getattr(c, 'result') for c in chain
                    if type(c).__name__ == 'YouTubeAuthRequired'), {})
+    rejected_cookie = result.get('reason') == 'cookie_rejected' or cookie_rejection(lower)
     if result or any(getattr(c, 'account_rate_limited', False) for c in chain):
         source = source or 'youtube'
     local_types = {'PipelineBusy', 'DownloadLeaseLost', 'DiskPressure', 'DiskCoordinationBusy',
@@ -132,7 +134,7 @@ def failure_evidence(error, *, phase=None, source=None, task_id=None, profile_id
         kind = 'account_rate_limit'
     elif status == 429:
         kind = 'request_rate_limit'
-    elif result and not transient:
+    elif (result and not transient) or rejected_cookie:
         kind = 'authentication_required'
         phase = phase or 'auth'
     elif any(getattr(c, 'player_extraction_failed', False) for c in chain) and status not in (401, 403):
@@ -143,7 +145,9 @@ def failure_evidence(error, *, phase=None, source=None, task_id=None, profile_id
             'video has been removed',
             'account associated with this video has been terminated')):
         kind = 'content_restriction'
-    elif 'confirm' in lower and 'bot' in lower or 'captcha' in lower:
+    elif ('confirm' in lower and 'bot' in lower or 'captcha' in lower or any(phrase in lower for phrase in (
+            'your youtube account has been suspended', 'your youtube account has been terminated',
+            'your youtube account has been disabled'))):
         kind = 'verification_required'
     elif status in (401, 403):
         kind = 'access_denied'
@@ -156,6 +160,8 @@ def failure_evidence(error, *, phase=None, source=None, task_id=None, profile_id
         kind = 'unknown'
     retryable = kind in ('request_rate_limit', 'transient_failure', 'extractor_failure') or kind == 'storage_failure' and transient
     reason = next((getattr(c, 'failure_reason') for c in chain if getattr(c, 'failure_reason', None)), None)
+    if kind == 'authentication_required' and rejected_cookie:
+        reason = 'cookie_rejected'
     if kind == 'content_restriction' and not reason:
         reason = ('private' if 'private video' in lower or 'this video is private' in lower else
                   'deleted' if 'video has been removed' in lower or 'video has been deleted' in lower else

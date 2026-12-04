@@ -1,4 +1,6 @@
 """Account protection is isolated from transport faults and channel outages."""
+import hashlib
+import json
 import time
 import subprocess
 import unittest
@@ -111,10 +113,21 @@ class AccountRecoveryPolicyTests(unittest.TestCase):
         probe.assert_not_called()
 
     def test_account_rejection_does_not_invalidate_other_login_caches(self):
+        from sqlalchemy import select
+        from webapp.database import youtube_profile_auth
         auth = YouTubeAuth(self.store)
-        auth._write('youtube_auth_latest', {'state': 'valid', 'message': 'other account', 'expires_at': time.time()+300})
+        auth._write('youtube_auth_latest', {'state': 'valid', 'message': 'other account', 'cookie_expires_at': None})
         auth._write('youtube_auth_generation', 'unchanged')
-        auth.reject('Login rejected', profile_id=self.ids[0])
+        identity, other = self.ids[:2]
+        fingerprint = hashlib.sha256(self.profiles.require(identity).read_bytes()).hexdigest()
+        with patch('webapp.youtube_auth.probe', return_value=('valid', 'cached login')):
+            auth.check_profile(other, self.config, self.base, force=True)
+        evidence = failure_evidence(RuntimeError('The provided YouTube account cookies are no longer valid'))
+        auth.record_download_rejection({**self.config, '_cookie_pool_selected': identity}, self.base, fingerprint, evidence)
+        with self.store.connect() as db:
+            states = {profile: json.loads(value)['state'] for profile, value in db.execute(
+                select(youtube_profile_auth.c.profile_id, youtube_profile_auth.c.auth))}
+        self.assertEqual(states, {identity: 'invalid', other: 'valid'})
         self.assertEqual(auth.status()['state'], 'valid')
         self.assertEqual(auth._read('youtube_auth_generation'), 'unchanged')
 

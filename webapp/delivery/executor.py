@@ -62,10 +62,9 @@ class DeliveryDownloader(ParallelYoutubeDL):
         session.failure.warning(message)
         session.progress.state['warning_counts'] = dict(session.failure.warnings)
         if session.failure.cookie_rejected:
-            from webapp.youtube_auth import YouTubeAuth, YouTubeAuthRequired
-            raise YouTubeAuthRequired(YouTubeAuth(session.store).reject(session.failure.message(),
-                node=session.config.get('_resolved_clash_node', ''),
-                profile_id=session.config.get('_cookie_pool_selected')))
+            from webapp.youtube_auth import YouTubeAuthRequired
+            raise YouTubeAuthRequired({'state': 'invalid', 'reason': 'cookie_rejected',
+                                       'message': session.failure.message()})
         return super().report_warning(message, *args, **kwargs)
 
     def report_error(self, message, *args, **kwargs):
@@ -329,7 +328,8 @@ def acquire(executor, addresses):
     progress.state.update(download_method='yt_dlp', output_types=spec['outputs'], delivery_version=session.config['_delivery_version'])
     session.meter.begin()
     try:
-        with download_cookie_session(options) as safe:
+        with download_cookie_session(options) as (safe, fingerprint):
+            session.cookie_fingerprint = fingerprint
             with DeliveryDownloader(session, safe) as downloader:
                 with session.scheduler.permit('resolve'):
                     progress.state.update(stage='extracting');progress.save(force=True)

@@ -23,6 +23,11 @@ AUTH_COOKIES = {'SID', 'HSID', 'SSID', 'APISID', 'SAPISID', 'LOGIN_INFO',
                 '__Secure-1PSID', '__Secure-3PSID', '__Secure-1PAPISID', '__Secure-3PAPISID'}
 
 
+def cookie_expired(result, stamp):
+    expiry = result.get('cookie_expires_at')
+    return expiry is not None and expiry <= stamp
+
+
 class YouTubeAuthRequired(RuntimeError):
     def __init__(self, result):
         self.result = result
@@ -174,12 +179,14 @@ class YouTubeAuth:
 
     def status(self):
         result = self._read('youtube_auth_latest', {'state': 'unchecked', 'message': '尚未检测 YouTube 登录状态。'})
-        if result['state'] == 'valid' and result.get('expires_at', 0) <= time.time():
-            return {**result, 'state': 'unchecked', 'message': '登录验证已到期，下次下载前将重新检测。'}
+        if result['state'] == 'valid' and cookie_expired(result, time.time()):
+            return {**result, 'state': 'unchecked', 'message': '登录 Cookie 已到期，下次下载前将重新检测。'}
         return result
 
     def check_profile(self, identity, config, base, *, recover=False, **options):
         from webapp.cookie_profiles import CookieProfiles
+        if recover:
+            options['force'] = True
         profiles = CookieProfiles(base, self.store)
         target = profiles.require(identity)
         profile = next((item for item in profiles.items() if item['id'] == identity), None)
@@ -190,8 +197,6 @@ class YouTubeAuth:
             pool = CookiePool(self.store, config, base, None, strict=False)
             canonical = pool.aliases.get(identity, identity)
             session = next((s for s in pool.status()['session_states'] if s['id'] == canonical), None)
-            if recover and session and session['state'] == 'manual':
-                options['force'] = True
         result = self.check({**config, 'youtube_cookie': str(target), '_cookie_pool_selected': identity}, base,
                             publish_latest=False, allow_manual=True, **options)
         from webapp.youtube_cookie_history import record as record_cookie_event
@@ -208,20 +213,7 @@ class YouTubeAuth:
             if pool.clear_account_after_check(identity, session.get('halt_incident_id'), result.get('checked_at', 0)):
                 result = {**result, 'account_resumed': True,
                           'message': result['message'] + ' 该账号已恢复调度，原有限流冷却和启动设置仍生效。'}
-        self._write('youtube_profile:' + identity, {'fingerprint': fingerprint, 'auth': result})
         return result
-
-    def profile_status(self, identity, base):
-        from webapp.cookie_profiles import CookieProfiles
-        saved = self._read('youtube_profile:' + identity)
-        if saved:
-            try:
-                data = CookieProfiles(base, self.store).require(identity).read_bytes()
-            except (OSError, ValueError):
-                return None
-            if hashlib.sha256(data).hexdigest() == saved['fingerprint']:
-                return saved['auth']
-        return None
 
     def check(self, config, base, *, proxy=None, node='', force=False, publish_latest=True, allow_manual=False):
         if config.get('youtube_cookie_pool'):
@@ -250,12 +242,12 @@ class YouTubeAuth:
                 raise error
         # Library checks must not overwrite the selected account's live status.
         generation = self._read('youtube_auth_generation', '')
-        observed_data = None
+        fingerprint = None
         def publish(result):
             if publish_latest:
                 self._write('youtube_auth_latest', result)
             from webapp.account_auth import publish_profile_auth
-            publish_profile_auth(self.store, config, base, result, generation, observed_data)
+            publish_profile_auth(self.store, config, base, result, generation, fingerprint)
 
         if proxy is None:
             proxy = '' if config.get('proxy_mode') == 'direct' else config.get('proxy', '')
@@ -273,7 +265,7 @@ class YouTubeAuth:
             path = resolve_path(base, config['youtube_cookie'])
             with path.open('rb') as stream:
                 data = stream.read(1024 * 1024 + 1)
-            observed_data = data
+            fingerprint = hashlib.sha256(data).hexdigest()
             cookies = parse_youtube_cookie_file(data)
         except OSError:
             publish(result)
@@ -299,7 +291,10 @@ class YouTubeAuth:
             with worker_lock(self.directory / (signature + '.lock')) as acquired:
                 if acquired:
                     cached = self._read(key)
-                    if not force and cached and cached.get('expires_at', 0) > time.time():
+                    stamp = time.time()
+                    if not force and cached and (
+                            cached['state'] == 'valid' and 'cookie_expires_at' in cached and not cookie_expired(cached, stamp)
+                            or cached['state'] != 'valid' and cached.get('retry_at', 0) > stamp):
                         publish(cached)
                         return cached
                     try:
@@ -313,9 +308,11 @@ class YouTubeAuth:
                         # A failed preflight must never become thousands of failed videos.
                         state, message = 'unconfirmed', '登录检测未完成，请检查网络和 Cookie 文件后重新检测。'
                     checked = time.time()
-                    expiry = min([checked + 1800, *[cookie['expires'] for cookie in auth if cookie['expires'] > 0]])
-                    result.update(state=state, message=message, checked_at=checked,
-                                  expires_at=expiry if state == 'valid' else checked + 15)
+                    result.update(state=state, message=message, checked_at=checked)
+                    if state == 'valid':
+                        result['cookie_expires_at'] = min((cookie['expires'] for cookie in auth if cookie['expires'] > 0), default=None)
+                    else:
+                        result['retry_at'] = checked + 15
                     self._write(key, result)
                     publish(result)
                     return result
@@ -350,11 +347,10 @@ class YouTubeAuth:
             raise self._limit_error(config, base, result)
         return result
 
-    def reject(self, message, *, node='', profile_id=None):
-        if not profile_id:
-            self.invalidate()
-        result = {'state': 'verification_required', 'message': message, 'checked_at': time.time(),
-                  'source': 'download', 'request_mode': 'authenticated', 'node': node}
-        if not profile_id:
-            self._write('youtube_auth_latest', result)
-        return result
+    def record_download_rejection(self, config, base, fingerprint, evidence):
+        from webapp.account_auth import publish_profile_auth
+        result = {'state': 'invalid' if evidence.reason == 'cookie_rejected' else 'verification_required',
+                  'message': evidence.message, 'checked_at': evidence.observed_at, 'source': 'download',
+                  'node': config.get('_resolved_clash_node', ''), 'http_status': evidence.http_status}
+        publish_profile_auth(self.store, config, base, result,
+                             self._read('youtube_auth_generation', ''), fingerprint)

@@ -295,7 +295,7 @@ class AccountLibrary:
                 matches = (hashlib.sha256(p['content'].encode()).hexdigest() == auth['fingerprint']
                     and context_key(config, generation) == auth['context'])
                 state = details.get('state', 'unchecked') if matches else 'unchecked'
-                if state == 'valid' and details.get('expires_at', 0) <= stamp:
+                if state == 'valid' and details.get('cookie_expires_at') is not None and details['cookie_expires_at'] <= stamp:
                     state = 'expired'
                 # Automatic proxy rotation has several worker exits. A past
                 # success cannot certify the currently selected exit.

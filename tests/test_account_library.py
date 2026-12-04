@@ -1,5 +1,6 @@
 """Account secrets, import fences, ownership and global state without probes."""
 import base64
+import hashlib
 import io
 import json
 import os
@@ -191,6 +192,10 @@ class AccountLibraryTests(unittest.TestCase):
             row=db.execute(select(youtube_profile_auth)).mappings().one()
             value=json.loads(row['auth']);value['expires_at']=time.time()-1
             db.execute(youtube_profile_auth.update().values(auth=json.dumps(value)))
+        self.assertEqual(self.detail(identity)['auth_state'],'valid')
+        with self.store.connect() as db:
+            value['cookie_expires_at']=time.time()-1
+            db.execute(youtube_profile_auth.update().values(auth=json.dumps(value)))
         self.assertEqual(self.detail(identity)['auth_state'],'expired')
         with self.store.connect() as db:
             db.execute(cookie_profiles.update().values(content=COOKIE.replace(b'fixture',b'new-cookie').decode()))
@@ -247,10 +252,10 @@ class AccountLibraryTests(unittest.TestCase):
         from Utils.config import load_config
         config,base = load_config(self.config)
         config = {**config, '_cookie_pool_selected':profile}
-        result = dict(state='valid', checked_at=time.time(), expires_at=time.time()+300)
+        result = dict(state='valid', checked_at=time.time(), cookie_expires_at=None)
         with self.store.connect() as db:
             db.execute(cookie_profiles.update().where(cookie_profiles.c.id==profile).values(content=COOKIE.replace(b'fixture',b'replaced').decode()))
-        publish_profile_auth(self.store,config,base,result,'',COOKIE)
+        publish_profile_auth(self.store,config,base,result,'',hashlib.sha256(COOKIE).hexdigest())
         with self.store.connect() as db:
             self.assertFalse(db.execute(select(youtube_profile_auth)).first())
 

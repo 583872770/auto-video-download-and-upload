@@ -90,6 +90,13 @@ def run_download(payload, report_progress=None, rotation_completed=None, store=N
                 raise pressure from error
             raise
         evidence = failure_evidence(error, phase=session.failure_phase, source='youtube')
+        if (session.cookie_fingerprint and evidence.source == 'youtube' and evidence.phase in ('resolve', 'transfer')
+                and (evidence.reason == 'cookie_rejected' or evidence.kind == 'verification_required')):
+            from sqlalchemy.exc import SQLAlchemyError
+            try:
+                YouTubeAuth(store).record_download_rejection(config, base, session.cookie_fingerprint, evidence)
+            except SQLAlchemyError as write_error:
+                event('download_auth_observation_failed', error_type=type(write_error).__name__)
         progress.state['last_failure'] = evidence.public()
         progress.save(force=True)
         scheduler.outcome(success=False, error=error, phase=session.failure_phase)

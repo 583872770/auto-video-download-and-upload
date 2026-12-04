@@ -1,5 +1,6 @@
 """Download only when explicitly invoked; importing this module is safe."""
 from contextlib import contextmanager
+import hashlib
 from pathlib import Path
 import shutil
 import sys
@@ -33,15 +34,16 @@ def output_template(config, base):
 def download_cookie_session(options):
     """Let yt-dlp update its cookie jar without overwriting the uploaded login."""
     if not options.get('cookiefile'):
-        yield options
+        yield options, None
         return
     temporary_root = options.get('_temporary_directory')
     if temporary_root:
         Path(temporary_root).mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='youtube-download-', dir=temporary_root) as directory:
         cookie = Path(directory) / 'cookies.txt'
-        shutil.copyfile(options['cookiefile'], cookie)
-        yield {**options, 'cookiefile': str(cookie)}
+        data = Path(options['cookiefile']).read_bytes()
+        cookie.write_bytes(data)
+        yield {**options, 'cookiefile': str(cookie)}, hashlib.sha256(data).hexdigest()
 
 
 def build_ydl_options(config, base):

@@ -92,7 +92,7 @@ export const authLabels: Record<string, string> = {
   unlinked: '尚未登录',
   unchecked: '待检测',
   valid: '最近验证通过',
-  expired: '检测已过期',
+  expired: '登录 Cookie 已过期',
   not_logged_in: '需要重新登录',
   invalid: 'Cookie 无效 / 过期',
   verification_required: '需要网页验证',

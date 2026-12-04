@@ -47,8 +47,9 @@ class RiskDiagnosticsTests(unittest.TestCase):
         stamp = time.time()
         config = {'download_methods': ['yt_dlp'], 'proxy_mode': 'direct'}
         for auth, expected in [(None, 'auth_unknown'), ({'state': 'network_error'}, 'auth_unknown'),
-                               ({'state': 'valid', 'expires_at': stamp-1}, 'auth_unknown'),
-                               ({'state': 'valid', 'expires_at': stamp+60}, 'auth_valid'),
+                               ({'state': 'valid', 'cookie_expires_at': stamp-1}, 'auth_unknown'),
+                               ({'state': 'valid', 'cookie_expires_at': stamp+60}, 'auth_valid'),
+                               ({'state': 'valid', 'cookie_expires_at': None}, 'auth_valid'),
                                ({'state': 'verification_required'}, 'bot_check'),
                                ({'state': 'invalid'}, 'auth_missing')]:
             values = observed(config, {}, auth, stamp)
@@ -110,9 +111,9 @@ class RiskDiagnosticsTests(unittest.TestCase):
                 key = 'i:' + hashlib.sha256(b'node').hexdigest()[:16] + ':youtube_auth_latest'
                 with store.connect() as db:
                     db.execute(settings.insert().values(key=key, value=json.dumps({'state':'valid',
-                        'checked_at':123, 'expires_at':456, 'message':'secret'})))
+                        'checked_at':123, 'cookie_expires_at':456, 'message':'secret'})))
                     result = read_auth(db, ['node', 'other'])
-                self.assertEqual(result, {'node':{'state':'valid','checked_at':123,'expires_at':456}})
+                self.assertEqual(result, {'node':{'state':'valid','checked_at':123,'cookie_expires_at':456}})
             finally:
                 store.db.engine.dispose()
 
@@ -134,7 +135,7 @@ class RiskDiagnosticsTests(unittest.TestCase):
                 self.assertIn('未记录', fact['evidence'])
                 self.assertNotIn('SECRET', json.dumps({'auth': auth, 'facts': facts}))
                 # A later successful check replaces the historical warning.
-                auth.update(state='valid', expires_at=time.time()+300)
+                auth.update(state='valid', cookie_expires_at=time.time()+300)
                 facts = observed({'download_methods': ['yt_dlp']}, {}, auth, time.time())
                 self.assertNotIn('bot_check', [f['code'] for f in facts])
                 self.assertIn('auth_valid', [f['code'] for f in facts])
