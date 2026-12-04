@@ -12,6 +12,7 @@ from tests.test_account_library import AccountLibraryTests, COOKIE
 from webapp.account_library import AccountLibrary
 from webapp.account_routes import PREFIX
 from webapp.browser import browser_options
+from webapp.database import youtube_accounts
 
 
 def main():
@@ -61,24 +62,37 @@ def main():
             page.goto(base + '/accounts')
             tabs = page.locator('.account-status-tabs')
             expect(tabs.get_by_role('button', name='全部账号')).to_contain_text('5')
-            expect(tabs.get_by_role('button', name='已验证登录')).to_contain_text('2')
+            expect(tabs.get_by_role('button', name='需要处理')).to_contain_text('2')
             expect(tabs.get_by_role('button', name='冷却中')).to_contain_text('1')
             expect(page.locator('.account-table tbody tr')).to_have_count(5)
             expect(page.get_by_label('当前实例', exact=True)).to_have_count(0)
             page.screenshot(path=str(output / 'accounts-desktop.png'), full_page=True)
+            expect(page.locator('.account-bulk-toolbar')).to_have_count(0)
+            page.get_by_text('更多筛选', exact=True).click()
             login_status = page.get_by_label('按登录状态筛选')
             login_status.select_option('valid')
             expect(page.locator('.account-table tbody tr')).to_have_count(2)
-            expect(tabs.get_by_role('button', name='全部账号')).to_contain_text('2')
+            expect(tabs.get_by_role('button', name='全部账号')).to_contain_text('5')
             tabs.get_by_role('button', name='冷却中').click()
-            expect(login_status).to_have_value('valid')
+            expect(login_status).to_have_value('')
             expect(page.locator('.account-table tbody tr')).to_have_count(1)
             expect(page.locator('.account-table')).to_contain_text('cooling@example.test')
+            expect(page.locator('.account-row-login')).to_have_count(0)
             timer = page.locator('.cooldown-timer')
             expect(timer).to_contain_text('秒后检查恢复')
             before = timer.inner_text()
             page.wait_for_function('(before) => document.querySelector(".cooldown-timer")?.textContent !== before', arg=before)
             page.screenshot(path=str(output / 'accounts-cooldown.png'), full_page=True)
+            tabs.get_by_role('button', name='需要处理').click()
+            expect(page.locator('.account-table tbody tr')).to_have_count(2)
+            page.get_by_role('button', name='处理验证', exact=True).click()
+            detail = page.get_by_role('dialog', name='账号详情')
+            expect(detail.get_by_role('button', name='登录与凭据')).to_have_attribute('aria-pressed', 'true')
+            detail.get_by_role('button', name='关闭对话框', exact=True).click()
+            page.get_by_role('button', name='登录', exact=True).click()
+            login = page.get_by_role('dialog', name='登录账号')
+            expect(login).to_contain_text('new.account@example.test')
+            login.get_by_role('button', name='返回清单').click()
             tabs.get_by_role('button', name='全部账号').click()
             login_status.select_option('unlinked')
             page.get_by_label('按绑定实例筛选').select_option('unbound')
@@ -87,6 +101,8 @@ def main():
             expect(tabs.get_by_role('button', name='全部账号')).to_contain_text('1')
             page.get_by_label('按绑定实例筛选').select_option('')
             login_status.select_option('')
+            page.get_by_role('button', name='检测登录', exact=True).click()
+            expect(page.locator('.account-list')).to_contain_text('backup@example.test：登录检测通过')
             for name in ('studio@example.test', 'new.account@example.test'):
                 page.get_by_label('选择账号 ' + name, exact=True).check()
             page.get_by_role('button', name='批量检测登录', exact=True).click()
@@ -98,13 +114,26 @@ def main():
             popup.get_by_role('button', name='关闭', exact=True).click()
             for name in ('studio@example.test', 'cooling@example.test'):
                 page.get_by_label('选择账号 ' + name, exact=True).check()
+            tabs.get_by_role('button', name='冷却中').click()
+            expect(page.locator('.account-bulk-toolbar')).to_contain_text('其中 1 个不在当前页')
             page.get_by_role('button', name='加入下载', exact=True).click()
             joining = page.get_by_role('dialog', name='加入下载', exact=True)
+            expect(joining.get_by_label('待确认账号清单')).to_contain_text('studio@example.test')
+            expect(joining.get_by_label('待确认账号清单')).to_contain_text('cooling@example.test')
             joining.get_by_role('button', name='确认加入', exact=True).click()
             expect(joining).to_contain_text('现有 2 个池内账号')
             joining.get_by_role('button', name='关闭', exact=True).click()
             config = fixture.client.get('/api/config').json['config']
             assert set(config['youtube_cookie_pool']) == {profiles['studio'], profiles['cooling']}
+            tabs.get_by_role('button', name='全部账号').click()
+            with fixture.store.connect() as db:
+                db.execute(youtube_accounts.update().where(youtube_accounts.c.id == ids['cooling'])
+                           .values(disabled_at=int(time.time())))
+            page.get_by_role('button', name='刷新账号', exact=True).click()
+            disabled = page.get_by_role('row', name='cooling@example.test', exact=False)
+            expect(disabled.locator('.account-auth-cell')).to_contain_text('已封禁')
+            expect(disabled.locator('.account-download-cell')).to_contain_text('封禁暂停领取')
+            expect(disabled.locator('.account-participation-cell')).to_contain_text('已加入账号池')
             for name in ('studio@example.test', 'cooling@example.test'):
                 page.get_by_label('选择账号 ' + name, exact=True).check()
             page.get_by_role('button', name='移出下载', exact=True).click()

@@ -160,6 +160,24 @@ class AccountRecoveryPolicyTests(unittest.TestCase):
                     store=self.store, task_id=pool.router.task_id)
         self.assertNotEqual(work.call_args.args[1]['config']['_cookie_pool_selected'], self.ids[0])
 
+    def test_worker_waits_instead_of_failing_or_switching_a_disabled_fixed_account(self):
+        from sqlalchemy import select
+        from web_worker import execute
+        from webapp.database import youtube_accounts, youtube_account_cookies
+        pool = self.pool()
+        profile = self.ids[0]
+        with self.store.connect() as db:
+            account = db.execute(select(youtube_account_cookies.c.account_id).where(
+                youtube_account_cookies.c.profile_id == profile)).scalar_one()
+            db.execute(youtube_accounts.update().where(youtube_accounts.c.id == account).values(disabled_at=1))
+        with patch('web_worker._execute') as work, self.assertRaises(PipelineBusy) as waiting:
+            execute('download', {'base': str(self.base), 'config': {**self.config, 'path': 'videos', 'min_free_gb': 0},
+                                'urls': ['https://youtu.be/00000000001'], '_retry_cookie_profile_id': profile,
+                                '_retry_cookie_instance_id': pool.router.instance},
+                    store=self.store, task_id=pool.router.task_id)
+        self.assertEqual(waiting.exception.wait_code, 'account_review')
+        work.assert_not_called()
+
     def test_worker_keeps_auth_failure_on_original_account_and_runs_healthy_job(self):
         from web_worker import drain
         self.store.set_runtime({**self.config, 'min_free_gb': 0})

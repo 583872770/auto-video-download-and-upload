@@ -98,7 +98,9 @@ def cookie_allocation(config, identity, pool, allocation, context, stamp, curren
             # Lease expiry bounds stale hints; it is not an estimated duration.
             add('dispatch_preparing', '本机正在为已领取的视频分配账号')
         if known:
-            if sample.get('state') == 'unavailable':
+            if sample.get('state') == 'disabled':
+                add('account_halted', '该账号已封禁，不领取新任务；请在账号管理中复核')
+            elif sample.get('state') == 'unavailable':
                 add('unavailable', 'Cookie 文件缺失或无效，请到账号管理中检查')
             elif shared:
                 add('shared', '与其他 Cookie 共用账号额度，重复导出不会增加并发')

@@ -158,6 +158,12 @@ class ConcurrencyDiagnosticsTests(unittest.TestCase):
         self.assertEqual(cards['a']['reasons'][0]['code'], 'account_busy')
         self.assertIn('removed', {r['code'] for r in cards['removed']['reasons']})
 
+    def test_disabled_account_is_not_described_as_idle_or_invalid_cookie(self):
+        card = self.cookie_cards([{'id': 'a', 'state': 'disabled'}])['a']
+        self.assertEqual(card['state'], 'disabled')
+        self.assertEqual([r['code'] for r in card['reasons']], ['account_halted'])
+        self.assertIn('封禁', card['reasons'][0]['label'])
+
     def test_account_rest_is_distinct_from_start_spacing_and_expires(self):
         profiles = [{'id': 'a', 'state': 'ready', 'active': 0, 'limit': 1,
                      'rest_until': self.stamp + 30, 'next_start_at': self.stamp + 60}]

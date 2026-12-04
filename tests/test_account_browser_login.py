@@ -10,6 +10,7 @@ from sqlalchemy import select
 from scripts.login_youtube import GoogleAccountDisabled
 from tests import test_account_library as library_tests, test_account_library_fleet as fleet_tests
 from webapp.account_routes import PREFIX
+from webapp.cookie_profiles import CookieProfiles
 from webapp.database import cookie_profiles, youtube_account_cookies, youtube_account_owners
 
 
@@ -151,6 +152,9 @@ class AccountBrowserLoginTests(unittest.TestCase):
         self.assertEqual(self.start(identity).status_code, 202)
         self.assertEqual(self.finish(identity)['state'], 'succeeded')
         before = self.detail(identity)
+        _, base = self.app.extensions['settings_func']()
+        profiles = CookieProfiles(base, self.store)
+        profile_id = before['cookies'][0]['id']
         self.fixture.disabled = True
         self.assertEqual(self.start(identity).status_code, 202)
         state = self.finish(identity)
@@ -161,6 +165,7 @@ class AccountBrowserLoginTests(unittest.TestCase):
         self.assertEqual(disabled['auth_state'], 'disabled')
         self.assertGreater(disabled['disabled_at'], 0)
         self.assertEqual(disabled['cookies'], before['cookies'])
+        self.assertEqual(profiles.pool_members([profile_id])[0], [])
         overview = self.client.get(PREFIX + '/overview?status=disabled').json
         self.assertEqual(overview['summary']['disabled'], 1)
         self.assertEqual([row['id'] for row in overview['items']], [identity])
@@ -168,6 +173,7 @@ class AccountBrowserLoginTests(unittest.TestCase):
         self.assertEqual(self.start(identity).status_code, 202)
         self.assertEqual(self.finish(identity)['state'], 'succeeded')
         self.assertIsNone(self.detail(identity)['disabled_at'])
+        self.assertEqual([item['id'] for item in profiles.pool_members([profile_id])[0]], [profile_id])
         self.assertEqual(self.client.get(PREFIX + '/overview?auth=disabled').json['total'], 0)
 
     def test_disabled_result_is_fenced_and_mark_does_not_follow_a_changed_email(self):

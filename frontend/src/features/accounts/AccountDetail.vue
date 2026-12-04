@@ -20,13 +20,19 @@ import {
   type CookieEvent,
   type Node,
 } from './contracts';
-const props = defineProps<{ id?: string; nodes: Node[]; admin: boolean; blocked?: boolean }>(),
+const props = defineProps<{
+    id?: string;
+    nodes: Node[];
+    admin: boolean;
+    blocked?: boolean;
+    initialTab?: 'profile' | 'cookies';
+  }>(),
   emit = defineEmits<{ close: []; saved: []; pacing: [instance: string] }>();
 const op = useOperation(),
   item = ref<Account>(),
   loaded = ref(false),
   baseline = ref(''),
-  tab = ref('profile'),
+  tab = ref<string>(props.initialTab || 'profile'),
   login = ref(false),
   upload = ref<File>(),
   confirmed = ref(false),
@@ -366,6 +372,16 @@ onMounted(() => op.run(read));
             <h3>登录凭据</h3>
             <p>重新登录成功后替换当前 Cookie，保留账号池与冷却状态。</p>
             <p v-if="item?.disabled_at">Google 停用确认时间 {{ at(item.disabled_at) }}</p>
+            <p v-if="item?.disabled_at">
+              封禁期间不会领取新任务。同一邮箱在浏览器重新登录成功后解除封禁标记，原有冷却仍生效。
+            </p>
+            <p
+              v-else-if="
+                item?.auth_state === 'verification_required' || item?.download_state === 'manual'
+              "
+            >
+              请在浏览器完成所需验证，再执行「检测登录」。新的成功检测才能解除人工暂停。
+            </p>
           </div>
           <button
             v-if="admin && item"
@@ -386,7 +402,13 @@ onMounted(() => op.run(read));
           <dl class="account-facts">
             <div>
               <dt>下载状态</dt>
-              <dd>{{ downloadLabels[cookie.download_state] || cookie.download_state }}</dd>
+              <dd>
+                {{
+                  item?.disabled_at && cookie.pooled
+                    ? downloadLabels.disabled
+                    : downloadLabels[cookie.download_state] || cookie.download_state
+                }}
+              </dd>
             </div>
             <div>
               <dt>账号池</dt>

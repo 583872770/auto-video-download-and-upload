@@ -322,13 +322,15 @@ class AccountLibrary:
             auth = 'disabled'
         downloads = {p['download_state'] for p in members}
         download = next((s for s in ('manual', 'cooldown', 'recovery', 'ready', 'unknown') if s in downloads), 'inactive')
+        if auth == 'disabled' and any(p['pooled'] for p in members):
+            download = 'disabled'
         until = max(((p.get('session') or {}).get('cooldown_until', 0) for p in members), default=0)
         node = nodes.get(row['instance_id'], {})
         return {**row, 'kind':'account', 'instance_name':node.get('name', row['instance_id']),
             'online':bool(node.get('online')), 'cookies':members, 'cookie_count':len(members),
             'valid_count':sum(p['auth']['state']=='valid' for p in members),
             'auth_state':auth, 'download_state':download, 'cooldown_until':until,
-            'cooling': download == 'cooldown' or until > time.time()}
+            'cooling': auth != 'disabled' and (download == 'cooldown' or until > time.time())}
 
     def overview(self, filters):
         """One row per imported/created account; credentials are subordinate.
@@ -374,18 +376,19 @@ class AccountLibrary:
             return {
                 'all': True,
                 'valid': row['auth_state'] == 'valid',
-                'needs_login': row['auth_state'] in {'unlinked', 'not_logged_in', 'invalid', 'missing'},
+                'needs_login': row['auth_state'] in {'unlinked', 'not_logged_in', 'invalid', 'missing', 'expired'},
                 'cooldown': row['cooling'],
-                'attention': row['download_state'] == 'manual' or row['auth_state'] == 'verification_required',
+                'attention': row['download_state'] == 'manual' or row['auth_state'] in {
+                    'disabled', 'unlinked', 'not_logged_in', 'invalid', 'missing', 'expired', 'verification_required'},
                 'disabled': row['auth_state'] == 'disabled',
-                'unchecked': row['auth_state'] in {'unchecked', 'expired', 'unconfirmed', 'network_error', 'rate_limited', 'checking'},
+                'unchecked': row['auth_state'] in {'unchecked', 'unconfirmed', 'network_error', 'rate_limited', 'checking'},
             }.get(status, True)
         auth, download, linked, pooled = (filters.get(k, '') for k in ('auth', 'download', 'linked', 'pooled'))
-        items = [r for r in items if (not auth or r['auth_state'] == auth)
-                 and (pooled not in ('0', '1') or any(p['pooled'] for p in r['cookies']) == (pooled == '1'))]
         summary = {key: sum(matches(r, key) for r in items) for key in
                    ('all', 'valid', 'needs_login', 'disabled', 'cooldown', 'attention', 'unchecked')}
         items = [r for r in items if matches(r, filters.get('status', 'all'))
+            and (not auth or r['auth_state'] == auth)
+            and (pooled not in ('0', '1') or any(p['pooled'] for p in r['cookies']) == (pooled == '1'))
             and (not download or r['download_state'] == download)
             and (linked != 'account' or r['kind'] == 'account')
             and (linked != 'orphan' or r['kind'] == 'cookie')

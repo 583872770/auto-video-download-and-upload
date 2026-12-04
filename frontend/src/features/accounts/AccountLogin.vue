@@ -6,7 +6,7 @@ import { useOperation } from '../../composables/operation';
 import { usePolling } from '../../composables/polling';
 import { useLeaveGuard } from '../../composables/leaveGuard';
 import { base, emailCodeOrigin, type Account, type Node } from './contracts';
-const props = defineProps<{ item: Account; nodes: Node[] }>(),
+const props = defineProps<{ item: Account; nodes: Node[]; fromList?: boolean }>(),
   emit = defineEmits<{ close: []; changed: [] }>();
 interface Login {
   id?: string;
@@ -146,7 +146,8 @@ usePolling(
       <p v-if="status?.connection">{{ status.connection }}</p>
     </details>
     <div class="login-footer">
-      <button :disabled="op.busy.value" @click="emit('close')">返回账号</button
+      <button :disabled="op.busy.value" @click="emit('close')">
+        {{ fromList ? '返回清单' : '返回账号' }}</button
       ><button v-if="status?.can_cancel" :disabled="op.busy.value" @click="action(true)">
         取消登录</button
       ><button

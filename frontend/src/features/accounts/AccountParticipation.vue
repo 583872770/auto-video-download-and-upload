@@ -13,7 +13,21 @@ const selected = [...props.items],
 useLeaveGuard(() => ({ dirty: false, busy: op.busy.value }));
 const results = ref<Array<{ id: string; name: string; message: string; ok: boolean }>>([]);
 const finished = ref(false);
-const groups = computed(() => [...new Set(selected.map((row) => row.instance_id).filter(Boolean))]);
+const groups = computed(() => {
+  const byInstance = new Map<string, Account[]>();
+  for (const row of selected) {
+    const target = row.instance_id || '';
+    const rows = byInstance.get(target) || [];
+    rows.push(row);
+    byInstance.set(target, rows);
+  }
+  return Array.from(byInstance, ([target, rows]) => ({
+    target,
+    rows,
+    name: props.nodes.find((node) => node.id === target)?.name || target || '尚未分配实例',
+  }));
+});
+const instanceCount = computed(() => groups.value.filter((group) => group.target).length);
 async function save() {
   await op.run(async () => {
     results.value = [];
@@ -21,11 +35,10 @@ async function save() {
       items: Array<Pick<Account, 'id' | 'version' | 'instance_id'>>;
     }>(base + '/choices');
     const currentAccounts = new Map(items.map((item) => [item.id, item]));
-    for (const target of groups.value) {
-      const name = props.nodes.find((node) => node.id === target)?.name || target!;
+    for (const { target, name, rows } of groups.value) {
+      if (!target) continue;
       try {
-        const scope = { id: target!, epoch: 0, isCurrent: () => true };
-        const rows = selected.filter((row) => row.instance_id === target);
+        const scope = { id: target, epoch: 0, isCurrent: () => true };
         // One metadata read fences all selections without one request per account.
         const profiles: string[] = [];
         for (const row of rows) {
@@ -50,14 +63,14 @@ async function save() {
         if (JSON.stringify(saved.youtube_cookie_pool) !== JSON.stringify(ids))
           throw new Error('保存结果尚未确认，请刷新清单核对。');
         results.value.push({
-          id: target!,
+          id: target,
           name,
           ok: true,
           message: `已${props.mode === 'join' ? '加入' : '移出'}；该实例现有 ${ids.length} 个池内账号。`,
         });
       } catch (error) {
         results.value.push({
-          id: target!,
+          id: target,
           name,
           ok: false,
           message: error instanceof Error ? error.message : String(error),
@@ -83,7 +96,7 @@ async function save() {
     :busy="op.busy.value"
     @close="emit('close')"
   >
-    <p>已选择 {{ selected.length }} 个账号，涉及 {{ groups.length }} 个实例。</p>
+    <p>已选择 {{ selected.length }} 个账号，涉及 {{ instanceCount }} 个实例。</p>
     <p class="muted">
       {{
         mode === 'join'
@@ -91,6 +104,16 @@ async function save() {
           : '从各自所属实例移出所选账号，不删除账号资料或登录凭据。'
       }}账号冷却与运行记录均保留。
     </p>
+    <div v-if="!finished" class="participation-review" aria-label="待确认账号清单">
+      <section v-for="group in groups" :key="group.target">
+        <strong>{{ group.name }} · {{ group.rows.length }} 个账号</strong>
+        <ul>
+          <li v-for="row in group.rows" :key="row.id">
+            {{ row.email }}<span v-if="row.disabled_at">（已封禁，不会领取新任务）</span>
+          </li>
+        </ul>
+      </section>
+    </div>
     <p v-if="op.error.value" class="notice error" role="alert">{{ op.error.value }}</p>
     <p v-if="op.busy.value" role="status">正在逐实例保存，请等待结果…</p>
     <article
@@ -110,3 +133,17 @@ async function save() {
     </div>
   </WorkspaceDialog>
 </template>
+<style scoped>
+.participation-review {
+  max-height: min(38vh, 340px);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.participation-review ul {
+  margin: 6px 0 12px;
+  padding-inline-start: 24px;
+}
+</style>

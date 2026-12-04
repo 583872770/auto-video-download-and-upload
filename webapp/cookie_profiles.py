@@ -99,15 +99,24 @@ class CookieProfiles:
         identities = list(dict.fromkeys(identities))
         members, unavailable = [], []
         with self.store.connect() as db:
-            rows = {row['id']: dict(row) for row in db.execute(select(
-                table.c.id, table.c.name, table.c.content).where(
-                    self._where() & (table.c.deleted == 0) & self._account_link() & table.c.id.in_(identities))).mappings()}
+            source = table.join(youtube_account_cookies,
+                (youtube_account_cookies.c.instance_id == table.c.scope) &
+                (youtube_account_cookies.c.profile_id == table.c.id)).join(youtube_accounts,
+                (youtube_accounts.c.id == youtube_account_cookies.c.account_id) &
+                (youtube_accounts.c.instance_id == table.c.scope))
+            rows = {row['id']: dict(row) for row in db.execute(select(table.c.id, table.c.name,
+                table.c.content, youtube_account_cookies.c.account_id, youtube_accounts.c.disabled_at)
+                .select_from(source).where(self._where(), table.c.deleted == 0, table.c.id.in_(identities))).mappings()}
             keys_by_id = {}
             for identity in identities:
                 try:
                     self.path(identity)
                     if identity not in rows:
                         raise ValueError('Cookie 配置不存在。')
+                    if rows[identity]['disabled_at'] is not None:
+                        unavailable.append({'id': identity, 'name': rows[identity]['name'],
+                                            'unavailable': True, 'disabled': True})
+                        continue
                     keys_by_id[identity] = credential_keys(rows[identity]['content'].encode('utf-8'))
                 except ValueError as error:
                     if strict:

@@ -14,6 +14,7 @@ import AccountImport from './AccountImport.vue';
 import AccountPacing from './AccountPacing.vue';
 import AccountParticipation from './AccountParticipation.vue';
 import AccountBatch from './AccountBatch.vue';
+import AccountLogin from './AccountLogin.vue';
 import {
   base,
   authLabels,
@@ -25,19 +26,21 @@ import {
 const route = useRoute(),
   instances = useInstances(),
   resource = useResource<Overview>(),
-  op = useOperation();
+  op = useOperation(),
+  checkOp = useOperation();
 const filter = reactive({
     q: '',
     instance: '',
     auth: '',
-    download: '',
-    linked: '',
     pooled: '',
     status: 'all',
   }),
+  query = ref(''),
   page = ref(1),
   tab = ref(route.query.tab === 'pacing' ? 'pacing' : 'library'),
   selected = ref<string | null>(null),
+  detailTab = ref<'profile' | 'cookies'>('profile'),
+  loginItem = ref<Account>(),
   importing = ref(false),
   ready = ref(false),
   pending = ref(false),
@@ -55,15 +58,13 @@ const timer = window.setInterval(() => {
 }, 1000);
 onUnmounted(() => window.clearInterval(timer));
 const batchItems = ref<Account[]>([]);
+const participationItems = ref<Account[]>([]);
 const statusTabs = [
   ['all', '全部账号'],
-  ['valid', '已验证登录'],
-  ['needs_login', '未登录 / 失效'],
-  ['disabled', '已封禁'],
+  ['attention', '需要处理'],
   ['cooldown', '冷却中'],
-  ['attention', '需人工处理'],
-  ['unchecked', '待确认登录'],
-];
+] as const;
+const detailed = computed(() => !!(filter.auth || filter.pooled));
 const batches = computed(() =>
   [
     { mode: 'login' as const, title: '批量自动登录', value: batch.value },
@@ -92,9 +93,47 @@ function checkedAt(item: Account) {
 function statusTone(item: Account) {
   return item.auth_state === 'valid'
     ? 'success'
-    : ['unlinked', 'unchecked', 'expired', 'unconfirmed'].includes(item.auth_state)
+    : ['unlinked', 'unchecked', 'unconfirmed'].includes(item.auth_state)
       ? 'neutral'
       : 'warning';
+}
+function showDetail(item: Account, initial: 'profile' | 'cookies' = 'profile') {
+  detailTab.value = initial;
+  selected.value = item.id;
+}
+function rowAction(item: Account) {
+  if (item.auth_state === 'disabled') return '复核封禁';
+  if (item.cooling || item.auth_state === 'checking') return '';
+  if (item.auth_state === 'unlinked') return '登录';
+  if (['expired', 'not_logged_in', 'invalid', 'missing'].includes(item.auth_state))
+    return '重新登录';
+  if (item.auth_state === 'verification_required' || item.download_state === 'manual')
+    return '处理验证';
+  return item.auth_state === 'valid' ? '' : '检测登录';
+}
+function canRunRowAction(item: Account, action: string) {
+  if (pending.value) return false;
+  if (action === '处理验证' || action === '复核封禁') return true;
+  if (item.instance_id && !item.online) return false;
+  return action === '检测登录'
+    ? !checkOp.busy.value && !checkBatch.value?.active && !batch.value?.active
+    : !!capabilities.value?.encryption_ready && !batch.value?.active && !checkBatch.value?.active;
+}
+async function runRowAction(item: Account, action: string) {
+  if (action === '处理验证' || action === '复核封禁') {
+    showDetail(item, 'cookies');
+  } else if (action === '检测登录') {
+    await checkOp.run(async () => {
+      const result = await api.request<{ message: string }>(base + '/' + item.id + '/check', {
+        method: 'POST',
+        body: { profile_id: item.cookies[0]?.id },
+      });
+      checkOp.message.value = `${item.email}：${result.message}`;
+      await refresh();
+    });
+  } else if (action) {
+    loginItem.value = item;
+  }
 }
 function switchTab(value: string) {
   if (!pending.value && tab.value !== value) {
@@ -113,13 +152,22 @@ async function showPacing(target: string) {
     switchTab('pacing');
   });
 }
-function quickStatus(key: string) {
+function quickStatus(key: (typeof statusTabs)[number][0]) {
   filter.status = key;
-  filter.download = '';
+  filter.auth = '';
+  filter.pooled = '';
+  search();
+}
+function filterDetails() {
+  filter.status = 'all';
   search();
 }
 const checkedIds = computed(() => new Set(checked.value.map((row) => row.id)));
 const currentRows = computed(() => resource.data.value?.items || []);
+const outsidePage = computed(
+  () =>
+    checked.value.length - currentRows.value.filter((row) => checkedIds.value.has(row.id)).length,
+);
 const allChecked = computed(
   () =>
     currentRows.value.length > 0 && currentRows.value.every((row) => checkedIds.value.has(row.id)),
@@ -139,10 +187,14 @@ function togglePage() {
     );
   else for (const row of currentRows.value) if (!checkedIds.value.has(row.id)) toggle(row);
 }
-function openBatch(mode: 'login' | 'bind' | 'check', resume = false, rows = checked.value) {
-  batchItems.value = [...rows];
+function openBatch(mode: 'login' | 'bind' | 'check', resume = false) {
+  batchItems.value = resume ? [] : [...checked.value];
   resumeBatch.value = resume;
   bulk.value = mode;
+}
+function openParticipation(mode: 'join' | 'remove') {
+  participationItems.value = [...checked.value];
+  participation.value = mode;
 }
 async function refreshBatch(signal?: AbortSignal) {
   const [current, checking] = await Promise.all([
@@ -155,7 +207,9 @@ async function refreshBatch(signal?: AbortSignal) {
   }
 }
 async function batchChanged() {
-  const processed = new Set((bulk.value ? batchItems.value : checked.value).map((row) => row.id));
+  const processed = new Set(
+    (bulk.value ? batchItems.value : participationItems.value).map((row) => row.id),
+  );
   checked.value = checked.value.filter((row) => !processed.has(row.id));
   await Promise.all([refresh(), refreshBatch()]);
 }
@@ -172,6 +226,7 @@ async function refresh(signal?: AbortSignal) {
   );
 }
 function search() {
+  filter.q = query.value;
   page.value = 1;
   void refresh();
 }
@@ -195,6 +250,7 @@ usePolling(
   computed(
     () =>
       selected.value === null &&
+      !loginItem.value &&
       !importing.value &&
       !bulk.value &&
       !participation.value &&
@@ -266,7 +322,7 @@ usePolling(
           <label class="search-field"
             ><span>搜索账号</span
             ><input
-              v-model="filter.q"
+              v-model="query"
               aria-label="搜索账号"
               type="search"
               placeholder="搜索邮箱、备注或 Cookie 名称"
@@ -285,34 +341,39 @@ usePolling(
               </option>
             </select></label
           >
-          <label>
-            <span>登录状态</span>
-            <select v-model="filter.auth" aria-label="按登录状态筛选" @change="search">
-              <option value="">全部登录状态</option>
-              <option v-for="(label, state) in authLabels" :key="state" :value="state">
-                {{ label }}
-              </option>
-            </select>
-          </label>
-          <label
-            ><span>参与下载</span
-            ><select v-model="filter.pooled" aria-label="账号池筛选" @change="search">
-              <option value="">全部</option>
-              <option value="1">已加入账号池</option>
-              <option value="0">未加入账号池</option>
-            </select></label
-          >
           <button type="submit">查询</button>
+          <details class="account-extra-filters">
+            <summary>更多筛选{{ detailed ? '（已启用）' : '' }}</summary>
+            <div>
+              <label>
+                <span>登录状态</span>
+                <select v-model="filter.auth" aria-label="按登录状态筛选" @change="filterDetails">
+                  <option value="">全部登录状态</option>
+                  <option v-for="(label, state) in authLabels" :key="state" :value="state">
+                    {{ label }}
+                  </option>
+                </select>
+              </label>
+              <label>
+                <span>账号池配置</span>
+                <select v-model="filter.pooled" aria-label="账号池筛选" @change="filterDetails">
+                  <option value="">全部</option>
+                  <option value="1">已加入账号池</option>
+                  <option value="0">未加入账号池</option>
+                </select>
+              </label>
+            </div>
+          </details>
         </form>
         <div class="account-status-tabs" aria-label="账号状态筛选">
           <button
             v-for="[key, label] in statusTabs"
             :key="key"
-            :class="[key, { active: filter.status === key }]"
-            :aria-pressed="filter.status === key"
-            @click="quickStatus(key!)"
+            :class="[key, { active: !detailed && filter.status === key }]"
+            :aria-pressed="!detailed && filter.status === key"
+            @click="quickStatus(key)"
           >
-            <i></i>{{ label }}<b>{{ resource.data.value?.summary?.[key!] || 0 }}</b>
+            <i></i>{{ label }}<b>{{ resource.data.value?.summary?.[key] || 0 }}</b>
           </button>
         </div>
       </section>
@@ -352,32 +413,25 @@ usePolling(
           </div>
           <span v-if="resource.loading.value" class="muted" role="status">正在更新…</span>
         </div>
-        <div v-if="admin" class="account-bulk-toolbar" :class="{ 'has-selection': checked.length }">
+        <div v-if="admin && checked.length" class="account-bulk-toolbar has-selection">
           <div>
-            <strong>已选 {{ checked.length }} 个账号</strong><span>支持跨页选择</span
-            ><button v-if="checked.length" @click="checked = []">清空选择</button>
+            <strong>已选 {{ checked.length }} 个账号</strong>
+            <span v-if="outsidePage" role="status">其中 {{ outsidePage }} 个不在当前页</span>
+            <button @click="checked = []">清空选择</button>
           </div>
           <div class="actions">
-            <button :disabled="!checked.length || pending" @click="openBatch('bind')">
-              批量修改实例
-            </button>
+            <button :disabled="pending" @click="openBatch('bind')">批量修改实例</button>
             <button
-              :disabled="!checked.length || pending || checkBatch?.active"
+              :disabled="pending || checkOp.busy.value || checkBatch?.active"
               @click="openBatch('check')"
             >
               批量检测登录
             </button>
-            <button :disabled="!checked.length || pending" @click="participation = 'join'">
-              加入下载
-            </button>
-            <button :disabled="!checked.length || pending" @click="participation = 'remove'">
-              移出下载
-            </button>
+            <button :disabled="pending" @click="openParticipation('join')">加入下载</button>
+            <button :disabled="pending" @click="openParticipation('remove')">移出下载</button>
             <button
               class="primary"
-              :disabled="
-                !checked.length || !capabilities?.encryption_ready || batch?.active || pending
-              "
+              :disabled="!capabilities?.encryption_ready || batch?.active || pending"
               @click="openBatch('login')"
             >
               批量自动登录
@@ -385,6 +439,13 @@ usePolling(
           </div>
         </div>
         <p v-if="!admin" class="muted">登录管理员后可管理账号和执行批量操作。</p>
+        <p v-if="checkOp.busy.value" class="notice" role="status">正在检测账号登录…</p>
+        <p v-else-if="checkOp.message.value" class="notice" role="status">
+          {{ checkOp.message.value }}
+        </p>
+        <p v-if="checkOp.error.value" class="notice error" role="alert">
+          {{ checkOp.error.value }}
+        </p>
         <p v-if="resource.error.value" class="notice error" role="alert">
           {{ resource.error.value }}
         </p>
@@ -425,7 +486,7 @@ usePolling(
                   />
                 </td>
                 <td class="account-identity-cell">
-                  <button class="account-email" @click="selected = item.id">{{ item.email }}</button
+                  <button class="account-email" @click="showDetail(item)">{{ item.email }}</button
                   ><small v-if="item.note" class="cell-note account-note" :title="item.note">{{
                     item.note
                   }}</small>
@@ -451,7 +512,7 @@ usePolling(
                     :class="
                       item.download_state === 'cooldown'
                         ? 'cooling'
-                        : item.download_state === 'manual'
+                        : ['manual', 'disabled'].includes(item.download_state)
                           ? 'warning'
                           : item.download_state === 'ready'
                             ? 'success'
@@ -465,7 +526,10 @@ usePolling(
                     >执行中 {{ item.cookies[0].session.active }} /
                     {{ item.cookies[0].session.limit }}</small
                   ><small
-                    v-else-if="item.cookies[0]?.auth.message && item.auth_state !== 'valid'"
+                    v-else-if="
+                      item.cookies[0]?.auth.message &&
+                      !['valid', 'disabled'].includes(item.auth_state)
+                    "
                     class="cell-note account-reason"
                     :title="item.cookies[0].auth.message"
                     >{{ item.cookies[0].auth.message }}</small
@@ -473,24 +537,19 @@ usePolling(
                 </td>
                 <td class="account-participation-cell">
                   <span :class="{ participating: item.cookies.some((c) => c.pooled) }">{{
-                    item.cookies.some((c) => c.pooled) ? '账号池' : '未参与'
+                    item.cookies.some((c) => c.pooled) ? '已加入账号池' : '未参与'
                   }}</span>
                 </td>
                 <td class="account-actions-cell">
-                  <button :disabled="pending" @click="selected = item.id">
+                  <button :disabled="pending" @click="showDetail(item)">
                     {{ admin ? '管理' : '详情' }}</button
                   ><button
-                    v-if="admin"
+                    v-if="admin && rowAction(item)"
                     class="account-row-login"
-                    :disabled="
-                      pending ||
-                      batch?.active ||
-                      !capabilities?.encryption_ready ||
-                      (!!item.instance_id && !item.online)
-                    "
-                    @click="openBatch('login', false, [item])"
+                    :disabled="!canRunRowAction(item, rowAction(item))"
+                    @click="runRowAction(item, rowAction(item))"
                   >
-                    {{ item.cookie_count ? '重新登录' : '登录' }}
+                    {{ rowAction(item) }}
                   </button>
                 </td>
               </tr>
@@ -546,12 +605,24 @@ usePolling(
       v-if="selected !== null"
       :key="selected"
       :id="selected || undefined"
+      :initial-tab="detailTab"
       :nodes="resource.data.value?.instances || []"
       :admin="admin"
       :blocked="pending"
       @close="selected = null"
       @saved="saved"
       @pacing="showPacing"
+    />
+    <AccountLogin
+      v-if="loginItem"
+      :item="loginItem"
+      from-list
+      :nodes="resource.data.value?.instances || []"
+      @close="
+        loginItem = undefined;
+        refresh();
+      "
+      @changed="saved"
     />
     <AccountImport v-if="importing" @close="importing = false" @saved="saved" />
     <AccountBatch
@@ -570,7 +641,7 @@ usePolling(
     <AccountParticipation
       v-if="participation"
       :mode="participation"
-      :items="checked"
+      :items="participationItems"
       :nodes="resource.data.value?.instances || []"
       @close="participation = null"
       @changed="batchChanged"
@@ -634,6 +705,20 @@ usePolling(
   height: 36px;
   min-width: 0;
 }
+.account-extra-filters {
+  flex-basis: 100%;
+  color: var(--muted);
+  font-size: 13px;
+}
+.account-extra-filters summary {
+  cursor: pointer;
+}
+.account-extra-filters > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  margin-top: 10px;
+}
 .account-status-tabs {
   display: flex;
   gap: 9px;
@@ -671,9 +756,6 @@ usePolling(
   width: 6px;
   border-radius: 50%;
   background: #a1aeba;
-}
-.account-status-tabs .valid i {
-  background: #259f71;
 }
 .account-status-tabs .cooldown i {
   background: #d99931;
@@ -922,9 +1004,6 @@ usePolling(
     min-width: 120px;
   }
   .account-page-tabs > span {
-    display: none;
-  }
-  .account-bulk-toolbar > div:first-child > span {
     display: none;
   }
   .account-bulk-toolbar .actions {

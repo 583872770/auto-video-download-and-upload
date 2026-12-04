@@ -107,10 +107,11 @@ def execute_task(action, payload, report_progress=None, rotation_completed=None,
             from webapp.cookie_pool import CookiePool
             pool = CookiePool(store, prepared, payload['base'], task_id, strict=False)
             retry_profile = payload.get('_retry_cookie_profile_id')
-            if retry_profile and (retry_profile not in pool.profile_names or
-                    retry_profile not in {identity for identity, _, _ in pool.accounts} | set(pool.aliases) or
-                    payload.get('_retry_cookie_instance_id') != pool.router.instance):
-                raise RuntimeError('本任务重试绑定的 Cookie 已不可用或实例不匹配，请检查账号池后手动重试。')
+            if retry_profile:
+                disabled = any(item['id'] == retry_profile and item.get('disabled') for item in pool.unavailable)
+                selectable = retry_profile in pool.aliases or any(identity == retry_profile for identity, _, _ in pool.accounts)
+                if not (selectable or disabled) or payload.get('_retry_cookie_instance_id') != pool.router.instance:
+                    raise RuntimeError('本任务重试绑定的 Cookie 已不可用或实例不匹配，请检查账号池后手动重试。')
             report({'stage': 'waiting_cookie'})
             with pool.assignment(profile_id=retry_profile, count_success=False,
                                  manual_retry=bool(payload.get('_manual_retry'))) as selected:

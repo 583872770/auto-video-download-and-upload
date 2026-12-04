@@ -16,6 +16,7 @@ from Utils.youtube_login import parse_youtube_cookie_file
 from webapp.request_scheduler import RequestScheduler
 from webapp.download_policy import (RecoveryPolicy, failure_evidence, recovery_policy, cooldown_deadline, remember_decision)
 from webapp.cookie_profiles import CookieProfiles
+from webapp.database import youtube_accounts
 from webapp.throughput import PipelineBusy
 from webapp.youtube_auth import AUTH_COOKIES, YouTubeAuthRequired
 from webapp.concurrency_policy import (MAX_TRANSFERS, cookie_pool_start_interval,
@@ -115,6 +116,7 @@ def capacity_summary(snapshot, stamp=None):
     cooling_sessions = [s for s in session_states if s['state'] == 'cooldown']
     recovery_sessions = [s for s in session_states if s['state'] == 'recovery']
     manual_sessions = [s for s in session_states if s['state'] == 'manual']
+    disabled = sum(bool(a.get('disabled')) for a in snapshot['accounts'])
     reason = ('没有可用的 Cookie 会话' if not sessions else
               '账号需要人工处理登录或验证，请在账号管理中重新检测；其他冷却中的账号到期后可继续'
               if not capacity and manual_sessions else
@@ -125,9 +127,12 @@ def capacity_summary(snapshot, stamp=None):
               f"{snapshot.get('configured_files', len(snapshot['accounts']))} 份 Cookie 合并为 {len(sessions)} 个核心会话，"
               f"当前容量 {capacity}，{warmup} 个会话仍在预热；池独立调度" if warmup else
               f'Cookie 核心会话当前容量为 {capacity}，池独立调度')
+    if disabled:
+        reason += f'；{disabled} 个封禁账号暂停领取'
     intervals = [int(a.get('interval', 60)) for a, _ in capacities if a.get('interval')]
     return {'known': True, 'sampled_at': stamp, 'configured_files': snapshot.get('configured_files', len(snapshot['accounts'])),
-            'effective_sessions': len(sessions), 'unavailable_files': sum(bool(a.get('unavailable')) for a in snapshot['accounts']),
+            'effective_sessions': len(sessions),
+            'unavailable_files': sum(bool(a.get('unavailable')) and not a.get('disabled') for a in snapshot['accounts']),
             'execution_limit': MAX_TRANSFERS, 'session_limit': snapshot.get('session_limit'),
             'identity_verified': False, 'capacity': capacity, 'active': active, 'warming_sessions': warmup,
             'min_interval': min(intervals) if intervals else None,
@@ -153,6 +158,7 @@ class CookiePool:
         self.router = RequestScheduler(store, config, task_id)
         self.config, self.base = config, base
         profiles = CookieProfiles(base, store)
+        self.profile_scope = profiles.scope
         self.accounts = []
         self.unavailable = []
         self.aliases = {}
@@ -165,6 +171,7 @@ class CookiePool:
                 'message': str(error) if isinstance(error, CookieBindingConflict) else
                 '账号池中的 Cookie 文件缺失、无效或过期，请检测并更新后再启动。'}) from None
         self.profile_names.update({item['id']: item['name'] for item in self.unavailable})
+        self.profile_accounts = {item['id']: item['account_id'] for item in members}
         parsed = []
         for item in members:
             identity = item['id']
@@ -239,7 +246,7 @@ class CookiePool:
                                   shared_with=a.get('shared_with'))
                              for a in accounts]
             profile_views.extend({'id': a['id'], 'name': self.profile_names.get(a['id'], a['id']),
-                                  'state': 'unavailable'} for a in self.unavailable)
+                                  'state': 'disabled' if a.get('disabled') else 'unavailable'} for a in self.unavailable)
             result = {                    'next_at': global_state.get('next_at', 0),
                     'effective_accounts': len(self.accounts), 'effective_sessions': len(self.accounts),
                     'configured_files': len(self.config.get('youtube_cookie_pool', [])),
@@ -272,28 +279,41 @@ class CookiePool:
         router = self.router
         if not router.enabled:
             raise ValueError('Cookie 账号池必须通过下载队列执行。')
-        if not self.accounts:
-            error = PipelineBusy('账号池没有可用 Cookie，请在账号管理中更新或重新检测。')
-            error.retry_after = 60
-            error.wait_code = 'account_review'
-            raise error
 
         def reserve(db, stamp):
+            if not self.accounts:
+                return None, 60, 'manual_account' if profile_id else 'pool', 'account_review'
+            if profile_id and profile_id not in self.profile_accounts:
+                return None, 60, 'manual_account', 'account_review'
+            # 领取与封禁以账号行锁为界；只锁账号行，不取资料锁或舰队锁。
+            account_ids = set(self.profile_accounts.values())
+            allowed = {row.id for row in db.execute(select(youtube_accounts.c.id,
+                youtube_accounts.c.disabled_at, youtube_accounts.c.instance_id)
+                .where(youtube_accounts.c.id.in_(account_ids)).order_by(youtube_accounts.c.id).with_for_update())
+                if row.disabled_at is None and row.instance_id == self.profile_scope}
+            candidates_by_profile = [(identity, path, scope) for identity, path, scope in self.accounts
+                                     if self.profile_accounts[identity] in allowed]
+            pinned = self.aliases.get(profile_id, profile_id)
+            if not candidates_by_profile:
+                return None, 60, 'manual_account' if profile_id else 'pool', 'account_review'
+            if profile_id and (self.profile_accounts[profile_id] not in allowed
+                    or not any(identity == pinned for identity, _, _ in candidates_by_profile)):
+                return None, 60, 'manual_account', 'account_review'
             gate = router._state(db, self.global_scope)
             if gate.get('next_at', 0) > stamp:
                 return None, gate['next_at'] - stamp, 'pool', 'start_interval'
             if manual_retry and gate.get('retry_next_at', 0) > stamp:
                 return None, gate['retry_next_at'] - stamp, 'manual_retry', 'manual_retry_quota'
-            scopes = [scope for _, _, scope in self.accounts]
+            scopes = [scope for _, _, scope in candidates_by_profile]
             state_by_scope = router._states(db, scopes)
             active_by_scope = router._active_many(db, scopes, stamp)
             states = [(identity, path, scope, state_by_scope.get(scope, {}), active_by_scope.get(scope, 0))
-                      for identity, path, scope in self.accounts]
+                      for identity, path, scope in candidates_by_profile]
             capacity = min(MAX_TRANSFERS, sum(session_limit(self.config, state)
                 for _, _, _, state, _ in states if not state.get('halted') and state.get('cooldown_until', 0) <= stamp))
             candidates, delays = [], []
             for identity, path, scope, state, active in states:
-                if profile_id and identity != self.aliases.get(profile_id, profile_id):
+                if pinned and identity != pinned:
                     continue
                 if state.get('halted'):
                     continue
@@ -309,7 +329,7 @@ class CookiePool:
                     candidates.append((active, state.get('last_start', 0), identity, path, scope, state, cap))
             if not candidates:
                 halted = [s for i, _, _, s, _ in states
-                          if (not profile_id or i == self.aliases.get(profile_id, profile_id)) and s.get('halted')]
+                          if (not pinned or i == pinned) and s.get('halted')]
                 if halted and (profile_id or all(s.get('halted') for _, _, _, s, _ in states)):
                     return None, 60, 'manual_account', 'account_review'
                 delay, reason = min(delays, key=lambda value: value[0], default=(10, 'account_capacity'))

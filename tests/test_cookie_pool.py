@@ -9,7 +9,7 @@ from sqlalchemy import select
 
 from webapp.cookie_pool import CookiePool
 from tests.account_cookie_fixture import AccountCookieProfiles as CookieProfiles
-from webapp.database import tasks, download_permits, cookie_profiles
+from webapp.database import tasks, download_permits, cookie_profiles, youtube_accounts, youtube_account_cookies
 from webapp.downloads import YouTubeAccountLimited, DownloadLeaseLost
 from webapp.risk_diagnostics import classify
 from webapp.config.settings import validate_settings
@@ -65,6 +65,32 @@ class CookiePoolTests(unittest.TestCase):
                 self.assertNotEqual(other['_cookie_pool_selected'], selected['_cookie_pool_selected'])
         with self.store.connect() as db:
             self.assertEqual(len(db.execute(select(download_permits)).all()), 0)
+
+    def test_disabled_account_is_skipped_by_existing_and_new_pools(self):
+        profile = self.ids[0]
+        cached = self.pool()
+        with self.store.connect() as db:
+            account = db.execute(select(youtube_account_cookies.c.account_id).where(
+                youtube_account_cookies.c.profile_id == profile)).scalar_one()
+            db.execute(youtube_accounts.update().where(youtube_accounts.c.id == account).values(disabled_at=1))
+        fresh = self.pool()
+        self.assertEqual(fresh.status()['effective_sessions'], 2)
+        self.assertEqual(fresh.status()['capacity_summary']['unavailable_files'], 0)
+        self.assertEqual(fresh.status()['profile_states'][-1]['state'], 'disabled')
+        self.assertEqual(self.profiles.export(profile)[1], COOKIE.replace(b'TEST_SECRET', b'0'))
+        for pool in (cached, fresh):
+            with self.assertRaises(PipelineBusy) as waiting:
+                with pool.assignment(profile_id=profile, manual_retry=True):
+                    self.fail('Disabled fixed account was admitted')
+            self.assertEqual(waiting.exception.wait_code, 'account_review')
+            self.assertEqual(waiting.exception.start_gate_delay, 0)
+            self.ungate(pool, accounts=True)
+            with pool.assignment(count_success=False) as selected:
+                self.assertNotEqual(selected['_cookie_pool_selected'], profile)
+        with self.assertRaises(PipelineBusy) as waiting:
+            with self.pool({**self.config, 'youtube_cookie_pool': [profile]}).assignment():
+                self.fail('Disabled singleton was admitted')
+        self.assertEqual(waiting.exception.wait_code, 'account_review')
 
     def test_task_rest_starts_at_completion_and_does_not_block_other_accounts(self):
         config = {**self.config, 'youtube_start_interval': 100,

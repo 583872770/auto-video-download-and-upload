@@ -103,6 +103,7 @@ export const authLabels: Record<string, string> = {
   missing: '凭据缺失',
 };
 export const downloadLabels: Record<string, string> = {
+  disabled: '封禁暂停领取',
   inactive: '未参与下载',
   ready: '正常',
   cooldown: '账号冷却中',
