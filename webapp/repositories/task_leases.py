@@ -15,6 +15,7 @@ from sqlalchemy.exc import OperationalError, TimeoutError as SQLAlchemyTimeoutEr
 # every callback from every download worker.
 PROGRESS_SQL_CHECKPOINT_SECONDS = 10
 
+from webapp.config.schema import DEFAULTS
 from webapp.database import reservations, rotations, settings, tasks, workers, delivery_work
 
 
@@ -70,7 +71,7 @@ class TaskLeases:
                     # Persisting a handoff still runs under the source lease.
                     # A local claim increments this counter atomically below.
                     delivery_work.c.attempts > 0)).scalar_one()
-                if active >= max(1, min(8, int(config.get('postprocess_limit', 2)))):
+                if active >= max(1, min(8, int(config.get('postprocess_limit', DEFAULTS['postprocess_limit'])))):
                     return None
             else:
                 statement = statement.where(~local_work)

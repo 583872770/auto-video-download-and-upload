@@ -52,7 +52,7 @@ def resource_capacity(cap, state, stamp):
 
 def fragment_limit(config):
     """Per-file ceiling, never divided by the number of accounts or tasks."""
-    return max(1, min(16, int(config.get('fragment_concurrency', 4))))
+    return max(1, min(16, int(config.get('fragment_concurrency', DEFAULTS['fragment_concurrency']))))
 
 
 def pool_process_limits(config, capacity, memory_total, db_budget):

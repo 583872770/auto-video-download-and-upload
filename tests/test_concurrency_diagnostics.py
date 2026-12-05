@@ -23,6 +23,7 @@ class ConcurrencyDiagnosticsTests(unittest.TestCase):
 
     def test_pool_spacing_reports_saved_value_even_without_fresh_runtime(self):
         self.config['youtube_cookie_pool'] = ['a', 'b']
+        self.config['youtube_cookie_pool_start_interval'] = 5
         original = policy_key(self.config)
         for interval in (3, 0, 600):
             self.config['youtube_cookie_pool_start_interval'] = interval

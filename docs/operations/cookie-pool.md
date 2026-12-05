@@ -10,17 +10,17 @@
 
 ## 启动间隔
 
-在“账号管理 → 节奏设置”选择实例并保存。下表为代码默认值，已有持久化配置保持原值，不随文档整理或升级覆盖。
+在“账号管理 → 请求节奏”选择实例并保存。下表为项目默认值，已有实例显式保存的参数不会被升级覆盖。
 
 | 配置键 | 默认值 | 含义 |
 | --- | --- | --- |
-| `youtube_start_interval` | 120 秒 | 同一账号两次任务启动的最小间隔 |
-| `youtube_cookie_pool_start_interval` | 5 秒 | 同实例账号池共用的启动间隔，0 关闭此项限制 |
-| `youtube_task_rest_interval` | 0 秒 | 任务结束后的休息时间，0 关闭；支持 0–3600 秒 |
+| `youtube_start_interval` | 50 秒 | 同一账号两次任务启动的最小间隔 |
+| `youtube_cookie_pool_start_interval` | 0 秒 | 同实例账号池共用的启动间隔，0 关闭此项限制 |
+| `youtube_task_rest_interval` | 10 秒 | 任务结束后的休息时间，0 关闭；支持 0–3600 秒 |
 | `youtube_cookie_session_limit` | 1 | 每核心会话的配置并发，实际容量还受预热与恢复约束 |
-| `download_task_limit` | 20 | 账号池下载进程上限，0 不施加此配置上限，执行边界仍为 64 |
-| `youtube_hourly_start_limit` | 30 | 滚动一小时启动预算，0 不限制该预算 |
-| `youtube_daily_start_limit` | 720 | 滚动一天启动预算，0 不限制该预算 |
+| `download_task_limit` | 0 | 实例设置里的下载进程上限，0 按账号与资源容量自动计算 |
+| `youtube_hourly_start_limit` | 0 | 滚动一小时启动预算，0 不限制该预算 |
+| `youtube_daily_start_limit` | 0 | 滚动一天启动预算，0 不限制该预算 |
 
 启动间隔与结束后休息同时生效，取更晚的可启动时间，不直接相加。例如启动间隔 100 秒、休息 30 秒：任务耗时 20 秒时最早在启动后第 100 秒再开始；耗时 150 秒时最早在第 180 秒再开始。一个账号休息不会阻止其他健康账号按各自条件执行。
 

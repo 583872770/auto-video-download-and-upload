@@ -76,6 +76,14 @@ class ConfigurationContractTests(unittest.TestCase):
         self.assertFalse(LOCAL_FIELDS & POLICY_FIELDS)
         self.assertEqual(LOCAL_FIELDS | POLICY_FIELDS | TASK_FIELDS, set(DEFAULTS))
 
+    def test_install_templates_inherit_shared_defaults(self):
+        root = Path(__file__).resolve().parents[1]
+        for path in (root / 'config.yaml', root / 'docker/config.yaml'):
+            with self.subTest(path=path):
+                overrides = yaml.safe_load(path.read_text(encoding='utf-8'))
+                self.assertEqual(overrides, {'proxy_mode': 'direct'})
+                validate_settings({**default_settings(), **overrides})
+
     def test_integer_validation_preserves_boundaries_coercion_and_rejection(self):
         for key, (low, high) in CONTRACT['integer_fields'].items():
             for value in (low, high, str(low), str(high)):

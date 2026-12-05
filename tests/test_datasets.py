@@ -536,12 +536,12 @@ class DatasetFleetTests(unittest.TestCase):
             for target, inflight in [('manager', 0), ('alpha', 1)]:
                 capacity = self.client.get('/api/config/dataset-capacity', headers={'X-Instance-ID': target})
                 self.assertEqual(capacity.status_code, 200, capacity.json)
-                self.assertEqual(capacity.json, dict(configured_limit=0, effective_limit=8, inflight=inflight,
-                                                     memory_limited=False))
+                self.assertEqual(capacity.json, dict(configured_limit=64, effective_limit=51, inflight=inflight,
+                                                     memory_limited=True))
         with patch('webapp.throughput.resource_limits', return_value={
                 'memory_available': 64 * 1024**2, 'memory_total': 1024**3, 'cpu_cores': 4}):
             capacity = self.client.get('/api/config/dataset-capacity', headers={'X-Instance-ID': 'alpha'})
-            self.assertEqual(capacity.json, dict(configured_limit=0, effective_limit=1, inflight=1,
+            self.assertEqual(capacity.json, dict(configured_limit=64, effective_limit=1, inflight=1,
                                                  memory_limited=True))
 
         paused = self.client.post(endpoint, json={'action': 'pause'},

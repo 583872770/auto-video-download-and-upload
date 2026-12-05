@@ -22,6 +22,18 @@
 `RESOURCE_LIMITS` 等集合从这些定义生成。原模块仍导出原有公开名称，调用者不必批量迁移。
 磁盘和 OSS 模块也继续导出原有的默认值、字段集合和整数范围名称。
 
+## 新实例默认值
+
+实例设置（YouTube、Hugging Face、磁盘与日志）及账号请求节奏采用洛杉矶测试实例的生效参数。
+本机 `config.yaml` 和 `docker/config.yaml` 只记录启动所需的覆盖项，不重复定义业务默认值。
+服务端按「项目默认值 → 已保存的实例配置 → 实例资源覆盖」读取，已有实例显式保存的参数优先，缺失项才使用新默认。
+不复制账号池成员、凭据、代理、目录或任务配置，也不把运行时采样值当作默认值。
+
+Hugging Face 文件并发上限为 64，仍受实例内存容量限制。YouTube 单文件分片与本地处理并发均为 8，自动缩容默认关闭。
+磁盘总临时额度及测试临时额度均为 120 GiB，实际还受磁盘容量与可用空间保护。请求节奏见 [账号池](../operations/cookie-pool.md)。
+
+## 字段类别
+
 字段分类有意保留现有差异。例如 `download_format` 属于任务策略字段，但不在
 `DOWNLOAD_FIELDS` 中；`builtin_transfer_limit` 允许实例资源覆盖，
 `builtin_resolver_limit` 则不允许。不要为了统一外观而扩大接口白名单。
@@ -42,11 +54,9 @@ MySQL / Redis 连接由启动环境管理，实例地址等由部署模块管理
 
 ```text
 python -m unittest tests.test_config_schema -v
+python -m unittest tests.test_settings_save tests.test_hot_policy -v
+python scripts/generate_frontend_contract.py --check
 cd frontend && npm test
-python scripts/verify/verify_settings_save.py
-python scripts/verify/verify_settings_save.py --hybrid
-python scripts/verify/verify_hot_policy.py
-python scripts/verify/verify_hot_policy.py --hybrid
 ```
 
 浏览器测试使用临时配置、测试 Cookie 和独立 SQLite 数据库，不读取业务 `.env`。

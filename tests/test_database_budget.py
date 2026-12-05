@@ -29,7 +29,8 @@ class DatabaseBudgetTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        self.config = dict(youtube_cookie_pool=[str(i) for i in range(21)], download_task_limit=21)
+        self.config = dict(youtube_cookie_pool=[str(i) for i in range(21)], download_task_limit=21,
+                           postprocess_limit=2)
         self.sample = dict(cpu_cores=4, memory_total=16384*MIB, memory_available=10000*MIB,
                            cpu_percent=30, io_pressure=0, rx=0)
 
@@ -38,6 +39,8 @@ class DatabaseBudgetTests(unittest.TestCase):
         self.assertEqual((budget['target_workers'], budget['required_total'], budget['total'],
                           budget['workers'], budget['target_supported']), (21, 57, 57, 21, True))
         self.assertEqual(connection_budget()['workers'], 16)
+        config = {key: value for key, value in self.config.items() if key != 'postprocess_limit'}
+        self.assertEqual(connection_budget(config)['processing'], 16)
 
     def test_manual_and_deployment_limits_are_independent_and_visible(self):
         with patch.dict(os.environ, {'VIDEO_DB_CONNECTION_BUDGET': '48'}):

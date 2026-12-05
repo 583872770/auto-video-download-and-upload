@@ -62,9 +62,11 @@ class ScopedPressureTests(unittest.TestCase):
         self.assertIsNone(self.sample()['io_pressure'])
         self.assertEqual(self.sample()['io_pressure_source'], 'unavailable')
 
-    def controller(self):
+    def controller(self, *, auto_reduce=True):
         config = {'youtube_cookie_pool': [str(i) for i in range(18)],
                   'download_task_limit': 16, 'fragment_concurrency': 8}
+        if auto_reduce is not None:
+            config['download_auto_reduce'] = auto_reduce
         tick = [100]
         controller = ThroughputController(self.root / 'state', clock=lambda: tick[0])
         resources = {'cpu_cores': 4, 'memory_total': 16384 * MIB,
@@ -187,7 +189,7 @@ class ScopedPressureTests(unittest.TestCase):
         self.assertIn('memory', bounded['worker_limit_reasons'])
         self.assertFalse(bounded['worker_pressure_limited'])
 
-    def test_enabled_by_default_keeps_low_memory_startup_protection(self):
+    def test_enabled_reduction_keeps_low_memory_startup_protection(self):
         _, resources, _, update = self.controller()
         resources['memory_available'] = 100 * MIB
         state = update()
@@ -196,14 +198,14 @@ class ScopedPressureTests(unittest.TestCase):
         self.assertEqual(state['worker_control']['last_reduction']['reasons'][0]['code'], 'memory')
 
     def test_default_switch_matches_fleet_projection_and_keeps_diagnostics_fresh(self):
-        controller, _, config, _ = self.controller()
-        projected = {**config, 'download_auto_reduce': True}
+        controller, _, config, _ = self.controller(auto_reduce=None)
+        projected = {**config, 'download_auto_reduce': False}
         self.assertEqual(policy_key(config), policy_key(projected))
-        self.assertNotEqual(policy_key(config), policy_key({**config, 'download_auto_reduce': False}))
+        self.assertNotEqual(policy_key(config), policy_key({**config, 'download_auto_reduce': True}))
         rate = controller.update(projected, cookie_capacity={'known': True, 'capacity': 18, 'reason': 'ready'})
         view = diagnose(config, 'node', [], rate, ({}, {}, {}, {}), rate['time'])
         self.assertIsNotNone(view['worker_control'])
-        self.assertTrue(view['worker_control']['auto_reduce_enabled'])
+        self.assertFalse(view['worker_control']['auto_reduce_enabled'])
 
     def test_missing_io_is_unknown_and_cpu_protection_still_works(self):
         (self.group / 'io.pressure').unlink()

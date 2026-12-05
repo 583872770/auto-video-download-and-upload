@@ -1,5 +1,6 @@
 """One per-instance connection contract for the supervisor and its children."""
 import os
+from webapp.config.schema import DEFAULTS
 
 
 def _integer(name, default, minimum=0):
@@ -31,12 +32,13 @@ def target_workers(config):
 def connection_budget(config=None):
     """Reserve main, auxiliary and local delivery workers before network workers.
 
-    This is an instance budget, not the MySQL server's max_connections. Operators
-    sharing a database must allocate a suitable budget to each instance.
+    未加载实例配置时只校验部署启动预留；实际本地处理并发按实例配置计入运行预算。
+    此预算独立于 MySQL 的 max_connections，由共享数据库的各实例分别分配。
     """
     per_worker = sum(worker_pool_size())
     auxiliary = _integer('VIDEO_DB_AUXILIARY_CONNECTIONS', 2 * per_worker, 2 * per_worker)
-    processing = max(1, min(8, int((config or {}).get('postprocess_limit', 2)))) * per_worker
+    processing_limit = 2 if config is None else config.get('postprocess_limit', DEFAULTS['postprocess_limit'])
+    processing = max(1, min(8, int(processing_limit))) * per_worker
     main = (_integer('VIDEO_DB_POOL_SIZE', 5, 2), _integer('VIDEO_DB_MAX_OVERFLOW', 2))
     fixed = sum(main) + auxiliary + processing
     # Engine initialization uses the deployment connection budget.

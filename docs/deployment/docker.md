@@ -73,7 +73,7 @@ docker compose -f compose.remote.yaml logs --tail=100 app
 | `.env` | 数据库、Redis、端口、目录、实例初始信息及密钥；不提交 Git |
 | 两份 `compose.*.yaml` | 容器、端口映射、健康检查和持久卷 |
 | `Dockerfile`、`.dockerignore` | 构建运行镜像；排除本机配置、Cookie、日志和视频 |
-| `docker/config.yaml` | 首次启动复制到配置卷的下载默认值 |
+| `docker/config.yaml` | 首次启动复制到配置卷的覆盖项，其他值来自项目配置定义 |
 | 容器 `/data/config/config.yaml` | 当前实例的下载策略，后续由页面维护；重建不覆盖 |
 | 容器 `/app/.cache/web` | 实例身份、部署设置、管理登录密钥等持久状态 |
 | 根目录 `config.yaml`、`run.ps1` | 本机开发及命令行使用，不挂载进正式 Docker 容器 |

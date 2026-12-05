@@ -239,7 +239,7 @@ class ThroughputController:
         reason = cookie_capacity.get('reason', '账号池调度')
         pool_limits = pool_worker_limits(config, requested, resources)
         workers = pool_limits['workers']
-        auto_reduce = config.get('download_auto_reduce', True)
+        auto_reduce = config.get('download_auto_reduce', DEFAULTS['download_auto_reduce'])
         if not auto_reduce:
             self.pool_last_reduction = None
             self.pool_adjusted = tick

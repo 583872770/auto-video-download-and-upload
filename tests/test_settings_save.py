@@ -8,8 +8,8 @@ class SettingsSaveContract:
         return self.client.put('/api/config', json=values, headers=self.headers)
 
     def test_auto_reduce_switch_roundtrips_strict_booleans_and_runtime(self):
-        self.assertTrue(self.client.get('/api/config').json['config']['download_auto_reduce'])
-        for value in (False, True, False):
+        self.assertIs(self.client.get('/api/config').json['config']['download_auto_reduce'], False)
+        for value in (True, False):
             self.assertEqual(self.save({'download_auto_reduce': value}).status_code, 200)
             self.assertIs(self.client.get('/api/config').json['config']['download_auto_reduce'], value)
             self.assertIs(self.store.runtime()['download_auto_reduce'], value)
@@ -35,10 +35,10 @@ class SettingsSaveContract:
     def test_one_pool_interval_and_per_file_fragment_limit(self):
         for interval in (0, 3, 600):
             self.assertEqual(self.save({'youtube_cookie_pool_start_interval': interval,
-                                       'fragment_concurrency': 8}).status_code, 200)
+                                       'fragment_concurrency': 7}).status_code, 200)
             config = self.client.get('/api/config').json['config']
             self.assertEqual(config['youtube_cookie_pool_start_interval'], interval)
-            self.assertEqual(config['fragment_concurrency'], 8)
+            self.assertEqual(config['fragment_concurrency'], 7)
         for value in (-1, 601, True, 1.5):
             self.assertEqual(self.save({'youtube_cookie_pool_start_interval': value}).status_code, 400)
 

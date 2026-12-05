@@ -3,13 +3,14 @@ from contextlib import contextmanager
 from pathlib import Path
 import time
 
+from webapp.config.schema import DEFAULTS
 from webapp.disk_budget import file_lock
 from webapp.diagnostics import event
 
 
 @contextmanager
 def local_processing(directory, config, progress, operation, *, size=0, resource='local-processing', limit=None):
-    limit = max(1, min(8, int(limit or config.get('postprocess_limit', 2))))
+    limit = max(1, min(8, int(limit or config.get('postprocess_limit', DEFAULTS['postprocess_limit']))))
     started = time.monotonic()
     acquired = None
     try:

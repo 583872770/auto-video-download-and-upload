@@ -26,10 +26,10 @@ class CurrentSettingsTests(unittest.TestCase):
         job = self.create(urls='npNnbj46_ik\n2Gu7q-KUXCk')
         self.control(job, 'start')
         first = self.store.claim(self.store.owner)
-        self.assertEqual(self.client.put('/api/config', json={'fragment_concurrency': 8}, headers=self.headers).status_code, 200)
+        self.assertEqual(self.client.put('/api/config', json={'fragment_concurrency': 7}, headers=self.headers).status_code, 200)
         second = self.store.claim('second-owner')
-        self.assertEqual(second['payload']['config']['fragment_concurrency'], 8)
-        self.assertEqual(self.store.get(first['id'], private=True)['payload']['config']['fragment_concurrency'], 4)
+        self.assertEqual(second['payload']['config']['fragment_concurrency'], 7)
+        self.assertEqual(self.store.get(first['id'], private=True)['payload']['config']['fragment_concurrency'], 8)
 
     def test_retired_modes_are_not_silently_accepted(self):
         for values in ({'youtube_cookie_usage': 'on_demand'}, {'anonymous_fallback': True},

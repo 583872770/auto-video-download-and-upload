@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from pathlib import Path
 import time
+from webapp.config.schema import DEFAULTS
 
 from webapp.diagnostics import event, error_details
 from webapp.download_policy import failure_evidence
@@ -64,7 +65,7 @@ def run_download(payload, report_progress=None, rotation_completed=None, store=N
         oss_mode=config.get('storage_mode') == 'oss', failure=DownloadFailure())
     event('execution_policy', policy_version=payload.get('policy_version'),
           storage_mode=config.get('storage_mode', 'local'),
-          fragment_concurrency=config.get('fragment_concurrency', 4),
+          fragment_concurrency=config.get('fragment_concurrency', DEFAULTS['fragment_concurrency']),
           download_attempts=config.get('download_attempts', 3), proxy_mode=config.get('proxy_mode'))
     started = time.monotonic()
     try:

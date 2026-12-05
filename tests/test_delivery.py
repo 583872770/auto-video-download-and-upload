@@ -59,7 +59,8 @@ class DeliveryTests(unittest.TestCase):
         mocked.start();self.addCleanup(mocked.stop)
         response=self.client.put('/api/config',json={'youtube_cookie_pool':[self.profile],
             'youtube_cookie_pool_start_interval':0,'youtube_hourly_start_limit':0,'youtube_daily_start_limit':0,
-            'youtube_sleep_preset':False,'youtube_start_interval':0,'proxy_mode':'direct'},headers=self.headers)
+            'youtube_sleep_preset':False,'youtube_start_interval':0,'youtube_task_rest_interval':0,
+            'proxy_mode':'direct'},headers=self.headers)
         self.assertEqual(response.status_code,200,response.json)
 
     def info(self,subtitles=True):

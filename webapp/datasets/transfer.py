@@ -9,6 +9,7 @@ from sqlalchemy import and_, or_, select
 
 from webapp.datasets import io, metrics, stream
 from webapp.account_secrets import AccountSecrets
+from webapp.config.schema import DEFAULTS
 from webapp.database import dataset_delivery_receipts
 from webapp.database import download_instance_tasks as assignments, dataset_jobs as jobs, dataset_objects as objects
 from webapp.disk_budget import DiskBudget, DiskPressure, file_lock, is_disk_full
@@ -304,7 +305,7 @@ def worker_capacity(resources):
 
 def file_capacity_limits(resources, config):
     maximum, automatic = worker_capacity(resources)
-    requested = config.get('dataset_file_concurrency', 0) or automatic
+    requested = config.get('dataset_file_concurrency', DEFAULTS['dataset_file_concurrency']) or automatic
     return min(maximum, requested), requested
 
 

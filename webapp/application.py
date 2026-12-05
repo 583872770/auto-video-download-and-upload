@@ -13,7 +13,7 @@ from Utils.config import DEFAULT_CONFIG, load_config
 from Utils.runtime import ROOT, configure_runtime
 from webapp.clash import ClashError
 from webapp.service_role import normalize_role
-from webapp.config.settings import DEFAULTS
+from webapp.config.schema import default_settings
 from webapp.runtime.supervisor import TaskRunner
 from webapp.store import TaskStore
 
@@ -84,14 +84,15 @@ def initialize_application(import_name, config_path=None, state_dir=None, *, env
 
     def settings():
         with settings_lock:
-            config, base = load_config(config_path)
+            saved, base = load_config(config_path)
+            config = {**default_settings(), **saved}
             if fleet:
                 if fleet.can_download:
                     config.update(fleet.resource_limits())
             return config, base
 
     app.extensions['settings_func'] = settings
-    app.extensions['disk_config'] = lambda: {**DEFAULTS, **settings()[0]}
+    app.extensions['disk_config'] = lambda: settings()[0]
 
     from webapp.helpers import sync_runtime as sync_request_runtime
 

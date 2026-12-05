@@ -3,6 +3,7 @@ import json
 import time
 from sqlalchemy import func, select
 from webapp.concurrency_diagnostics import read_context
+from webapp.config.schema import DEFAULTS
 from webapp.database import tasks as diagnostic_tasks, settings as diagnostic_settings, delivery_work
 
 
@@ -44,7 +45,7 @@ def concurrency_inputs(store, config, base, fleet, queue):
                 delivery_work.c.instance_id == identity, diagnostic_tasks.c.status.in_(('queued', 'running')))
                 .group_by(diagnostic_tasks.c.status)).all())
         local_processing = dict(queued=local_counts.get('queued', 0), running=local_counts.get('running', 0),
-                                limit=int(config.get('postprocess_limit', 2)))
+                                limit=int(config.get('postprocess_limit', DEFAULTS['postprocess_limit'])))
         from webapp.database import cookie_profiles as diagnostic_profiles, youtube_account_cookies as diagnostic_links, youtube_accounts as diagnostic_accounts
         from webapp.cookie_profiles import CookieProfiles
         profile_metadata = []

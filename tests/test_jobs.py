@@ -280,7 +280,7 @@ class JobFleetTests(unittest.TestCase):
         self.assertEqual(b['batch_id'],ids[1])
         self.assertEqual(a['payload']['config']['path'],'task-A')
         self.assertEqual(b['payload']['config']['path'],'task-B')
-        self.assertEqual(a['payload']['config']['fragment_concurrency'], 4)
+        self.assertEqual(a['payload']['config']['fragment_concurrency'], 8)
         self.assertEqual(b['payload']['config']['youtube_start_interval'],180)
         response=self.client.post(f'/api/jobs/{ids[0]}/control',json={'action':'stop'},headers=self.headers)
         self.assertEqual(response.status_code,200,response.json)

@@ -29,7 +29,9 @@ class CookiePoolTests(unittest.TestCase):
         self.profiles = CookieProfiles(self.base, self.store)
         self.ids = [self.profiles.add(str(i), COOKIE.replace(b'TEST_SECRET', str(i).encode()))['id'] for i in range(3)]
         self.config = {'youtube_cookie_pool': self.ids,
-                       'youtube_start_interval': 60}
+                       'youtube_start_interval': 60, 'youtube_task_rest_interval': 0,
+                       'youtube_cookie_pool_start_interval': 5,
+                       'youtube_hourly_start_limit': 30, 'youtube_daily_start_limit': 720}
 
     def pool(self, config=None):
         task = self.store.create('download', {'base': str(self.base), 'urls': ['https://youtu.be/00000000001']})

@@ -63,14 +63,14 @@ describe('instance settings drafts', () => {
     request.mockResolvedValueOnce(response());
     const store = useSettings();
     await store.load();
-    expect(store.draft.download_auto_reduce).toBe(true);
-    store.update('download_auto_reduce', false);
+    expect(store.draft.download_auto_reduce).toBe(false);
+    store.update('download_auto_reduce', true);
     request
       .mockResolvedValueOnce({})
-      .mockResolvedValueOnce(response({ ...defaultConfig, download_auto_reduce: false }));
+      .mockResolvedValueOnce(response({ ...defaultConfig, download_auto_reduce: true }));
     await store.save();
-    expect(request.mock.calls[1]![1]?.body).toEqual({ download_auto_reduce: false });
-    expect(store.draft.download_auto_reduce).toBe(false);
+    expect(request.mock.calls[1]![1]?.body).toEqual({ download_auto_reduce: true });
+    expect(store.draft.download_auto_reduce).toBe(true);
     expect(store.error).toBe('');
     expect(store.dirty).toBe(false);
   });

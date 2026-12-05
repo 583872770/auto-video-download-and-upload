@@ -45,7 +45,7 @@ class ConfigurationService:
                     objects.c.state == 'running', objects.c.lease_until > clock(db, store))).scalar_one()
         config, _ = self.context.settings()
         effective, requested = file_capacity_limits(resource_limits(), config)
-        return dict(configured_limit=config.get('dataset_file_concurrency', 0),
+        return dict(configured_limit=config['dataset_file_concurrency'],
                     effective_limit=effective, inflight=inflight, memory_limited=effective < requested)
 
     def update_config(self, data):

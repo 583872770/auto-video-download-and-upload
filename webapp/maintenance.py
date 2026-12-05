@@ -10,6 +10,7 @@ import threading
 import time
 
 from sqlalchemy import select
+from webapp.config.schema import DISK_DEFAULTS
 
 from webapp.database import tasks
 
@@ -127,7 +128,9 @@ def _prune_disk_logs(store, config, *, low_space=False):
             modified = path.stat().st_mtime
             if path.stem in active or row.get('status') == 'running' or (not database_available and now - modified < 120):
                 continue
-            hours = int(config.get('disk_success_log_hours', 6)) if row.get('status') == 'succeeded' else int(config.get('disk_failure_log_days', 7)) * 24
+            hours = (int(config.get('disk_success_log_hours', DISK_DEFAULTS['disk_success_log_hours']))
+                     if row.get('status') == 'succeeded'
+                     else int(config.get('disk_failure_log_days', DISK_DEFAULTS['disk_failure_log_days'])) * 24)
             if config.get('log_retention_days'):
                 hours = min(hours, int(config['log_retention_days']) * 24)
             expired = now - modified > hours * 3600
@@ -136,7 +139,7 @@ def _prune_disk_logs(store, config, *, low_space=False):
         except (OSError, ValueError):
             continue
     # Leave room for every running slot's capped log plus round-off/metadata.
-    maximum = int(config.get('disk_log_budget_mb', 256)) * MIB
+    maximum = int(config.get('disk_log_budget_mb', DISK_DEFAULTS['disk_log_budget_mb'])) * MIB
     # Instance logs have fixed names (18 at most), bounded writers and age expiry.
     # They share this budget with task logs; no per-attempt diagnostic files.
     for path in (store.directory / 'logs' / 'instance').glob('*.log'):

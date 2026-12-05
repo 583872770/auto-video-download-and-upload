@@ -16,6 +16,7 @@ from datetime import datetime
 from urllib.parse import urlsplit, parse_qs
 
 from Utils.runtime import ROOT
+from webapp.config.schema import DEFAULTS
 ACTIVE = ('queued', 'running')
 
 
@@ -200,7 +201,8 @@ class TaskRunner:
                 self._settings_ready.set()
                 from webapp.throughput import runtime_limits
                 count = runtime_limits(config, self.store.directory)['workers']
-                diagnostic_log.maximum = max(4096, min(256 * 1024, int(config.get('disk_log_budget_mb', 256)) * 1024 ** 2 // 128))
+                log_budget = int(config.get('disk_log_budget_mb', DEFAULTS['disk_log_budget_mb']))
+                diagnostic_log.maximum = max(4096, min(256 * 1024, log_budget * 1024 ** 2 // 128))
                 for old_slot, previous in list(self.processes.items()):
                     code = previous.poll()
                     if code is not None:
@@ -228,7 +230,8 @@ class TaskRunner:
                     roles.discard('regular')
                 if roles:
                     download_starts = role_counts.get('download', 0)
-                    local_slots = range(-2, -2 - max(1, min(8, int(config.get('postprocess_limit', 2)))), -1)
+                    local_limit = max(1, min(8, int(config.get('postprocess_limit', DEFAULTS['postprocess_limit']))))
+                    local_slots = range(-2, -2 - local_limit, -1)
                     for slot in [-1, *local_slots, *range(count)]:
                         role = 'processing' if slot < -1 else 'maintenance' if slot == -1 else 'regular' if slot == 0 else 'download'
                         if role not in roles:

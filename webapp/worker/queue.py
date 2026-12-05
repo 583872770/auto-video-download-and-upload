@@ -6,6 +6,7 @@ import sys
 import time
 import traceback
 import uuid
+from webapp.config.schema import DEFAULTS
 from webapp.diagnostics import event, error_details, safe_text, diagnostic_context, configure_diagnostics, active_task_log
 from webapp.download_policy import failure_evidence, recovery_policy
 from webapp.worker.formatting import format_bytes
@@ -126,8 +127,8 @@ def drain_queue(directory, slot=0, role='all', *, execute_task, store_factory):
                 sys.stdout.flush()
                 sys.stderr.flush()
                 from webapp.maintenance import bounded_task_log
-                maximum = min(int(runtime.get('max_log_mb', 2)) * MIB,
-                              int(runtime.get('disk_log_budget_mb', 256)) * MIB // 64)
+                maximum = min(int(runtime.get('max_log_mb', DEFAULTS['max_log_mb'])) * MIB,
+                              int(runtime.get('disk_log_budget_mb', DEFAULTS['disk_log_budget_mb'])) * MIB // 64)
                 with (diagnostic_context(**task_context),
                       active_task_log(store.directory, slot, task['id']) as log_admitted,
                       bounded_task_log(store.log_path(task['id']), maximum,

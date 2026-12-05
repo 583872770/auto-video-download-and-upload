@@ -331,7 +331,8 @@ class Fleet:
                     item['concurrency']['auth_checked_at'] = auths.get(item['id'], {}).get('checked_at')
                     local = local_counts.get(item['id'], {})
                     item['concurrency']['local_processing'] = dict(queued=local.get('queued', 0),
-                        running=local.get('running', 0), limit=int(configs[item['id']].get('postprocess_limit', 2)))
+                        running=local.get('running', 0),
+                        limit=int(configs[item['id']].get('postprocess_limit', DEFAULTS['postprocess_limit'])))
             if compact:
                 for item in result:
                     item['mode'] = ('cookie_pool' if item['cookie_count'] else

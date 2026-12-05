@@ -19,7 +19,7 @@ import uuid
 
 import psutil
 
-from webapp.config.schema import DISK_DEFAULTS, DISK_FIELDS
+from webapp.config.schema import DEFAULTS, DISK_DEFAULTS, DISK_FIELDS
 from webapp.worker.formatting import format_bytes
 from webapp.db_pool_calculator import target_workers
 
@@ -416,7 +416,7 @@ class DiskBudget:
         return usage, committed
 
     def _processing_scratch(self, db):
-        slots = max(1, min(8, int(self.config.get('postprocess_limit', 2))))
+        slots = max(1, min(8, int(self.config.get('postprocess_limit', DEFAULTS['postprocess_limit']))))
         return db.execute("""
             SELECT COALESCE(SUM(needed), 0) FROM (
                 SELECT MAX(0, CAST(s.value AS INTEGER) - MAX(l.reserved, l.measured)) AS needed
@@ -617,7 +617,7 @@ class DiskBudget:
         # A local file keeps the independent disk watchdog off the remote DB.
         target = self.directory / 'disk-budget-config.json'
         content = json.dumps({**{key: self.config[key] for key in DISK_FIELDS},
-                              'postprocess_limit': self.config.get('postprocess_limit', 2),
+                              'postprocess_limit': self.config.get('postprocess_limit', DEFAULTS['postprocess_limit']),
                               'space_sample': {'at': snapshot['sample_at'], 'free': snapshot['free_bytes'],
                                                'roots': list(map(str, self.external_roots))}})
         if not target.exists() or target.read_text(encoding='utf-8') != content:

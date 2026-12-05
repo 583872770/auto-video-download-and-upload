@@ -4,6 +4,7 @@ from pathlib import Path
 import time
 
 from sqlalchemy import select
+from webapp.config.schema import DEFAULTS
 from webapp.database import settings
 
 
@@ -42,7 +43,8 @@ class ProcessingIdle:
 
     def allowed(self):
         config = self.configuration()
-        return config is not None and max(0, -self.slot - 2) < max(1, min(8, int(config.get('postprocess_limit', 2))))
+        return config is not None and max(0, -self.slot - 2) < max(
+            1, min(8, int(config.get('postprocess_limit', DEFAULTS['postprocess_limit']))))
 
     def configuration(self, *, network=False):
         # Only read control/configuration, never take the admission/queue locks.

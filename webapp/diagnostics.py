@@ -5,6 +5,7 @@ from datetime import datetime
 import json
 import re
 import threading
+from webapp.config.schema import DISK_DEFAULTS
 
 
 _context = ContextVar('diagnostic_context', default={})
@@ -129,7 +130,7 @@ def runtime_log(directory, slot='supervisor', config=None):
         raise ValueError('无效的日志进程编号')
     root = Path(directory).resolve()
     path = safe_path(root / 'logs' / 'instance' / f'{slot}.log', root)
-    budget = int((config or {}).get('disk_log_budget_mb', 256)) * MIB
+    budget = int((config or {}).get('disk_log_budget_mb', DISK_DEFAULTS['disk_log_budget_mb'])) * MIB
     return BoundedLog(path, max(4096, min(256 * 1024, budget // 128)),
                       warning_path=root / 'log-write-warning.json')
 
@@ -230,7 +231,8 @@ def process_diagnostics(directory, slot):
 def configure_diagnostics(config):
     if _sink:
         from webapp.disk_budget import MIB
-        _sink.maximum = max(4096, min(256 * 1024, int(config.get('disk_log_budget_mb', 256)) * MIB // 128))
+        budget = int(config.get('disk_log_budget_mb', DISK_DEFAULTS['disk_log_budget_mb'])) * MIB
+        _sink.maximum = max(4096, min(256 * 1024, budget // 128))
 
 
 @contextmanager

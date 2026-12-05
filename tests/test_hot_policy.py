@@ -109,7 +109,7 @@ class FleetHotPolicyTests(unittest.TestCase):
         self.assertEqual(status, 200, value)
         check.assert_called_once()
         with patch('webapp.environment.require_native_environment', side_effect=lambda config:
-                self.a.fleet.save_policy({'fragment_concurrency':8})):
+                self.a.fleet.save_policy({'fragment_concurrency':7})):
             with self.assertRaisesRegex(ValueError, '策略发生变化'):
                 self.a.fleet.check_local({})
 

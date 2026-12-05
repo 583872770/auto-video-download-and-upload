@@ -77,7 +77,7 @@ class DispatchContract:
         self.assertEqual(self.store.runnable_roles(), {'maintenance', 'regular'})
 
     def test_fragment_concurrency_validation_persistence_and_download_options(self):
-        self.assertEqual(self.client.get('/api/config').json['config']['fragment_concurrency'], 4)
+        self.assertEqual(self.client.get('/api/config').json['config']['fragment_concurrency'], 8)
         for value in (0, 17, True, 2.5, 'bad'):
             result = self.client.put('/api/config', json={'fragment_concurrency': value}, headers=self.headers)
             self.assertEqual(result.status_code, 400, result.json)

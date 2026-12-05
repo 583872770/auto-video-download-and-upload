@@ -617,6 +617,7 @@ class DiskBudgetTests(unittest.TestCase):
                         self.fail('cannot promise the same physical free bytes twice')
 
     def test_oversized_task_remembers_required_capacity(self):
+        self.budget.config['disk_test_budget_gb'] = 16
         with self.assertRaises(DiskPressure):
             with self.budget.lease('test', task='a' * 32) as lease:
                 lease.check(17 * GIB, force=True)
@@ -711,11 +712,11 @@ class DiskWebTests(unittest.TestCase):
         from tests.test_jobs import JobTests
         JobTests.setUp(self)
 
-    def _create_test_download_task(self):
+    def _create_test_download_task(self, **disk_settings):
         """Create a test-mode job using the current task-owned storage scope."""
         from webapp.jobs import Jobs
         response = self.client.put('/api/config', json={'disk_min_free_gb': 0,
-            'disk_resume_free_gb': 0}, headers=self.headers)
+            'disk_resume_free_gb': 0, **disk_settings}, headers=self.headers)
         self.assertEqual(response.status_code, 200, response.json)
         response = self.client.post('/api/jobs', json={'customer': 'Disk test', 'name': 'Recovery',
             'urls': 'npNnbj46_ik', 'delivery': {'storage': {'storage_mode': 'test'}}}, headers=self.headers)
@@ -811,7 +812,8 @@ class DiskWebTests(unittest.TestCase):
 
     def test_budget_release_wakes_waiting_task_without_physical_free_change(self):
         from webapp.database import tasks
-        task=self._create_test_download_task();task=self.store.claim(self.store.owner)
+        self._create_test_download_task(disk_budget_gb=20, disk_test_budget_gb=16)
+        task=self.store.claim(self.store.owner)
         config={**self.store.runtime(),'storage_mode':'test'}
         budget=DiskBudget(self.store.directory,config)
         with budget.lease('test',reserve=budget.limits['test']-GIB):
@@ -971,7 +973,7 @@ class DiskWebTests(unittest.TestCase):
     def test_pressure_wrapped_by_downloader_remains_resource_wait(self):
         from web_worker import execute
         from webapp.disk_budget import DiskLease
-        task = self._create_test_download_task()
+        self._create_test_download_task(disk_budget_gb=20, disk_test_budget_gb=16)
         task = self.store.claim(self.store.owner)
         reserve = DiskBudget._reserve
         reservation_sizes = []

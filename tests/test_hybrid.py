@@ -73,7 +73,7 @@ class HybridTests(unittest.TestCase):
         response = self.clients['beta'].put('/api/config', json={'youtube_start_interval': 180},
                                            headers=self.headers['beta'])
         self.assertEqual(response.status_code, 200, response.json)
-        self.assertEqual(self.a.fleet.local_settings()['config']['youtube_start_interval'], 120)
+        self.assertEqual(self.a.fleet.local_settings()['config']['youtube_start_interval'], 50)
         self.assertEqual(self.b.fleet.local_settings()['config']['youtube_start_interval'], 180)
 
     def test_node_settings_rpc_is_local_and_cannot_manage_accounts_or_jobs(self):
@@ -82,7 +82,7 @@ class HybridTests(unittest.TestCase):
         response = client.put('/api/config', json={'youtube_start_interval': 90}, headers=headers)
         self.assertEqual(response.status_code, 200, response.json)
         self.assertEqual(self.a.fleet.local_settings()['config']['youtube_start_interval'], 90)
-        self.assertEqual(self.b.fleet.local_settings()['config']['youtube_start_interval'], 120)
+        self.assertEqual(self.b.fleet.local_settings()['config']['youtube_start_interval'], 50)
         self.assertEqual(client.put('/api/config', json={'youtube_start_interval': 60}).status_code, 403)
         self.assertEqual(client.put('/api/config', json={'youtube_start_interval': 60},
                                     headers={'Authorization': 'Bearer wrong'}).status_code, 403)
@@ -311,7 +311,7 @@ class HybridTests(unittest.TestCase):
             db.execute(instances.update().where(instances.c.id == 'beta').values(heartbeat=0))
         restarted = create_app(self.root / 'beta/config.yaml', self.b.directory, start_worker=False,
             role='hybrid', instance_id='beta', database_url=self.url)
-        self.assertEqual(restarted.extensions['fleet'].local_settings()['config']['youtube_start_interval'], 120)
+        self.assertEqual(restarted.extensions['fleet'].local_settings()['config']['youtube_start_interval'], 50)
         self.assertEqual(self.a.fleet.local_settings()['config']['youtube_start_interval'], 180)
 
 
