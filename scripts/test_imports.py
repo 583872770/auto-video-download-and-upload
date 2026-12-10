@@ -38,7 +38,7 @@ if __name__ == '__main__':
         # Routes
         'webapp.clash_routes',
         'webapp.fleet_routes',
-        'webapp.statistics_routes',
+        'webapp.job_file_export',
 
         # Auth
         'webapp.console_auth',

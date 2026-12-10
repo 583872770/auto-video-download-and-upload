@@ -34,11 +34,6 @@ export const router = createRouter({
       meta: { title: '下载实例' },
     },
     {
-      path: '/statistics',
-      component: () => import('./features/statistics/StatisticsPage.vue'),
-      meta: { title: '交付与账单' },
-    },
-    {
       path: '/proxy',
       component: () => import('./features/proxy/ProxyPage.vue'),
       meta: { title: '网络与代理' },

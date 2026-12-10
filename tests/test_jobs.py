@@ -151,7 +151,7 @@ class JobTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.json)
         self.assertEqual(self.detail(a)['total'], 0)
         self.assertEqual(self.detail(a)['file_bytes_exact'], '100')
-        self.assertEqual(self.client.get('/api/statistics').json['summary']['succeeded'], 1)
+        self.assertEqual(self.store.statistics.session(task['payload']['download_session_id'])['succeeded'], 1)
         self.assertEqual(self.detail(b)['file_bytes_exact'], '0')
         self.assertTrue(first.exists())
         response = self.client.post(f'/api/jobs/{a}/videos', json={'urls': 'npNnbj46_ik'}, headers=self.headers)

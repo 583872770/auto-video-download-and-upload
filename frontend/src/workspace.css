@@ -31,11 +31,6 @@
 .content > .card {
   margin-bottom: 20px;
 }
-.ledger-row {
-  border-bottom: 1px solid var(--line);
-  padding: 18px 0;
-  overflow-wrap: anywhere;
-}
 .metrics {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));

@@ -58,7 +58,7 @@
 
 ## 前端开发
 
-Vue 工作区统一使用 `components/WorkspaceShell.vue` 和 `router.ts`，覆盖实例设置 `/settings`、任务中心 `/jobs`、任务详情 `/jobs/<任务编号>`、下载工作台 `/workbench`、执行日志 `/logs`、账号 `/accounts`、实例 `/instances`、统计账单 `/statistics`、代理 `/proxy` 及部署 `/deployment`。文件查看并入任务中心，独立素材库前端页面及专属组件已移除。登录与管理账户 `/login`、独立部署恢复 `/setup` 使用独立布局。任务详情使用路径参数，页签使用 `?tab=settings` 等参数。页面按路由分包加载。
+Vue 工作区统一使用 `components/WorkspaceShell.vue` 和 `router.ts`，覆盖实例设置 `/settings`、任务中心 `/jobs`、任务详情 `/jobs/<任务编号>`、下载工作台 `/workbench`、执行日志 `/logs`、账号 `/accounts`、实例 `/instances`、代理 `/proxy` 及部署 `/deployment`。交付和账单只在任务中心展示，独立统计账单页面已移除。文件查看并入任务中心，独立素材库前端页面及专属组件已移除。登录与管理账户 `/login`、独立部署恢复 `/setup` 使用独立布局。任务详情使用路径参数，页签使用 `?tab=settings` 等参数。页面按路由分包加载。
 
 实例设置组件按下载、并发保护、空间日志和诊断划分；任务组件按列表、详情、表单、视频清单、导入及确认操作划分。交付要求与文件保存由任务表单维护，字幕和媒体预览、执行日志、对话框及离页草稿保护复用公共组件。任务的创建请求编号在失败重试时保持不变；编辑继续携带 `edit_version`，冲突时保留输入，明确核对后才采用新版本。
 
@@ -112,6 +112,6 @@ cd ..
 
 后端变更按影响运行模块导入、`docker/check_startup.py` 和相应业务回归；前端变更检查 JavaScript 与页面行为；部署变更检查 Compose 解析及打包。单纯文档移动检查本地链接、标题锚点、原型路径和仓库引用，无需启动下载或连接生产服务。
 
-前端浏览器回归使用隔离 SQLite 和临时目录：`python scripts/verify/verify_frontend_workspace_ui.py` 检查路由、未确认写入重试、部分导入失败、任务中心文件入口和手机布局；`python scripts/verify/verify_frontend_execution_ui.py` 检查两个实例的工作台启停、过期返回、慢容量请求、日志来源及操作确认；`python scripts/verify/verify_task_results_ui.py` 检查真实媒体和字幕预览、验收、留样策略与手机布局；`python scripts/verify/verify_frontend_settings_ui.py` 检查设置保存与实例隔离；`python scripts/verify/verify_frontend_management_ui.py` 检查账号冲突、导入预览、密钥、Cookie 导出、账号池与节奏独立保存、代理、实例、账单、部署和独立恢复页。无需启动真实下载或连接业务数据库。
+前端浏览器回归使用隔离 SQLite 和临时目录：`python scripts/verify/verify_frontend_workspace_ui.py` 检查路由、未确认写入重试、部分导入失败、任务中心文件入口和手机布局；`python scripts/verify/verify_frontend_execution_ui.py` 检查两个实例的工作台启停、过期返回、慢容量请求、日志来源及操作确认；`python scripts/verify/verify_task_results_ui.py` 检查真实媒体和字幕预览、验收、留样策略与手机布局；`python scripts/verify/verify_frontend_settings_ui.py` 检查设置保存与实例隔离；`python scripts/verify/verify_frontend_management_ui.py` 检查账号冲突、导入预览、密钥、Cookie 导出、账号池与节奏独立保存、代理、实例、部署和独立恢复页。无需启动真实下载或连接业务数据库。
 
 模块拆分完成后直接维护本手册，不再保留逐批迁移计划和重复验收报告。

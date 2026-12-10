@@ -20,7 +20,7 @@ class RedesignContract:
     def save(self, identity, **data):
         return self.client.put('/api/jobs/' + identity, json=data, headers=self.headers)
 
-    def test_one_estimate_for_all_pages_free_and_pending_prices_remain_distinct(self):
+    def test_task_estimates_keep_free_and_pending_prices_distinct(self):
         a, b = self.create(price='100'), self.create('List B', price='200')
         free, pending = self.create('Free', price='0'), self.create('Pending')
         for identity in (a, b):
@@ -33,19 +33,11 @@ class RedesignContract:
             self.store.finish(task['id'], result={}, worker_id=self.store.owner)
         self.assertEqual([self.detail(key)['amount'] for key in (a, b, free, pending)], ['0.10', '0.20', '0.00', None])
         summary = self.client.get('/api/jobs/summary').json
-        stats = self.client.get('/api/statistics').json
-        self.assertEqual((summary['amount'], stats['summary']['amount'], stats['billing']['amount']), ('0.30',)*3)
+        self.assertEqual(summary['amount'], '0.30')
         self.assertEqual(summary['unset'], 1)
-        self.assertTrue(all(row['amount'] is None for row in stats['items']))
-        filtered = self.client.get('/api/statistics?q=not-a-session').json
-        self.assertEqual(filtered['items'], [])
-        self.assertEqual(filtered['billing']['amount'], '0.30')
         self.control(a, 'archive')
         self.control(b, 'delete')
         self.assertEqual(self.client.get('/api/jobs/summary').json['amount'], '0.30')
-        self.assertEqual(self.client.get('/api/statistics').json['summary']['amount'], '0.30')
-        rows = {row['id']: row for row in self.client.get('/api/statistics/lists').json['items']}
-        self.assertEqual((rows[free]['amount'], rows[pending]['amount']), ('0.00', None))
 
     def test_legacy_writes_cannot_bypass_job_rules_or_price_state(self):
         identity = self.create()

@@ -719,7 +719,7 @@ def register_jobs(app, store, settings, preflight):
         kind=request.args.get('kind','ids')
         if kind not in ('ids','failed','bill'):
             raise ValueError('请选择有效导出类型。')
-        from webapp.statistics_routes import csv_cell
+        from webapp.job_file_export import csv_cell
         @stream_with_context
         def generate():
             yield '\ufeff'

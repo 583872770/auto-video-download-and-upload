@@ -11,7 +11,6 @@ def register_pages_routes(context):
     @app.get('/logs')
     @app.get('/accounts')
     @app.get('/instances')
-    @app.get('/statistics')
     @app.get('/proxy')
     @app.get('/deployment')
     def workspace_page():

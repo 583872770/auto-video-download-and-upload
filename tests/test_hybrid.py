@@ -142,7 +142,8 @@ class HybridTests(unittest.TestCase):
                     with app.test_request_context(path, method=method):
                         self.assertTrue(rpc_allowed())
         for path, method in [('/api/jobs', 'POST'), ('/api/auth/users', 'GET'),
-                             ('/api/statistics', 'GET'), ('/api/jobs/system/status', 'GET'),
+                             ('/api/statistics/lists/' + 'a' * 32 + '/files/export', 'GET'),
+                             ('/api/jobs/system/status', 'GET'),
                              ('/api/clash/proxies/node', 'PUT'), ('/api/youtube/status', 'GET')]:
             with app.test_request_context(path, method=method):
                 self.assertFalse(rpc_allowed(), (path, method))

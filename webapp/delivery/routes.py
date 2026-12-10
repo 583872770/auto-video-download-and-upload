@@ -185,7 +185,7 @@ def register_delivery(app, store):
     def export_artifacts(identity):
         with store.connect() as db:
             jobs.require(db, identity, editable=False)
-        from webapp.statistics_routes import csv_cell
+        from webapp.job_file_export import csv_cell
         @stream_with_context
         def generate():
             yield '\ufeff'

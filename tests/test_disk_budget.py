@@ -20,6 +20,10 @@ import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
 
+from sqlalchemy import select
+
+from webapp.database import download_sessions
+
 from webapp.disk_budget import DiskBudget, DiskPressure, DiskCoordinationBusy, GIB, MIB, file_lock, process_identity, safe_path, size_of
 from webapp.maintenance import BoundedLog
 from tests import test_scale
@@ -768,22 +772,24 @@ class DiskWebTests(unittest.TestCase):
         path = self.store.log_path(task['id'])
         path.write_bytes(b'old log')
         os.utime(path, (time.time() - 48 * 3600,) * 2)
-        before = self.client.get('/api/statistics').json
+        with self.store.connect() as db:
+            before = db.execute(select(download_sessions)).all()
         result = self.client.post('/api/disk/cleanup', headers=self.headers)
         self.assertEqual(result.status_code, 200, result.json)
         self.assertFalse(path.exists())
         self.assertEqual(self.store.get(task['id'])['status'], 'succeeded')
-        self.assertEqual(self.client.get('/api/statistics').json, before)
+        with self.store.connect() as db:
+            self.assertEqual(db.execute(select(download_sessions)).all(), before)
 
     def test_resource_wait_does_not_increment_failure_or_consume_retry(self):
         task = self.store.create('download', {'config':{}, 'base':str(self.root),'urls':['https://youtu.be/npNnbj46_ik']})
         task = self.store.claim(self.store.owner)
+        session_id = task['payload']['download_session_id']
         self.store.release(task['id'], self.store.owner, '磁盘预算不足', resource=True)
         task = self.store.get(task['id'])
         self.assertEqual(task['attempts'], 0)
         self.assertEqual(task['progress']['stage'], 'disk_wait')
-        totals = self.client.get('/api/statistics').json['summary']
-        self.assertEqual(totals['failed'], 0)
+        self.assertEqual(self.store.statistics.session(session_id)['failed'], 0)
 
     def test_known_disk_wait_is_not_claimed_or_dispatched_until_capacity_fits(self):
         response=self.client.put('/api/config',json={'disk_budget_gb':2,'disk_test_budget_gb':1,
@@ -868,7 +874,8 @@ class DiskWebTests(unittest.TestCase):
         self.assertEqual((executions[0][0], executions[0][2]), (task['id'], 1))
         self.assertEqual(saved['status'], 'succeeded')
         self.assertEqual(saved['attempts'], 1)
-        self.assertEqual(self.client.get('/api/statistics').json['summary']['failed'], 0)
+        with self.store.connect() as db:
+            self.assertFalse(db.execute(select(download_sessions.c.id).where(download_sessions.c.failed > 0)).first())
         self.assertEqual(live_snapshot(self.store.progress_cache, 'local')['disk_waiting'], dict(download=0, processing=0))
 
     def test_disk_wait_checks_space_without_reopening_source(self):
@@ -919,7 +926,8 @@ class DiskWebTests(unittest.TestCase):
         self.assertIsNone(saved['progress']['disk_pressure'])
         self.assertLessEqual(saved['progress']['retry_at'] - time.time(), 5)
         self.assertIn('协调繁忙', saved['error'])
-        self.assertEqual(self.client.get('/api/statistics').json['summary']['failed'], 0)
+        with self.store.connect() as db:
+            self.assertFalse(db.execute(select(download_sessions.c.id).where(download_sessions.c.failed > 0)).first())
 
     def test_queued_partial_receipt_and_retry_both_release_crashed_reservation(self):
         task = self._create_test_download_task()

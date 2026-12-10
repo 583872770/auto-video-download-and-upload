@@ -32,8 +32,13 @@ class FrontendTests(unittest.TestCase):
     def test_business_pages_share_authenticated_shell_without_legacy_scripts(self):
         self.setup_admin()
         bundle = dict(script='frontend/main.js', styles=[], preload=[])
+        for path in ('/statistics', '/api/statistics', '/api/statistics/export', '/api/statistics/lists',
+                     '/api/statistics/lists/export', '/api/statistics/sessions/' + 'a' * 32,
+                     '/api/statistics/sessions/' + 'a' * 32 + '/export'):
+            with self.subTest(removed=path):
+                self.assertEqual(self.client.get(path).status_code, 404)
         for path in ('/', '/jobs', '/jobs/' + 'a' * 32, '/workbench', '/logs',
-                     '/accounts', '/instances', '/statistics', '/proxy', '/deployment'):
+                     '/accounts', '/instances', '/proxy', '/deployment'):
             with self.subTest(path=path):
                 self.assertEqual(self.app.test_client().get(path).location, '/login')
                 with patch('webapp.frontend.assets', return_value=bundle):

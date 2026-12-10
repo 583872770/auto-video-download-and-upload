@@ -178,8 +178,8 @@ def build_application(import_name, config_path=None, state_dir=None, *, start_wo
     from webapp.clash_routes import register_clash
     register_clash(app, context.clash, context.store, context.media_lock, context.settings_lock,
                    context.settings, context.config_path, context.sync_runtime)
-    from webapp.statistics_routes import register_statistics
-    register_statistics(app, context.store)
+    from webapp.job_file_export import register_job_file_export
+    register_job_file_export(app, context.store)
     from webapp.jobs import register_jobs
     from webapp.workbench import register_workbench
     register_jobs(app, context.store, context.settings, preflight.job_preflight)

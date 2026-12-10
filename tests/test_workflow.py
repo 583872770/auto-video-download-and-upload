@@ -54,7 +54,7 @@ class WorkflowTests(unittest.TestCase):
         self.store.finish(imported['id'], result=result, worker_id=self.store.owner)
         self.assertIsNone(self.store.claim(self.store.owner, actions=('download',)))
         self.assertFalse(self.store.download_connection_busy())
-        row = self.client.get('/api/statistics/lists').json['items'][0]
+        row = self.detail(identity)
         self.assertEqual((row['name'], row['customer'], row['queued']), ('client.txt', 'Client A', 1))
         self.assertEqual(result['invalid'], 1)
         self.assertEqual(self.client.put('/api/config', json={'proxy_mode': 'manual'}, headers=self.headers).status_code, 200)
@@ -108,10 +108,10 @@ class WorkflowTests(unittest.TestCase):
         response = self.client.put(job_route, json={'customer': '=Client A', 'name': 'List One', 'price': '15000',
             'unit': 'GB', 'edit_version': self.client.get(job_route).json['edit_version']}, headers=self.headers)
         self.assertEqual(response.status_code, 200, response.json)
-        row = self.client.get('/api/statistics/lists?q=Client').json['items'][0]
+        row = self.detail(identity)
         self.assertEqual((row['file_count'], row['file_bytes'], row['test_file_bytes'], row['amount']), (1, 1000, 2000, '0.02'))
-        self.assertEqual((row['succeeded'], row['test_succeeded'], row['failed']), (1, 1, 1))
-        exported = self.client.get('/api/statistics/lists/export').data.decode('utf-8-sig')
+        self.assertEqual((row['succeeded'], row['test_succeeded'], row['failed']), (2, 1, 1))
+        exported = self.client.get(job_route + '/export?kind=bill').data.decode('utf-8-sig')
         self.assertIn("'=Client A", exported)
         testing = self.client.get(route + '/files/export?kind=test').data.decode('utf-8-sig')
         self.assertIn('2000', testing)
@@ -125,12 +125,15 @@ class WorkflowTests(unittest.TestCase):
         with self.store.connect() as db:
             db.execute(download_lists.update().where(download_lists.c.id == identity).values(file_bytes=2**53+1))
         other = self.enqueue('2Gu7q-KUXCk')['batch_id']
-        rows = self.store.lists.page(limit=1)
+        from webapp.jobs import Jobs
+        jobs = Jobs(self.store)
+        rows = jobs.page(limit=1)
         self.assertEqual(rows['items'][0]['id'], other)
-        next_row = self.store.lists.page(rows['next_cursor'], limit=1)['items'][0]
+        next_row = jobs.page(cursor=rows['next_cursor'], limit=1)['items'][0]
         self.assertEqual(next_row['file_bytes_exact'], str(2**53+1))
-        exported = list(csv.reader(StringIO(self.client.get('/api/statistics/lists/export').data.decode('utf-8-sig'))))
-        self.assertIn(str(2**53+1), exported[2])
+        response = self.client.get(f'/api/jobs/{identity}/export?kind=bill')
+        exported = list(csv.reader(StringIO(response.data.decode('utf-8-sig'))))
+        self.assertIn(str(2**53+1), exported[1])
 
     def test_unreleased_backlog_uses_batch_counters_without_scanning_tasks(self):
         from sqlalchemy import event

@@ -12,7 +12,6 @@ from webapp.database import deliveries, download_sessions as sessions, session_t
 from webapp.task_sources import SOURCES
 
 
-COUNTERS = ('attempted', 'running', 'succeeded', 'failed', 'skipped', 'test_succeeded', 'file_count', 'file_bytes')
 OUTCOMES = ('running', 'succeeded', 'failed', 'skipped', 'test_succeeded')
 UNITS = {'GB': 1000 ** 3, 'GiB': 1024 ** 3}
 DELIVERY_WINDOW_SECONDS = 24 * 60 * 60
@@ -394,42 +393,6 @@ class DownloadStatistics:
                 self.store._counter(db, scope, prefix + '_bytes', size)
         return True
 
-    def session_rows(self, db, cursor=None, query='', limit=21):
-        statement = session_select().order_by(sessions.c.seq.desc()).limit(limit)
-        if cursor:
-            statement = statement.where(sessions.c.seq < self.cursor(cursor))
-        if query:
-            statement = statement.where(sessions.c.label.contains(query[:200], autoescape=True))
-        return db.execute(statement).mappings().all()
-
-    def overview(self, cursor=None, query=''):
-        with self.store.connect() as db:
-            rows = self.session_rows(db, cursor, query)
-            condition = sessions.c.label.contains(query[:200], autoescape=True) if query else True
-            totals = db.execute(select(*(func.coalesce(func.sum(sessions.c[key]), 0).label(key) for key in COUNTERS))
-                .where(condition)).mappings().one()
-            test_summary = db.execute(select(
-                func.coalesce(func.sum(test_totals.c.test_file_count), 0).label('test_file_count'),
-                func.coalesce(func.sum(test_totals.c.test_file_bytes), 0).label('test_file_bytes'))
-                .select_from(test_totals.join(sessions, sessions.c.id == test_totals.c.session_id))
-                .where(condition)).mappings().one()
-            from webapp.billing import BillingService
-            billing = BillingService(self.store).summary(db)
-            active_id = db.execute(select(sessions.c.id).where(sessions.c.status.in_(('active', 'stopping')))
-                .order_by(sessions.c.seq.desc()).limit(1)).scalar_one_or_none()
-            active = db.execute(session_select().where(sessions.c.id == active_id, condition)).mappings().first() if active_id else None
-            since = db.execute(select(settings.c.value).where(settings.c.key == 'download_statistics_since')).scalar_one()
-            test_since = db.execute(select(settings.c.value).where(settings.c.key == 'download_test_statistics_since')).scalar_one()
-        return {'summary': {**with_test_sizes({**{key: int(value) for key, value in totals.items()}, **test_summary}),
-                            'file_bytes_exact': str(int(totals['file_bytes'])),
-                            'amount': billing['amount'], 'unpriced_bytes': billing['unpriced_bytes'],
-                            'billing_scope': billing['scope']},
-                'active': describe(active) if active else None,
-                'items': [describe(row) for row in rows[:20]], 'next_cursor': str(rows[19]['seq']) if len(rows) > 20 else None,
-                'tracking_since': since, 'test_tracking_since': test_since,
-                'billing': billing}
-
-
     @staticmethod
     def cursor(value):
         try:
@@ -444,28 +407,3 @@ class DownloadStatistics:
         with self.store.connect() as db:
             row = db.execute(session_select().where(sessions.c.id == identity)).mappings().first()
         return describe(row) if row else None
-
-    def details(self, identity, *, kind='files', cursor=None, limit=50):
-        if kind not in ('files', 'test_files', 'failed', 'tasks'):
-            raise ValueError('请选择交付文件、测试文件、失败任务或全部任务。')
-        table = deliveries if kind == 'files' else test_files if kind == 'test_files' else session_tasks
-        statement = select(table).where(table.c.session_id == identity).order_by(table.c.seq.desc()).limit(limit + 1)
-        if kind == 'failed':
-            statement = statement.where(table.c.status == 'failed')
-        if cursor:
-            statement = statement.where(table.c.seq < self.cursor(cursor))
-        with self.store.connect() as db:
-            rows = db.execute(statement).mappings().all()
-        return {'items': [{**dict(row), **({'size_exact': str(row['size'])} if kind in ('files', 'test_files') else {})}
-                          for row in rows[:limit]],
-                'next_cursor': str(rows[limit - 1]['seq']) if len(rows) > limit else None}
-
-    def update(self, identity, data):
-        if set(data) - {'label'}:
-            raise ValueError('会话仅记录运行情况；请在任务中心调整任务单价和计费单位。')
-        label = data.get('label', '')
-        if not isinstance(label, str) or len(label) > 200:
-            raise ValueError('客户 / 清单备注最多 200 个字符。')
-        with self.store.connect() as db:
-            db.execute(sessions.update().where(sessions.c.id == identity).values(label=label.strip()))
-        return self.session(identity)

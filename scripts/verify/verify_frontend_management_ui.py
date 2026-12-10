@@ -1,7 +1,7 @@
 """Vue management workflows against isolated fleet HTTP servers and SQLite.
 
 External database probes, Mihomo and browser login are stubbed; routing,
-authentication, versions, forwarding, persistence, CSRF and billing APIs are real.
+authentication, versions, forwarding, persistence and CSRF are real.
 """
 import base64
 from contextlib import ExitStack
@@ -109,23 +109,6 @@ def main(*, settings_only=False):
                                    data={'cookie': (BytesIO(cookie), 'fixture.txt'), 'confirmed': 'true', 'version': '1'})
             assert response.status_code == 201, response.json
             accounts.append(identity)
-
-        # A genuine execution session, no network download.
-        store = apps['alpha'].extensions['task_store']
-        settings = apps['alpha'].extensions['fleet'].local_settings()
-        store.set_download_settings(settings['config'], root / 'alpha', store.directory / 'clash')
-        store.create('download', {'base': str(root / 'alpha'), 'urls': ['https://youtu.be/npNnbj46_ik']})
-        with store.connect() as db:
-            store.fleet.activate(db)
-        store.set_downloads_paused(False)
-        store.fleet.control('alpha', {'action': 'resume'})
-        task = store.claim(store.owner)
-        assert task, 'Session fixture did not claim'
-        final = root / 'alpha' / 'fixture.mp4'
-        final.write_bytes(b'x' * 1234)
-        store.statistics.record_file(task['id'], final, 'npNnbj46_ik', 'Fixture video')
-        store.finish(task['id'], result={}, worker_id=store.owner)
-        store.fleet.control('alpha', {'action': 'drain'})
 
         # A separate setup gateway must work without a business application/database.
         recovery = DeploymentGateway(root / 'recovery.yaml', root / 'recovery', load_environment=False)
@@ -362,23 +345,6 @@ def main(*, settings_only=False):
                 assert gateways['beta'].profile['mysql_password'] == 'mysql-fixture-secret'
                 page.screenshot(path=str(output / 'deployment.png'), full_page=True)
 
-                page.goto(base + '/statistics')
-                expect(page.get_by_role('heading', name='交付与账单', exact=True)).to_be_visible()
-                page.get_by_label('账本范围', exact=True).select_option('sessions')
-                page.get_by_role('button', name=re.compile('下载会话 #')).first.click()
-                session = page.get_by_role('dialog', name='执行会话明细', exact=True)
-                expect(session).to_contain_text('Fixture video')
-                session.get_by_label('会话备注', exact=True).fill('Reviewed session')
-                # Live session refreshes must preserve an unsaved label draft.
-                with page.expect_response(lambda response: '/api/statistics/sessions/' in response.url and response.request.method == 'GET'):
-                    pass
-                expect(session.get_by_label('会话备注', exact=True)).to_have_value('Reviewed session')
-                session.get_by_role('button', name='保存备注', exact=True).click()
-                expect(session.get_by_role('button', name='保存备注', exact=True)).to_be_disabled()
-                session.get_by_role('button', name='关闭对话框', exact=True).click()
-                expect(page.get_by_role('button', name='Reviewed session', exact=True)).to_be_visible()
-                page.screenshot(path=str(output / 'statistics.png'), full_page=True)
-
                 # Login failures remain visible; the form can be retried without reload loops.
                 anonymous = browser.new_page(viewport={'width': 390, 'height': 844})
                 anonymous.on('pageerror', lambda error: errors.append(str(error)))
@@ -412,7 +378,7 @@ def main(*, settings_only=False):
                 setup.screenshot(path=str(output / 'setup-390.png'), full_page=True)
                 setup.close()
 
-                for path in ('accounts','instances','proxy','deployment','statistics','login'):
+                for path in ('accounts','instances','proxy','deployment','login'):
                     page.goto(base+'/'+path+'?instance_id=beta')
                     page.set_viewport_size({'width':390,'height':844})
                     expect(page.get_by_role('heading',level=1)).to_be_visible()
@@ -420,7 +386,7 @@ def main(*, settings_only=False):
                     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), f'{path}: mobile overflow'
                     page.screenshot(path=str(output/f'{path}-390.png'),full_page=True)
 
-                global_requests = [r for r in requests if PREFIX in r.url or '/api/statistics' in r.url or '/api/instances' in r.url]
+                global_requests = [r for r in requests if PREFIX in r.url or '/api/instances' in r.url]
                 assert global_requests and all('x-instance-id' not in r.headers for r in global_requests)
                 assert not errors, errors
                 browser.close()

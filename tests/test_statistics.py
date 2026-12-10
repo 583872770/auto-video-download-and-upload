@@ -1,25 +1,19 @@
 """Billing follows durable final files, with transactional pause/retry boundaries."""
 from concurrent.futures import ThreadPoolExecutor
-from decimal import Decimal
-import http.server
 import csv
 from io import StringIO
 import json
-from pathlib import Path
-import threading
 import unittest
 from unittest.mock import patch
 
-from sqlalchemy import event, select
+from sqlalchemy import func, select
 from sqlalchemy.exc import OperationalError
 
 from tests import test_scale
 from tests.test_mysql import StandaloneMySQLFixture
 from webapp.database import (deliveries, download_lists, download_sessions,
-                             settings, tasks, test_files, test_totals)
-from webapp.statistics import describe
+                             tasks, test_files, test_totals)
 from webapp.store import TaskStore
-from web_worker import execute
 
 
 class StatisticsContract:
@@ -32,11 +26,6 @@ class StatisticsContract:
         return self.store.create('download', {'config': {'path': 'videos', 'proxy_mode': 'direct', **config},
             'base': str(self.root), 'batch_id': batch_id,
             'urls': ['https://www.youtube.com/watch?v=' + video]})
-
-    def overview(self):
-        response = self.client.get('/api/statistics')
-        self.assertEqual(response.status_code, 200, response.json)
-        return response.json
 
     def claim(self):
         return self.store.claim(self.store.owner)
@@ -79,11 +68,8 @@ class StatisticsContract:
         self.store.set_downloads_paused(True)
         self.assertEqual(self.store.statistics.session(new_id)['status'], 'paused')
         self.assertEqual(self.store.statistics.session(identity), closed)
-        overview = self.overview()
-        self.assertEqual((overview['summary']['file_count'], overview['summary']['file_bytes']), (2, 18023))
-        self.assertEqual(len(overview['items']), 2)
-        self.assertIsNone(overview['active'])
-        self.assertEqual(TaskStore(self.store.directory).statistics.overview()['summary'], overview['summary'])
+        reopened = self.store.statistics.session(new_id)
+        self.assertEqual((reopened['status'], reopened['file_count'], reopened['file_bytes']), ('paused', 1, 5678))
 
     def test_retries_do_not_multiply_attempted_count_or_failure_count(self):
         self.job()
@@ -200,90 +186,25 @@ class StatisticsContract:
         with self.store.connect() as db:
             self.assertFalse(db.execute(select(deliveries).where(deliveries.c.task_id == task['id'])).first())
 
-    def test_execution_session_rejects_pricing_fields_and_keeps_totals_intact(self):
-        self.job()
-        job = self.claim()
-        identity = job['payload']['download_session_id']
-        current = self.store.statistics.session(identity)
-        self.assertNotIn('price', current)
-        self.assertNotIn('unit', current)
-        self.store.statistics.record_file(job['id'], self.final_file(size=1000))
-        route = '/api/statistics/sessions/' + identity
-        response = self.client.put(route, json={'price': '15000', 'unit': 'GB', 'label': '客户 A · 清单一'}, headers=self.headers)
-        self.assertEqual(response.status_code, 400, response.json)
-        response = self.client.put(route, json={'label': '客户 A · 清单一'}, headers=self.headers)
-        self.assertEqual(response.status_code, 200, response.json)
-        self.assertIsNone(response.json['session']['amount'])
-        self.assertEqual(response.json['session']['billing_scope'], 'execution_only')
-        before = self.store.statistics.session(identity)
-        for values in ({'price': '-1'}, {'price': 'NaN'}, {'price': 'Infinity'}, {'price': '0.0000001'},
-                       {'price': '1000001'}, {'price': '1', 'unit': 'TB'}, {'price': '1', 'label': 'x' * 201}):
-            self.assertEqual(self.client.put(route, json=values, headers=self.headers).status_code, 400, values)
-            self.assertEqual(self.store.statistics.session(identity), before)
-        self.assertEqual(self.client.get('/api/statistics/sessions/missing').status_code, 404)
-        self.assertEqual(self.client.get('/api/statistics?cursor=invalid').status_code, 400)
-        self.assertEqual(self.client.get(route + '?kind=invalid').status_code, 400)
-
-    def test_paginated_exports_keep_exact_bytes_and_neutralize_spreadsheet_formulas(self):
-        self.job()
+    def test_paginated_task_file_export_keeps_exact_bytes_and_neutralizes_formulas(self):
+        batch = 'a' * 32
+        with self.store.connect() as db:
+            self.store.lists.create(db, batch, {}, 'Task export')
+            db.execute(download_lists.update().where(download_lists.c.id == batch).values(released=1))
+        self.job(batch_id=batch)
         job = self.claim()
         identity = job['payload']['download_session_id']
         with self.store.connect() as db:
             db.execute(deliveries.insert(), [{'id': f'{index:064d}', 'seq': index + 1, 'session_id': identity,
                 'task_id': job['id'], 'video_id': 'npNnbj46_ik', 'title': '=unsafe-formula',
-                'path': f'videos/{index}.mp4', 'size': 1000 + index, 'created_at': '2026-10-24T12:00:00+08:00'}
+                'path': f'videos/{index}.mp4', 'size': 2**53 + index, 'created_at': '2026-10-24T12:00:00+08:00'}
                 for index in range(1003)])
-        route = '/api/statistics/sessions/' + identity
-        first = self.client.get(route).json
-        self.assertEqual(len(first['items']), 50)
-        second = self.client.get(route + '?cursor=' + first['next_cursor']).json
-        self.assertFalse({row['id'] for row in first['items']} & {row['id'] for row in second['items']})
-        exported = self.client.get(route + '/export')
-        self.assertEqual(exported.status_code, 200)
-        text = exported.data.decode('utf-8-sig')
-        self.assertEqual(len(text.splitlines()), 1004)
-        self.assertIn("'=unsafe-formula", text)
-        self.assertIn(',2002,0.000002002,', text)
-        failed = self.client.get(route + '/export?kind=failed')
-        self.assertEqual(len(failed.data.decode('utf-8-sig').splitlines()), 1)
-
-    def test_dashboard_reads_only_statistics_tables_not_entire_task_history(self):
-        self.job()
-        self.claim()
-        statements = []
-
-        def sql(db, cursor, statement, parameters, context, many):
-            statements.append(statement.lower())
-
-        event.listen(self.store.db.engine, 'before_cursor_execute', sql)
-        try:
-            self.overview()
-        finally:
-            event.remove(self.store.db.engine, 'before_cursor_execute', sql)
-        self.assertFalse(any(any(table in statement for table in ('from tasks', 'from download_deliveries', 'from download_test_files'))
-                             for statement in statements))
-
-    def test_customer_filter_and_summary_export_combine_execution_sessions(self):
-        for video, label in [('npNnbj46_ik', '客户 A 清单一'),
-                             ('2Gu7q-KUXCk', '客户 B'), ('WMu6ANTg8mk', '客户 A 清单二')]:
-            self.job(video)
-            job = self.claim()
-            self.store.statistics.record_file(job['id'], self.final_file(video + '.mp4', 1000))
-            self.store.statistics.update(job['payload']['download_session_id'], {'label': label})
-            self.store.finish(job['id'], result={}, worker_id=self.store.owner)
-            # Separate customer labels belong to distinct executor sessions.
-            self.store.set_downloads_paused(True)
-            self.store.set_downloads_paused(False)
-        filtered = self.client.get('/api/statistics', query_string={'q': '客户 A'}).json
-        self.assertEqual(len(filtered['items']), 2)
-        self.assertEqual((filtered['summary']['file_count'], filtered['summary']['file_bytes']), (2, 2000))
-        self.assertEqual(filtered['summary']['amount'], '0.00')  # Unassigned legacy executions cannot invent a customer bill.
-        summary = self.client.get('/api/statistics/export', query_string={'q': '客户 A'}).data.decode('utf-8-sig')
-        self.assertEqual(len(summary.splitlines()), 3)
-        self.assertNotIn('客户 B', summary)
-        self.assertIn(',1,1,0,0,0,0,1,1000,', summary)  # Numeric zeroes survive CSV export.
-        literal = self.client.get('/api/statistics', query_string={'q': '%'}).json
-        self.assertEqual(literal['items'], [])
+        response = self.client.get(f'/api/statistics/lists/{batch}/files/export')
+        self.assertEqual(response.status_code, 200)
+        rows = list(csv.DictReader(StringIO(response.data.decode('utf-8-sig'))))
+        self.assertEqual(len(rows), 1003)
+        self.assertEqual({row['精确字节'] for row in rows}, {str(2**53 + i) for i in range(1003)})
+        self.assertTrue(all(row['标题'] == "'=unsafe-formula" for row in rows))
 
     def test_large_billing_totals_preserve_bytes_beyond_browser_number_precision(self):
         self.job()
@@ -291,19 +212,16 @@ class StatisticsContract:
         size = 9007199254740993
         with self.store.connect() as db:
             db.execute(download_sessions.update().where(download_sessions.c.id == identity).values(file_bytes=size))
-        data = self.overview()
-        self.assertEqual(data['summary']['file_bytes_exact'], str(size))
-        self.assertEqual(data['items'][0]['file_bytes_exact'], str(size))
-        self.assertIsNone(data['items'][0]['amount'])
-        self.assertEqual(data['billing']['amount'], '0.00')
+        session = self.store.statistics.session(identity)
+        self.assertEqual(session['file_bytes_exact'], str(size))
+        self.assertIsNone(session['amount'])
+        self.assertEqual(self.client.get('/api/jobs/summary').json['amount'], '0.00')
 
     def test_deleted_test_files_accumulate_per_session_and_never_increase_billing(self):
-        for video, label, size in [('npNnbj46_ik', '客户 A 测试一', 12345), ('2Gu7q-KUXCk', '客户 B 测试', 4567),
-                                   ('WMu6ANTg8mk', '客户 A 测试二', 6789)]:
+        for video, size in [('npNnbj46_ik', 12345), ('2Gu7q-KUXCk', 4567), ('WMu6ANTg8mk', 6789)]:
             self.job(video, storage_mode='test')
             job = self.claim()
             identity = job['payload']['download_session_id']
-            self.store.statistics.update(identity, {'label': label})
             path = self.final_file(video + '.mp4', size)
             with ThreadPoolExecutor(2) as pool:
                 results = list(pool.map(lambda _: self.store.statistics.record_file(job['id'], path, video,
@@ -324,25 +242,13 @@ class StatisticsContract:
             self.assertEqual((row['test_succeeded'], row['test_file_count'], row['test_file_bytes']), (1, 1, size))
             self.assertEqual((row['file_count'], row['file_bytes'], row['amount']), (0, 0, None))
             self.assertEqual(row['success_rate'], 100)
-            detail = self.client.get('/api/statistics/sessions/' + identity + '?kind=test_files').json
-            self.assertEqual((len(detail['items']), detail['items'][0]['size_exact']), (1, str(size)))
-            self.assertEqual(self.client.get('/api/statistics/sessions/' + identity).json['items'], [])
-            exported = self.client.get('/api/statistics/sessions/' + identity + '/export?kind=test_files').data.decode('utf-8-sig')
-            rows = list(csv.DictReader(StringIO(exported)))
-            self.assertEqual(rows[0]['精确字节数'], str(size))
-            self.assertNotIn('单价(元/单位)', rows[0])
-            self.assertIn('不计费', rows[0]['保存方式'])
             self.store.set_downloads_paused(True)
             self.store.set_downloads_paused(False)
-        filtered = self.client.get('/api/statistics', query_string={'q': '客户 A'}).json
-        summary = filtered['summary']
-        self.assertEqual((summary['test_file_count'], summary['test_file_bytes'], summary['downloaded_file_bytes']), (2, 19134, 19134))
-        self.assertEqual(summary['amount'], '0.00')
-        self.assertEqual(self.overview()['summary']['test_file_bytes'], 23701)
-        self.assertEqual(TaskStore(self.store.directory).statistics.overview()['summary']['test_file_count'], 3)
-        exported = self.client.get('/api/statistics/export', query_string={'q': '客户 A'}).data.decode('utf-8-sig')
-        rows = list(csv.DictReader(StringIO(exported)))
-        self.assertEqual(sum(int(row['测试精确字节数(不计费)']) for row in rows), 19134)
+        with self.store.connect() as db:
+            totals = db.execute(select(func.sum(test_totals.c.test_file_count),
+                                       func.sum(test_totals.c.test_file_bytes))).one()
+        self.assertEqual(totals, (3, 23701))
+        self.assertEqual(self.client.get('/api/jobs/summary').json['amount'], '0.00')
 
     def test_repeated_test_video_in_distinct_tasks_counts_each_run_and_pause_keeps_sizes(self):
         path = self.final_file(size=8000)
@@ -356,9 +262,8 @@ class StatisticsContract:
             row = self.store.statistics.session(identity)
             self.assertEqual((row['status'], row['test_file_count'], row['test_file_bytes']), ('paused', 1, 8000))
             self.store.set_downloads_paused(False)
-        data = self.overview()
-        self.assertEqual((data['summary']['test_file_count'], data['summary']['test_file_bytes']), (2, 16000))
-        self.assertEqual(len(data['items']), 2)
+        with self.store.connect() as db:
+            self.assertEqual(db.execute(select(func.count()).select_from(test_totals)).scalar_one(), 2)
 
     def test_test_sizes_preserve_large_totals_without_session_billing(self):
         self.job()
@@ -372,12 +277,10 @@ class StatisticsContract:
         size = 9007199254740993
         with self.store.connect() as db:
             db.execute(test_totals.insert().values(session_id=identity, test_file_count=1, test_file_bytes=size))
-        data = self.overview()
-        self.assertEqual(data['summary']['test_file_bytes_exact'], str(size))
-        self.assertEqual(data['items'][0]['test_file_bytes_exact'], str(size))
-        self.assertEqual(data['summary']['downloaded_file_bytes_exact'], str(size + 1000))
-        self.assertEqual(data['summary']['amount'], '0.00')
-        self.assertTrue(data['test_tracking_since'])
+        session = self.store.statistics.session(identity)
+        self.assertEqual(session['test_file_bytes_exact'], str(size))
+        self.assertEqual(session['downloaded_file_bytes_exact'], str(size + 1000))
+        self.assertIsNone(session['amount'])
 
 
 class SQLiteStatisticsTests(StatisticsContract, unittest.TestCase):
@@ -392,7 +295,8 @@ class SQLiteStatisticsTests(StatisticsContract, unittest.TestCase):
             db.execute(tasks.update().where(tasks.c.id == task['id']).values(payload=json.dumps(payload)))
         with self.assertRaisesRegex(ValueError, '任务缺少下载会话'):
             self.store.statistics.record_file(task['id'], self.final_file())
-        self.assertEqual(self.overview()['summary']['file_count'], 0)
+        with self.store.connect() as db:
+            self.assertIsNone(db.execute(select(deliveries.c.id)).first())
 
 
 class MySQLStatisticsTests(StandaloneMySQLFixture, StatisticsContract, unittest.TestCase):

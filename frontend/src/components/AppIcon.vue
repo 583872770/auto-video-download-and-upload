@@ -4,7 +4,6 @@ const paths: Record<string, string> = {
   grid: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
   download: 'M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5',
   media: 'M3 5h18v14H3z M9 9l6 3-6 3z',
-  chart: 'M4 3v18h17M9 16v-5m5 5V6m5 10V9',
   users:
     'M16 21v-3a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v3m14-14a4 4 0 0 1 0 8m6 6v-3a4 4 0 0 0-3-3M13 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0',
   server: 'M3 3h18v7H3z M3 14h18v7H3z M7 6.5h.01M7 17.5h.01',
