@@ -28,4 +28,4 @@
 - 先运行受影响的回归测试，再按改动范围扩大验证。本地启动及代码职责见 [项目说明](README.md) 和 [项目结构](docs/development/project-layout.md)。
 - 涉及待处理队列、交付和清理时，优先运行 `tests.test_processing_batches`、`tests.test_samples` 和 `tests.test_disk_budget`。统计口径改动运行 `tests.test_output_history`。涉及锁和查询性能时，用隔离 MySQL 验证实际并发和真实量级的数据，集成测试通过 `VIDEO_TEST_MYSQL_URL` 连接独立测试环境。
 - 前端变更在 `frontend/` 执行 `npm.cmd run build`。工作台速度图用 [浏览器验证脚本](scripts/verify/verify_workbench_speeds_ui.py) 检查。
-- 发布到测试服务器前核对当前版本、运行状态和在途任务。优先暂停领取并等待在途工作结束，再切换版本。保留回滚版本，恢复切换前的运行状态，并检查容器健康、受影响的页面或接口以及实际下载和交付。发布凭据通过受控渠道使用。
+- 发布到测试服务器前核对当前版本、运行状态和在途任务。候选镜像构建和验证通过后，立即停止应用并切换版本，无需等待在途工作结束。保留回滚版本，恢复切换前的运行状态，并检查容器健康、受影响的页面或接口以及实际下载和交付。发布凭据通过受控渠道使用。
