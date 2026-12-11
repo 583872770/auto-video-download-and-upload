@@ -15,12 +15,10 @@ from yt_dlp.utils import timeconvert
 from webapp.disk_budget import file_lock
 from webapp.resource_pressure import memory_thresholds
 from webapp.throughput import resource_limits
+from webapp.transfer_buffers import FRAGMENT_IO_BLOCK, HLS_FILE_BUFFER, HLS_INSTANCE_BUFFER
 
 
-HLS_FILE_BUFFER = 32 * 1024**2
-HLS_INSTANCE_BUFFER = 256 * 1024**2
 HLS_SHARED_BLOCK = 4 * 1024**2
-FRAGMENT_IO_BLOCK = 256 * 1024
 USAGE = Struct('=I')
 
 

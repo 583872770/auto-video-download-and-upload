@@ -10,6 +10,7 @@ import re
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -22,6 +23,7 @@ from webapp.parallel_http import ParallelYoutubeDL, ParallelHttpFD
 
 CHUNK = 64 * 1024
 DATA = bytes(range(251)) * 3000 + b'last partial chunk'
+REPLACEMENT = bytes(byte ^ 255 for byte in DATA)
 
 
 @contextmanager
@@ -45,6 +47,7 @@ def source(mode='ranges', *, size=CHUNK):
                 state['calls'].append(header)
                 state['counts'][start, end] += 1
                 call = state['counts'][start, end]
+                recovering = state['counts'][0, 0] > 1
                 state['if_ranges'].append(self.headers.get('If-Range'))
                 state['fixture_headers'].append(self.headers.get('X-Fixture'))
                 if not probe:
@@ -55,20 +58,21 @@ def source(mode='ranges', *, size=CHUNK):
                     # Allow independent requests to overlap, and make the first
                     # block slower so results arrive in a different order.
                     time.sleep(.045 if start == 0 else .015)
-                if not probe and (mode in ('throttle', 'unavailable', 'forbidden')
-                        or mode == 'recovery-throttle' and start == 0 and call >= 2):
+                if (not probe and mode in ('throttle', 'unavailable', 'forbidden')
+                        or mode == 'recovery-throttle' and probe and recovering):
                     self.send_response(403 if mode == 'forbidden' else 503 if mode == 'unavailable' else 429)
                     self.send_header('Retry-After', '30')
                     self.send_header('Content-Length', '0')
                     self.end_headers()
                     return
                 invalid = mode in ('wrong-range', 'changed') and not probe and end-start+1 == size
-                serial = mode == 'ignore'
+                serial = mode == 'ignore' or mode == 'recovery-no-range' and probe and recovering
                 if mode == 'reject-parallel' and not probe and end-start+1 == size:
                     # Probe succeeded, but the subsequent source ignores Range.
                     serial = True
                 response_start, response_end = (0, len(DATA)-1) if serial else (start, end)
-                content = DATA[response_start:response_end+1]
+                data = REPLACEMENT if mode == 'recovery-changed' and recovering else DATA
+                content = data[response_start:response_end+1]
                 status = 200 if serial or not match else 206
                 self.send_response(status)
                 if status == 206:
@@ -76,7 +80,9 @@ def source(mode='ranges', *, size=CHUNK):
                     self.send_header('Content-Range', f'bytes {reported_start}-{end}/{len(DATA)}')
                 self.send_header('Content-Length', str(len(content)))
                 self.send_header('Content-Type', 'video/mp4')
-                self.send_header('ETag', '"changed"' if invalid and mode == 'changed' else '"fixture"')
+                if mode != 'recovery-no-etag':
+                    changed = invalid and mode == 'changed' or mode == 'recovery-changed' and recovering
+                    self.send_header('ETag', '"changed"' if changed else '"fixture"')
                 self.end_headers()
                 if mode == 'retry' and not probe and start == size and call == 1:
                     content = content[:len(content)//2]
@@ -84,7 +90,8 @@ def source(mode='ranges', *, size=CHUNK):
                     content = content[:len(content)//2]
                 if mode == 'recovery-throttle' and not probe and start == size and call <= 2:
                     content = content[:len(content)//2]
-                if mode == 'read-timeout' and not probe and start == size and call <= 2:
+                if (mode in ('read-timeout', 'recovery-changed', 'recovery-no-etag', 'recovery-no-range')
+                        and not probe and start == size and call <= 2):
                     state['stopped'].wait(.6)
                 if mode == 'streaming' and not probe and start == 0:
                     half = len(content)//2
@@ -148,10 +155,12 @@ class ParallelHttpTests(unittest.TestCase):
         self.path.write_bytes(DATA[:CHUNK])
         with ParallelYoutubeDL({'quiet':True}) as downloader:
             fd = ParallelHttpFD(downloader, {'file_access_retries':0})
-            stream, _ = fd.open_range_file(str(self.path), CHUNK)
+            stream, _, _ = fd.open_range_file(str(self.path))
             try:
+                stream.write(DATA[:CHUNK])
+                stream.flush()
                 with self.assertRaises(OSError):
-                    fd.open_range_file(str(self.path), 0)
+                    fd.open_range_file(str(self.path))
                 self.assertEqual(self.path.read_bytes(), DATA[:CHUNK])
             finally:
                 stream.close()
@@ -227,6 +236,7 @@ class ParallelHttpTests(unittest.TestCase):
         self.assertGreaterEqual(state['peak'], 2)
 
     def test_range_ignored_during_probe_falls_back_without_duplicate_content(self):
+        Path(str(self.path) + '.part').write_bytes(b'old incorrect bytes')
         with source('ignore') as (url, state):
             self.assertTrue(self.download(url)[0])
         self.assert_file()
@@ -263,10 +273,10 @@ class ParallelHttpTests(unittest.TestCase):
                 self.download(url, hook=lambda value: values.append(dict(value)), overrides={'ignoreerrors': False})
         self.assertFalse(self.path.exists())
         self.assertNotIn('finished', [value['status'] for value in values])
-        # Original range retries, followed by one single-connection attempt.
+        # A range can be retried once in each of the two parallel rounds.
         self.assertLessEqual(max(state['counts'].values()), 4)
 
-    def test_read_timeouts_recover_once_with_one_connection_and_valid_bytes(self):
+    def test_read_timeouts_resume_verified_prefix_at_original_concurrency(self):
         from unittest.mock import patch
         from webapp.parallel_http import ParallelHttpFD
         original = ParallelHttpFD._parallel_download
@@ -279,8 +289,28 @@ class ParallelHttpTests(unittest.TestCase):
         with source('read-timeout') as (url, state), patch.object(ParallelHttpFD, '_parallel_download', download):
             self.assertTrue(self.download(url, overrides={'socket_timeout': .2})[0])
         self.assert_file()
-        self.assertEqual(attempts, [3, 1])
+        self.assertEqual(attempts, [3, 3])
+        self.assertEqual(state['counts'][0, 0], 2)
+        self.assertEqual(state['counts'][0, CHUNK-1], 1)
         self.assertEqual(state['counts'][CHUNK, 2*CHUNK-1], 3)
+
+    def test_recovery_restarts_in_parallel_for_changed_or_unverified_objects(self):
+        for mode, expected in (('recovery-changed', REPLACEMENT), ('recovery-no-etag', DATA)):
+            with self.subTest(mode=mode), source(mode) as (url, state):
+                self.path.unlink(missing_ok=True)
+                self.assertTrue(self.download(url, overrides={'socket_timeout': .2})[0])
+                self.assertEqual(self.path.read_bytes(), expected)
+                self.assertEqual(state['counts'][0, CHUNK-1], 2)
+                self.assertGreaterEqual(state['peak'], 2)
+
+    def test_invalid_recovery_probe_never_invokes_native_downloader(self):
+        from yt_dlp.downloader.http import HttpFD
+
+        with source('recovery-no-range') as (url, state), patch.object(HttpFD, 'real_download') as native:
+            self.assertFalse(self.download(url, overrides={'socket_timeout': .2})[0])
+            native.assert_not_called()
+            self.assertEqual(state['counts'][0, 0], 2)
+            self.assertFalse(self.path.exists())
 
     def test_probe_transport_failure_has_one_recovery_and_no_published_error(self):
         from unittest.mock import patch
@@ -296,15 +326,17 @@ class ParallelHttpTests(unittest.TestCase):
                 nonlocal failed
                 if not failed:
                     failed = True
-                    raise TransportError('Read timed out')
+                    raise TransportError('[Errno 101] Network is unreachable')
                 return original(request)
 
-            with patch.object(ydl, 'urlopen', urlopen):
+            with patch.object(ydl, 'urlopen', urlopen), patch('webapp.parallel_http.time', wraps=time) as clock:
+                clock.sleep.return_value = None
                 self.assertTrue(ydl.dl(str(self.path), dict(url=url, protocol='http', filesize=len(DATA)))[0])
+            clock.sleep.assert_called_once_with(1)
             self.assertEqual(ydl._download_retcode, 0)
             self.assertFalse(hasattr(ydl, 'http_range_error'))
         self.assert_file()
-        self.assertEqual(state['peak'], 1)
+        self.assertGreaterEqual(state['peak'], 2)
 
     def test_recovery_http_limit_preserves_status_and_retry_after(self):
         from webapp.request_scheduler import throttle_details
@@ -315,7 +347,7 @@ class ParallelHttpTests(unittest.TestCase):
             self.assertFalse(ydl.dl(str(self.path), dict(url=url, protocol='http', filesize=len(DATA)))[0])
             self.assertEqual(throttle_details(ydl.http_range_error), (429, 30))
         self.assertFalse(self.path.exists())
-        self.assertEqual(state['counts'][0, CHUNK-1], 2)
+        self.assertEqual(state['counts'][0, 0], 2)
 
     def test_transport_failure_message_is_specific_and_redacts_credentials(self):
         from unittest.mock import patch
@@ -332,9 +364,29 @@ class ParallelHttpTests(unittest.TestCase):
             self.assertEqual(opened.call_count, 2)
             self.assertIn('连接读取超时', failure.message())
             self.assertNotIn('SECRET', failure.message())
-            evidence = failure_evidence(failure.as_error(ydl.http_range_error))
+            evidence = failure_evidence(ydl.http_range_error)
             self.assertEqual(evidence.kind, 'transient_failure')
-            self.assertTrue(evidence.retryable)
+            self.assertFalse(evidence.retryable)
+
+    def test_repeated_unreachable_connection_is_terminal_in_task_downloader(self):
+        from yt_dlp.networking.exceptions import TransportError
+        from webapp.delivery.executor import DeliveryDownloader
+        from webapp.downloads import DownloadFailure, DownloadProgress, RangeRecoveryExhausted
+        from webapp.download_policy import failure_evidence
+
+        options = build_ydl_options({'youtube_sleep_preset': False}, Path(self.temp.name))
+        options.update(quiet=True, http_chunk_size=CHUNK, ignoreerrors=False)
+        session = SimpleNamespace(failure=DownloadFailure(), progress=DownloadProgress(lambda _: None),
+                                  transfer_seconds=0)
+        with DeliveryDownloader(session, options) as ydl, \
+                patch.object(ydl, 'urlopen', side_effect=TransportError('Network is unreachable')) as opened:
+            with self.assertRaises(RangeRecoveryExhausted) as error:
+                ydl.dl(str(self.path), dict(url='https://example.test/file', protocol='http', filesize=len(DATA)))
+            self.assertEqual(opened.call_count, 2)
+        self.assertFalse(self.path.exists())
+        failure = failure_evidence(error.exception, source='youtube', phase='transfer')
+        self.assertEqual(failure.reason, 'network_unreachable')
+        self.assertFalse(failure.retryable)
 
     def test_certificate_failures_are_not_retried_as_connection_recovery(self):
         from unittest.mock import patch
@@ -355,14 +407,14 @@ class ParallelHttpTests(unittest.TestCase):
                 self.assertEqual(max(state['counts'].values()), 1)
                 self.assertLessEqual(len(state['calls']), 4)
 
-    def test_resume_only_requests_bytes_after_contiguous_partial(self):
+    def test_old_partial_without_verified_identity_is_replaced(self):
         resume = CHUNK + 123
-        Path(str(self.path) + '.part').write_bytes(DATA[:resume])
+        Path(str(self.path) + '.part').write_bytes(REPLACEMENT[:resume])
         with source() as (url, state):
             self.assertTrue(self.download(url)[0])
         self.assert_file()
         offsets = [int(re.search(r'bytes=(\d+)', header)[1]) for header in state['calls'][1:]]
-        self.assertTrue(all(offset >= resume for offset in offsets))
+        self.assertIn(0, offsets)
 
     def test_restart_discards_old_partial(self):
         Path(str(self.path) + '.part').write_bytes(b'old incorrect bytes')
@@ -387,6 +439,8 @@ class ParallelHttpTests(unittest.TestCase):
 
     def test_live_unknown_sizes_and_third_party_use_native_path(self):
         for info, options in (({'is_live': True}, {}), ({'filesize': None}, {}),
+                              ({'filesize': CHUNK, 'filesize_approx': len(DATA)}, {}),
+                              ({'filesize': None, 'filesize_approx': CHUNK}, {}),
                               ({}, {'_parallel_http': False}), ({}, {'ratelimit': 100*1024**2})):
             with self.subTest(info=info, options=options):
                 self.path.unlink(missing_ok=True)
@@ -394,6 +448,27 @@ class ParallelHttpTests(unittest.TestCase):
                     self.assertTrue(self.download(url, info_overrides=info, overrides=options)[0])
                 self.assert_file()
                 self.assertNotIn('bytes=0-0', state['calls'])
+
+    def test_estimated_large_files_probe_and_use_parallel_ranges(self):
+        for metadata in ({'filesize_approx': len(DATA)}, {'tbr': 400, 'duration': 20}):
+            with self.subTest(metadata=metadata), source() as (url, state):
+                self.path.unlink(missing_ok=True)
+                self.assertTrue(self.download(url, info_overrides={'filesize': None, **metadata})[0])
+                self.assert_file()
+                self.assertEqual(state['counts'][0, 0], 1)
+                self.assertGreaterEqual(state['peak'], 2)
+
+    def test_overestimated_small_file_probes_then_uses_native_download(self):
+        from yt_dlp.downloader.http import HttpFD
+
+        with source() as (url, state), \
+                patch.object(HttpFD, 'real_download', autospec=True, side_effect=HttpFD.real_download) as native:
+            self.assertTrue(self.download(url, overrides={'http_chunk_size': len(DATA)},
+                                          info_overrides={'filesize': None, 'filesize_approx': 2 * len(DATA)})[0])
+            native.assert_called_once()
+            self.assertEqual(state['counts'][0, 0], 1)
+            self.assertEqual(state['peak'], 1)
+        self.assert_file()
 
     def test_subtitles_keep_native_downloader(self):
         with source() as (url, state):

@@ -17,7 +17,7 @@ from yt_dlp.networking.exceptions import IncompleteRead as YtdlpIncompleteRead
 from yt_dlp.networking.exceptions import CertificateVerifyError, TransportError
 
 from webapp.diagnostics import safe_text
-from webapp.downloads import cookie_rejection
+from webapp.downloads import RangeRecoveryExhausted, cookie_rejection
 
 
 def retry_after(value, now=None):
@@ -102,7 +102,8 @@ def failure_evidence(error, *, phase=None, source=None, task_id=None, profile_id
                    'DownloadEnvironmentRequired', 'LocalDeliveryError'}
     local = any(any(cls.__name__ in local_types for cls in type(c).__mro__) or type(c).__module__.startswith('sqlalchemy') or
                 isinstance(c, OSError) and c.errno in (5, 13, 28, 30, 122) for c in chain)
-    transient = any(bool(getattr(c, 'retryable', False)) or isinstance(c, (TimeoutError, ConnectionError))
+    range_exhausted = any(isinstance(cause, RangeRecoveryExhausted) for cause in chain)
+    transient = range_exhausted or any(bool(getattr(c, 'retryable', False)) or isinstance(c, (TimeoutError, ConnectionError))
                     or isinstance(c, TransportError) and not isinstance(c, CertificateVerifyError)
                     or type(c).__name__ == 'WebsiteTimeoutError' for c in chain)
     # yt-dlp may flatten IncompleteRead into its terminal error message before
@@ -159,6 +160,8 @@ def failure_evidence(error, *, phase=None, source=None, task_id=None, profile_id
     else:
         kind = 'unknown'
     retryable = kind in ('request_rate_limit', 'transient_failure', 'extractor_failure') or kind == 'storage_failure' and transient
+    if range_exhausted and kind == 'transient_failure':
+        retryable = False
     reason = next((getattr(c, 'failure_reason') for c in chain if getattr(c, 'failure_reason', None)), None)
     if kind == 'authentication_required' and rejected_cookie:
         reason = 'cookie_rejected'

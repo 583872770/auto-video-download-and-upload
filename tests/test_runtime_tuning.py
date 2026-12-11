@@ -100,14 +100,15 @@ class WorkerBudgetTests(unittest.TestCase):
                               cpu_percent=50, io_pressure=0, rx=0)
 
     def test_pool_caps_count_main_auxiliary_and_each_worker_pool(self):
+        config = dict(self.config, postprocess_limit=2)
         with patch.dict(os.environ, {'VIDEO_DB_CONNECTION_BUDGET': '48'}):
-            state = pool_worker_limits(self.config, 36, self.resources)
+            state = pool_worker_limits(config, 36, self.resources)
         self.assertEqual(state['configured_worker_limit'], 0)
         self.assertEqual(state['workers'], 16)  # Also reserve four connections for local delivery workers.
         self.assertLessEqual(state['workers'] * state['db_connections_per_worker'] +
                              state['db_main_connections'] + state['db_auxiliary_connections'] + state['db_processing_connections'], 48)
         with patch.dict(os.environ, {'VIDEO_DB_CONNECTION_BUDGET': '64'}):
-            self.assertEqual(pool_worker_limits(self.config, 36, self.resources)['workers'], 24)
+            self.assertEqual(pool_worker_limits(config, 36, self.resources)['workers'], 24)
         with patch.dict(os.environ, {'VIDEO_WORKER_DB_POOL_SIZE': '3', 'VIDEO_WORKER_DB_MAX_OVERFLOW': '1'}):
             self.assertEqual(calculate_pool_size(True), (3, 1))
             self.assertEqual(connection_budget()['workers'], 6)
@@ -144,20 +145,21 @@ class WorkerBudgetTests(unittest.TestCase):
 
     def test_pressure_reduction_does_not_rebound_on_the_next_five_second_sample(self):
         tick = [100]
+        config = dict(self.config, download_auto_reduce=True)
         sample = dict(self.resources)
         controller = ThroughputController(self.root, clock=lambda: tick[0])
         with patch.object(controller, 'sample', side_effect=lambda: dict(sample)):
-            initial = controller.update(self.config, cookie_capacity={'known': True, 'capacity': 36})
+            initial = controller.update(config, cookie_capacity={'known': True, 'capacity': 36})
             sample['cpu_percent'] = 97
             tick[0] += 61
-            reduced = controller.update(self.config, cookie_capacity={'known': True, 'capacity': 36})
+            reduced = controller.update(config, cookie_capacity={'known': True, 'capacity': 36})
             self.assertLess(reduced['workers'], initial['workers'])
             sample['cpu_percent'] = 50
             tick[0] += 5
-            held = controller.update(self.config, cookie_capacity={'known': True, 'capacity': 36})
+            held = controller.update(config, cookie_capacity={'known': True, 'capacity': 36})
             self.assertEqual(held['workers'], reduced['workers'])
             tick[0] += 61
-            recovered = controller.update(self.config, cookie_capacity={'known': True, 'capacity': 36})
+            recovered = controller.update(config, cookie_capacity={'known': True, 'capacity': 36})
             self.assertEqual(recovered['workers'], reduced['workers'] + 2)
 
 

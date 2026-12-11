@@ -33,11 +33,15 @@ def codec_family(codec):
     return value
 
 
-def source_bytes(fmt, duration=0):
-    exact = positive(fmt.get('filesize'))
+def estimated_source_bytes(fmt, duration=0):
     approximate = positive(fmt.get('filesize_approx'))
     rate = positive(fmt.get('tbr')) or positive(fmt.get('vbr')) + positive(fmt.get('abr'))
-    size = exact or approximate or rate * positive(duration) * 1000 / 8
+    return approximate or rate * positive(duration) * 1000 / 8
+
+
+def source_bytes(fmt, duration=0):
+    exact = positive(fmt.get('filesize'))
+    size = exact or estimated_source_bytes(fmt, duration)
     return math.ceil(size * (1 if exact else 1.2)) if size else GIB
 
 

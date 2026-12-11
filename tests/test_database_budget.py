@@ -12,15 +12,38 @@ from webapp.concurrency_policy import fragment_limit, pool_process_limits
 
 class DatabaseBudgetTests(unittest.TestCase):
     def test_fragments_stay_independent_of_task_count_and_reserve_buffer_memory(self):
-        config = {'download_task_limit': 0, 'youtube_cookie_pool': list(map(str,range(31))),
+        config = {'download_task_limit': 0, 'youtube_cookie_pool': [str(i) for i in range(31)],
                   'fragment_concurrency': 8}
         self.assertEqual(fragment_limit(config), 8)
-        capacity = pool_process_limits(config,31,16*1024**3,connection_budget(config))
-        self.assertEqual(capacity['workers'],31)
-        self.assertEqual(capacity['memory_per_worker_mb'],240)
-        larger = pool_process_limits({**config,'fragment_concurrency':16},31,4*1024**3,connection_budget(config))
-        smaller = pool_process_limits({**config,'fragment_concurrency':1},31,4*1024**3,connection_budget(config))
-        self.assertLess(larger['workers'],smaller['workers'])
+        budget = connection_budget(config)
+        capacity = pool_process_limits(config, 31, 16 * 1024 * MIB, budget)
+        self.assertEqual(capacity['workers'], 31)
+        self.assertEqual(capacity['memory_per_worker_mb'], 168)
+        larger = pool_process_limits(dict(config, fragment_concurrency=16), 31, 4096 * MIB, budget)
+        smaller = pool_process_limits(dict(config, fragment_concurrency=1), 31, 4096 * MIB, budget)
+        self.assertEqual((larger['workers'], smaller['workers']), (12, 13))
+
+    def test_hls_memory_reservation_is_per_file_until_the_instance_pool_fills(self):
+        config = dict(self.config, fragment_concurrency=16)
+        budget = connection_budget(config)
+        for memory_mib, expected in ((512, 1), (1024, 1), (2048, 5), (3072, 8), (4096, 12)):
+            with self.subTest(memory_mib=memory_mib):
+                capacity = pool_process_limits(config, 21, memory_mib * MIB, budget)
+                self.assertEqual(capacity['memory_per_worker_mb'], 176)
+                self.assertEqual(capacity['memory_worker_cap'], expected)
+                self.assertEqual(capacity['workers'], expected)
+
+    def test_account_configured_and_database_limits_can_bind_before_memory(self):
+        config = dict(self.config, download_task_limit=0, fragment_concurrency=16)
+        memory = 16 * 1024 * MIB
+        capacity = pool_process_limits(config, 3, memory, connection_budget(config))
+        self.assertEqual((capacity['workers'], capacity['worker_limit_reasons']), (3, ['accounts']))
+        configured = dict(config, download_task_limit=6)
+        capacity = pool_process_limits(configured, 21, memory, connection_budget(configured))
+        self.assertEqual((capacity['workers'], capacity['worker_limit_reasons']), (6, ['configured']))
+        with patch.dict(os.environ, {'VIDEO_WORKER_DB_CONNECTION_BUDGET': '8'}):
+            capacity = pool_process_limits(config, 21, memory, connection_budget(config))
+        self.assertEqual((capacity['workers'], capacity['worker_limit_reasons']), (4, ['database']))
 
     def setUp(self):
         clean = patch.dict(os.environ, {}, clear=True)

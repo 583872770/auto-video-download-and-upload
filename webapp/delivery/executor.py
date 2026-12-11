@@ -68,8 +68,14 @@ class DeliveryDownloader(ParallelYoutubeDL):
         return super().report_warning(message, *args, **kwargs)
 
     def report_error(self, message, *args, **kwargs):
+        from webapp.downloads import RangeRecoveryExhausted
+
         session = self.session
         session.failure.error(message)
+        range_error = getattr(self, 'http_range_error', None)
+        if isinstance(range_error, RangeRecoveryExhausted):
+            # 将有限恢复耗尽的结果直接交给任务结算，避免 yt-dlp 包装后重新排队。
+            raise range_error
         return super().report_error(message, *args, **kwargs)
 
 def require_key(session, kind, language=''):
@@ -395,6 +401,9 @@ def acquire(executor, addresses):
                     progress.state.update(output_kind=kind, stage='downloading');progress.save(force=True)
                     session.failure_phase = 'transfer'
                     transfer_info = {**info, **selected}
+                    # 通用解析结果可能带有另一条轨道的大小和码率。
+                    for field in ('filesize', 'filesize_approx', 'tbr', 'vbr', 'abr'):
+                        transfer_info[field] = selected.get(field)
                     with executor.transmitting():
                         success, _ = downloader.dl(str(path), transfer_info)
                     if not success:

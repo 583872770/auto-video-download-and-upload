@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 from webapp.proxy_health import ProxyCoolingDown, ProxyHealth, connection_failure
 from webapp.throughput import (MIB, PipelineBusy, ThroughputController, _atomic,
-                               policy_key, resource_limits, runtime_limits)
+                               policy_key, pool_worker_limits, resource_limits, runtime_limits)
 
 
 class RouteHealthTests(unittest.TestCase):
@@ -101,7 +101,7 @@ class ResourceFeedbackTests(unittest.TestCase):
         tick = [1]
         controller = ThroughputController(self.directory, clock=lambda: tick[0])
         pool = {'known': True, 'capacity': 12}
-        config = {'youtube_cookie_pool': [str(index) for index in range(12)]}
+        config = {'youtube_cookie_pool': [str(index) for index in range(12)], 'download_auto_reduce': True}
         sample = {'cpu_cores': 4, 'memory_total': 8192 * MIB,
                   'memory_available': 4096 * MIB, 'cpu_percent': 30, 'io_pressure': 0, 'rx': 0}
         backlog = {'bytes': 4096 * MIB, 'budget_bytes': 8192 * MIB, 'count': 12,
@@ -117,15 +117,18 @@ class ResourceFeedbackTests(unittest.TestCase):
 
     def test_container_quota_and_memory_override_host_totals(self):
         (self.directory/'cpu.max').write_text('50000 100000')
-        (self.directory/'memory.max').write_text(str(768*MIB))
-        (self.directory/'memory.current').write_text(str(512*MIB))
+        (self.directory/'memory.max').write_text(str(2048*MIB))
+        (self.directory/'memory.current').write_text(str(1792*MIB))
         with patch('webapp.throughput.psutil.cpu_count',return_value=32), \
              patch('webapp.throughput.psutil.Process',return_value=SimpleNamespace(cpu_affinity=lambda:list(range(16)))), \
              patch('webapp.throughput.psutil.virtual_memory',return_value=SimpleNamespace(total=16384*MIB,available=8192*MIB)):
             result = resource_limits(self.directory)
         self.assertEqual(result['cpu_cores'],.5)
-        self.assertEqual(result['memory_total'],768*MIB)
+        self.assertEqual(result['memory_total'],2048*MIB)
         self.assertEqual(result['memory_available'],256*MIB)
+        config = {'youtube_cookie_pool': [str(index) for index in range(12)], 'fragment_concurrency': 16}
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(pool_worker_limits(config, 12, result)['workers'], 5)
 
 
 if __name__=='__main__':

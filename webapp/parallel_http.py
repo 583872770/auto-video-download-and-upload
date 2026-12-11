@@ -3,9 +3,9 @@ from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import suppress
 from contextlib import contextmanager
+from dataclasses import dataclass
 import os
 import random
-from pathlib import Path
 import threading
 import time
 
@@ -17,15 +17,26 @@ from yt_dlp.networking import Request
 from yt_dlp.networking.exceptions import CertificateVerifyError, HTTPError, IncompleteRead, TransportError
 from yt_dlp.utils import parse_http_range, sanitize_path
 from yt_dlp.utils.networking import HTTPHeaderDict
+from webapp.delivery.space import estimated_source_bytes, positive
 from webapp.diagnostics import safe_text
+from webapp.downloads import RangeRecoveryExhausted
 from webapp.hls_download import StrictHlsFD, YoutubeHlsFD
+from webapp.transfer_buffers import FRAGMENT_IO_BLOCK
 
 
 CHUNK_SIZE = 10 * 1024 * 1024
+RANGE_RECOVERY_DELAY = 1
 
 
 class RangeUnsupported(Exception):
     """The source cannot safely serve independent byte ranges."""
+
+
+@dataclass(frozen=True)
+class RangeCheckpoint:
+    etag: str
+    total: int
+    file: os.stat_result
 
 
 def transport_error_message(error):
@@ -42,7 +53,7 @@ class ParallelHttpFD(HttpFD):
     FD_NAME = 'parallel-http'
 
     @HttpFD.wrap_file_access('open', fatal=True)
-    def open_range_file(self, filename, resume):
+    def open_range_file(self, filename, checkpoint=None):
         # yt-dlp's locked_file supports only r/w/a, not update modes. Open
         # without O_APPEND or O_TRUNC, acquire the exclusive lock, then reset
         # fresh downloads. This also preserves an existing resume prefix.
@@ -53,50 +64,67 @@ class ParallelHttpFD(HttpFD):
             if os.name != 'nt':
                 import fcntl
                 fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if not resume:
+            resume = 0
+            current = os.fstat(stream.fileno())
+            if (checkpoint and current == checkpoint.file
+                    and current.st_mtime_ns == checkpoint.file.st_mtime_ns):
+                resume = checkpoint.file.st_size
+            else:
                 stream.truncate(0)
-            return stream, filename
+            return stream, filename, resume
         except BaseException:
             stream.close()
             raise
 
     def real_download(self, filename, info_dict):
+        self._range_checkpoint = None
         try:
             try:
                 return self._parallel_download(filename, info_dict)
             except TransportError as error:
                 if isinstance(error, CertificateVerifyError):
                     raise
-                # All original workers and responses have stopped by now.
-                # Retry once with a single connection, using the same signed
-                # URL, cookie jar and route, without another task admission.
-                self.report_warning(f'HTTP 并行下载出现{transport_error_message(error)}；降为单连接重新下载一次。')
-                previous = self.params
-                self.params = {**previous, 'concurrent_fragment_downloads': 1, 'continuedl': False}
+                # 原有连接均已退出。短暂等待后重新探测，继续使用本次下载的并发配置。
+                self.report_warning(f'HTTP 并行下载出现{transport_error_message(error)}，稍后重新探测并恢复并行下载。')
+                time.sleep(RANGE_RECOVERY_DELAY)
                 try:
-                    # A new probe can observe a different object or trigger
-                    # native fallback; neither may append to the old prefix.
-                    Path(self.temp_name(filename)).unlink(missing_ok=True)
                     return self._parallel_download(filename, info_dict)
+                except TransportError as recovery_error:
+                    if isinstance(recovery_error, CertificateVerifyError):
+                        raise
+                    raise RangeRecoveryExhausted(transport_error_message(recovery_error)) from None
+                except RangeUnsupported:
+                    raise RangeRecoveryExhausted('重新探测或接收分块时，源站未返回有效的 HTTP Range 响应。') from None
+                except HTTPError as recovery_error:
+                    if recovery_error.status != 416:
+                        raise
+                    recovery_error.close()
+                    raise RangeRecoveryExhausted('源站拒绝恢复时的 HTTP Range 请求（416）。') from None
+        except (RangeUnsupported, HTTPError, TransportError, RangeRecoveryExhausted) as error:
+            if isinstance(error, RangeUnsupported) or isinstance(error, HTTPError) and error.status == 416:
+                if isinstance(error, HTTPError):
+                    error.close()
+                reason = (str(error) if isinstance(error, RangeUnsupported) else '') or 'HTTP 范围响应不兼容'
+                self.to_screen(f'[download] {reason}，回退顺序下载。')
+                # 顺序下载无法验证 Range 留下的临时文件，必须从头开始。
+                original = self.params
+                self.params = {**original, 'continuedl': False}
+                try:
+                    return super().real_download(filename, info_dict)
                 finally:
-                    self.params = previous
-        except RangeUnsupported:
-            # A changed object or invalid range must never be combined with
-            # bytes from another response. All parallel workers have stopped.
-            self.to_screen('[download] HTTP 范围响应不兼容，回退顺序下载。')
-            return super().real_download(filename, info_dict)
-        except (HTTPError, TransportError) as error:
+                    self.params = original
             # Preserve the HTTP status for the shared cooldown classifier,
             # without copying signed URLs or authorization headers into logs.
-            status = f'HTTP Error {error.status}' if isinstance(error, HTTPError) else transport_error_message(error)
             if isinstance(error, HTTPError):
+                status = f'HTTP Error {error.status}'
                 error.retry_after = error.response.headers.get('Retry-After')
                 error.close()
-                if error.status == 416:
-                    self.to_screen('[download] HTTP 范围探测不兼容，回退顺序下载。')
-                    return super().real_download(filename, info_dict)
+            elif isinstance(error, RangeRecoveryExhausted):
+                status = str(error)
+            else:
+                status = transport_error_message(error)
             self.ydl.http_range_error = error
-            self.report_error(f'HTTP 分块下载失败：{status}')
+            self.report_error(status if isinstance(error, RangeRecoveryExhausted) else f'HTTP 分块下载失败：{status}')
             return False
 
     def _parallel_download(self, filename, info):
@@ -106,12 +134,10 @@ class ParallelHttpFD(HttpFD):
             if (probe.status != 206 or (start, end) != (0, 0) or not total
                     or probe.headers.get('Content-Encoding', 'identity').lower() != 'identity'):
                 raise RangeUnsupported()
-            validator_header = 'ETag'
-            validator = probe.headers.get(validator_header)
-            if not validator or validator.startswith('W/'):
-                validator_header = 'Last-Modified'
-                validator = probe.headers.get(validator_header)
+            etag = probe.headers.get('ETag', '')
+            strong_etag = len(etag) >= 2 and etag.startswith('"') and etag.endswith('"')
             modified = probe.headers.get('Last-Modified')
+            validator_header, validator = ('ETag', etag) if strong_etag else ('Last-Modified', modified)
         for option, rejected in (('min_filesize', lambda value: total < value),
                                  ('max_filesize', lambda value: total > value)):
             if self.params.get(option) is not None and rejected(self.params[option]):
@@ -119,16 +145,17 @@ class ParallelHttpFD(HttpFD):
                 return False
 
         chunk_size = int(self.params.get('http_chunk_size') or CHUNK_SIZE)
+        if total <= chunk_size:
+            raise RangeUnsupported('HTTP 探测确认文件大小不超过单块大小')
         tmpfilename = self.temp_name(filename)
-        resume = (self.filesize_or_none(tmpfilename) or 0) if self.params.get('continuedl', True) else 0
-        if resume > total:
-            raise RangeUnsupported()
+        checkpoint = self._range_checkpoint
+        # 裸 .part 文件只有长度。复用前缀必须核对本次执行记录的强 ETag、总长度和文件状态。
+        if (not checkpoint or not self.params.get('continuedl', True) or not strong_etag
+                or (checkpoint.etag, checkpoint.total) != (etag, total)):
+            checkpoint = None
+        stream, tmpfilename, resume = self.open_range_file(tmpfilename, checkpoint)
         if resume:
             self.report_resuming_byte(resume)
-        # Positional writes must not use O_APPEND: Linux pwrite on an append
-        # descriptor ignores its offset. Only a verified contiguous prefix is
-        # retained on cancellation, so the next attempt can resume by length.
-        stream, tmpfilename = self.open_range_file(tmpfilename, resume)
         self.report_destination(filename)
         workers = min(16, max(1, int(self.params.get('concurrent_fragment_downloads', 1))))
         self.to_screen(f'[download] HTTP 分块并行：最多 {workers} 个连接，每块 {chunk_size / 1024**2:g} MiB。')
@@ -180,7 +207,7 @@ class ParallelHttpFD(HttpFD):
                             expected = end - offset + 1
                             written = 0
                             while written < expected and not stop.is_set():
-                                block = response.read(min(256 * 1024, expected - written))
+                                block = response.read(min(FRAGMENT_IO_BLOCK, expected - written))
                                 if not block:
                                     raise TransportError('Incomplete HTTP range')
                                 # Bound retained media to one small block per
@@ -283,6 +310,8 @@ class ParallelHttpFD(HttpFD):
                 # No writer is alive now. Discard sparse/unverified suffixes;
                 # they must never masquerade as a complete resumable prefix.
                 stream.truncate(0 if incompatible else contiguous)
+                if not incompatible and strong_etag and contiguous:
+                    self._range_checkpoint = RangeCheckpoint(etag, total, os.fstat(stream.fileno()))
             finally:
                 stream.close()
 
@@ -361,14 +390,17 @@ class ParallelYoutubeDL(yt_dlp.YoutubeDL):
                 and not self.params.get('test') and not info.get('is_live')):
             youtube = info.get('extractor_key') == 'Youtube' or info.get('extractor') == 'youtube'
             return self._download_file(YoutubeHlsFD if youtube else StrictHlsFD, name, info, subtitle)
-        eligible = (self.params.get('_parallel_http') and not subtitle and not test
+        eligible = (native is HttpFD and self.params.get('_parallel_http') and not subtitle
             and name != '-' and not hasattr(name, 'write')
             and self.params.get('concurrent_fragment_downloads', 1) > 1
             and not self.params.get('ratelimit') and not self.params.get('test')
             and not self.params.get('impersonate') and not info.get('impersonate')
             and not info.get('is_live') and not info.get('request_data')
             and info.get('section_start') is None and info.get('section_end') is None
-            and (info.get('filesize') or 0) > int(self.params.get('http_chunk_size') or CHUNK_SIZE)
             and 'Range' not in HTTPHeaderDict(info.get('http_headers')))
-        return self._download_file(ParallelHttpFD if eligible and native is HttpFD else native,
-                                   name, info, subtitle)
+        if eligible:
+            # 精确大小优先。只有估算值时先判断是否值得探测，实际总长度由源站确认。
+            size = positive(info.get('filesize')) or estimated_source_bytes(info, info.get('duration'))
+            if size > int(self.params.get('http_chunk_size') or CHUNK_SIZE):
+                native = ParallelHttpFD
+        return self._download_file(native, name, info, subtitle)

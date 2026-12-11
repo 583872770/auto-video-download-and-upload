@@ -10,6 +10,13 @@ class DownloadLeaseLost(RuntimeError):
     """Do not start another provider after ownership of a task was lost."""
 
 
+class RangeRecoveryExhausted(RuntimeError):
+    """The HTTP Range transfer already spent its recovery attempt."""
+
+    def __init__(self, reason):
+        super().__init__(f'HTTP 分块恢复失败，{reason}')
+
+
 class YouTubeAccountLimited(RuntimeError):
     """An explicit account limit requires a circuit break, not another video."""
     account_rate_limited = True
