@@ -105,6 +105,12 @@ SETTINGS = MappingProxyType({
     'tos_access_key_id': Setting(scope='task', secret=True),
     'tos_access_key_secret': Setting(scope='task', secret=True),
     'tos_security_token': Setting(scope='task', secret=True),
+    'ks3_endpoint': Setting(scope='task'),
+    'ks3_region': Setting(scope='task'),
+    'ks3_bucket': Setting(scope='task'),
+    'ks3_prefix': Setting(scope='task'),
+    'ks3_access_key_id': Setting(scope='task', secret=True),
+    'ks3_access_key_secret': Setting(scope='task', secret=True),
 })
 
 

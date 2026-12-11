@@ -1571,6 +1571,42 @@ class DeliveryTests(unittest.TestCase):
             response.close()
             cloud.get_object.assert_called_once_with('fixture-bucket', row['object_key'], range_start=0, range_end=3)
 
+    def test_ks3_publishes_youtube_output_and_streams_registered_object(self):
+        from botocore.exceptions import ClientError
+        from io import BytesIO
+
+        self.storage = dict(storage_mode='ks3', ks3_endpoint='ks3-cn-beijing.ksyuncs.com',
+            ks3_region='BEIJING', ks3_bucket='fixture-bucket', ks3_prefix='customer',
+            ks3_access_key_id='ks3-private-id', ks3_access_key_secret='ks3-private-secret')
+        job = self.create(['audio_only'])
+        saved = self.client.get('/api/jobs/' + job)
+        self.assertNotIn('ks3-private', saved.text)
+        cloud = MagicMock()
+        uploaded = {}
+
+        def head(**_):
+            if not uploaded:
+                raise ClientError({'ResponseMetadata': {'HTTPStatusCode': 404}}, 'HeadObject')
+            return dict(ContentLength=len(uploaded['body']), Metadata=uploaded['metadata'])
+
+        def upload(**options):
+            uploaded.update(body=options['Body'].read(), metadata=options['Metadata'], key=options['Key'])
+
+        cloud.head_object.side_effect = head
+        cloud.put_object.side_effect = upload
+        cloud.get_object.return_value = {'Body': BytesIO(b'clip')}
+        with patch('webapp.ks3_storage.open_ks3', return_value=cloud):
+            self.execute()
+            with self.store.connect() as db:
+                row = db.execute(select(delivery_artifacts).where(delivery_artifacts.c.job_id == job)).mappings().one()
+            self.assertEqual((row['storage'], row['available'], row['object_key']), ('ks3', 1, uploaded['key']))
+            self.assertTrue(row['object_key'].startswith('customer/npNnbj46_ik/'))
+            self.assertEqual(Path(row['path']).read_bytes(), uploaded['body'])
+            response = self.client.get('/api/delivery/files/' + row['id'], headers={'Range': 'bytes=0-3'})
+            self.assertEqual((response.status_code, response.data), (206, b'clip'))
+            response.close()
+            cloud.get_object.assert_called_once_with(Bucket='fixture-bucket', Key=row['object_key'], Range='bytes=0-3')
+
     def test_oss_preview_range_and_head(self):
         job=self.create(['audio_only']);self.execute()
         with self.store.connect() as db:

@@ -35,7 +35,7 @@ def field(data, name, limit, *, required=False):
 
 def destination(storage):
     mode = storage['storage_mode']
-    return dict(storage_mode=mode, region=storage['tos_region'] if mode == 'tos' else '',
+    return dict(storage_mode=mode, region=storage[mode + '_region'] if mode in ('tos', 'ks3') else '',
                 bucket=storage[mode + '_bucket'] if mode in task_storage.CLOUD_MODES else '',
                 prefix=storage[mode + '_prefix'] if mode in task_storage.CLOUD_MODES else '')
 
@@ -138,8 +138,9 @@ def register_datasets(app, store):
                 storage = task_storage.normalize(data.get('storage'), previous)
                 # 一个清单的核验结果绑定保存位置，开工后只能更新任务信息和凭据。
                 locked = {'storage_mode', 'path', 'dir', 'oss_endpoint', 'oss_bucket', 'oss_prefix',
-                          'tos_region', 'tos_bucket', 'tos_prefix'}
-                if row['state'] != 'draft' and any(storage[key] != previous[key] for key in locked):
+                          'tos_region', 'tos_bucket', 'tos_prefix',
+                          'ks3_endpoint', 'ks3_region', 'ks3_bucket', 'ks3_prefix'}
+                if row['state'] != 'draft' and any(storage[key] != previous.get(key, '') for key in locked):
                     raise Conflict('任务已经启动。请新建任务以更换保存方式或目标位置。')
                 if row['state'] == 'draft':
                     source = io.source_id(field({**row, **data}, 'source', 400, required=True))

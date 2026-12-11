@@ -12,7 +12,7 @@
 
 ## 本次结构整理
 
-- 数据集删除使用 `dataset_cleanup` 记录各执行实例尚未回收的临时工作区及已登记的 OSS/TOS 上传 ID。清理完成后删除任务和清单，独立交付回执继续用于统计。
+- 数据集删除使用 `dataset_cleanup` 记录各执行实例尚未回收的临时工作区及已登记的 OSS、TOS 和 KS3 上传 ID。清理完成后删除任务和清单，独立交付回执继续用于统计。
 - YouTube 和 Hugging Face 的任务绑定统一保存在主库的 `download_instance_tasks`，以实例 ID 为主键。下载工作台和下载实例共用同一个选择接口，保存选择后需单独启动。Hugging Face 的单实例领取状态使用 `dataset_state`，YouTube 使用视频执行器开关。文件并发由实例的 `dataset_file_concurrency` 提供，清单租约、文件租约和交付回执分别记录实际执行实例。旧结构测试库按本页说明安排重建。
 - 视频清单通过下载时间复合函数索引分页。索引取成功完成时间并统一换算为 UTC。没有下载时间的条目排在末尾。现有共享测试库可单独添加这两个索引。手工建索引时先执行 `SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci`，使表达式中的字符串与应用连接一致，再用 `EXPLAIN` 核对清单首屏和游标页的执行计划。
 - ISO 时间字段统一为 `VARCHAR(40)`，任务历史直接按 `finished_at` 和序号排序，移除 `finished_order` 生成列及重复的状态时间索引。

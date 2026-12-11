@@ -1,4 +1,5 @@
 import type { TaskStorage } from '../../generated/config';
+import type { StorageMode } from './storageChoices';
 
 export const datasetEndpoint = '/api/jobs/datasets';
 
@@ -26,7 +27,7 @@ export interface DatasetJob {
   busy: number;
   failed: number;
   paused: number;
-  storage_mode: 'local' | 'oss' | 'tos' | 'test';
+  storage_mode: StorageMode;
   storage: TaskStorage;
   transfer_started_at: number | null;
   finished_at: number | null;

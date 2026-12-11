@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { storageNames } from './storageChoices';
+import { isCloudStorage, storageNames } from './storageChoices';
 import { computed, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { api } from '../../api';
@@ -129,7 +129,7 @@ const rate = computed(() => {
         <dl>
           <dt>源 Bucket</dt>
           <dd>{{ job.source }}</dd>
-          <template v-if="['oss', 'tos'].includes(job.storage_mode)"
+          <template v-if="isCloudStorage(job.storage_mode)"
             ><dt>目标位置</dt>
             <dd>
               {{ [job.region, job.bucket, job.prefix].filter(Boolean).join(' / ') }}

@@ -53,7 +53,13 @@
     "tos_prefix": "",
     "tos_access_key_id": "",
     "tos_access_key_secret": "",
-    "tos_security_token": ""
+    "tos_security_token": "",
+    "ks3_endpoint": "",
+    "ks3_region": "",
+    "ks3_bucket": "",
+    "ks3_prefix": "",
+    "ks3_access_key_id": "",
+    "ks3_access_key_secret": ""
   },
   "download_fields": [
     "dataset_file_concurrency",
@@ -74,6 +80,12 @@
     "download_auto_reduce",
     "download_task_limit",
     "fragment_concurrency",
+    "ks3_access_key_id",
+    "ks3_access_key_secret",
+    "ks3_bucket",
+    "ks3_endpoint",
+    "ks3_prefix",
+    "ks3_region",
     "log_retention_days",
     "max_log_mb",
     "min_free_gb",

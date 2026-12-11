@@ -1,13 +1,14 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import type { DeliverySpec } from '../delivery/model';
-import { storageNames } from './storageChoices';
+import { cloudStorageModes, storageNames } from './storageChoices';
 const storage = defineModel<DeliverySpec['storage']>({ required: true });
 const props = defineProps<{ dataset?: boolean; destinationLocked?: boolean }>();
 const modes = [
   ['local', '保存到执行实例的磁盘'],
   ['oss', '上传到阿里云 OSS'],
   ['tos', '上传到火山云 TOS'],
+  ['ks3', '上传到金山云 KS3'],
   ['test', '使用测试临时空间，保留处理结果'],
 ];
 const showLocalPath = computed(
@@ -30,6 +31,8 @@ const cloudFields = [
   ['oss_prefix', '对象前缀'],
   ['oss_access_key_id', 'AccessKey ID'],
 ] as const;
+const cloud = computed(() => cloudStorageModes.find((mode) => mode === storage.value.storage_mode));
+const objectStore = computed(() => (cloud.value === 'ks3' ? 'ks3' : 'tos'));
 </script>
 <template>
   <section class="task-storage-editor">
@@ -148,48 +151,62 @@ const cloudFields = [
         /></label>
       </div>
     </div>
-    <div v-if="storage.storage_mode === 'tos'" class="task-oss-settings">
-      <h4>本任务火山云 TOS 目标</h4>
+    <div v-if="cloud === 'tos' || cloud === 'ks3'" class="task-oss-settings">
+      <h4>本任务{{ storageNames[cloud] }}目标</h4>
       <div class="form-grid">
+        <label v-if="cloud === 'ks3'">
+          Endpoint<input
+            v-model="storage.ks3_endpoint"
+            required
+            maxlength="253"
+            :disabled="destinationLocked"
+            placeholder="ks3-cn-beijing.ksyuncs.com"
+          />
+        </label>
         <label
-          >TOS 地域<input
-            v-model="storage.tos_region"
+          >{{ cloud === 'ks3' ? 'KS3 地域英文名' : 'TOS 地域'
+          }}<input
+            v-model="storage[`${objectStore}_region`]"
             required
             maxlength="64"
             :disabled="destinationLocked"
-            placeholder="cn-beijing"
+            :placeholder="cloud === 'ks3' ? 'BEIJING' : 'cn-beijing'"
         /></label>
         <label
-          >TOS 桶<input
-            v-model="storage.tos_bucket"
+          >Bucket 名称<input
+            v-model="storage[`${objectStore}_bucket`]"
             required
             maxlength="63"
             :disabled="destinationLocked"
         /></label>
         <label
           >对象前缀<input
-            v-model="storage.tos_prefix"
+            v-model="storage[`${objectStore}_prefix`]"
             maxlength="512"
             :disabled="destinationLocked"
             placeholder="留空使用桶根目录"
         /></label>
         <label
           >Access Key<input
-            v-model="storage.tos_access_key_id"
+            v-model="storage[`${objectStore}_access_key_id`]"
             type="password"
             autocomplete="new-password"
-            :required="!storage.tos_access_key_id_configured"
-            :placeholder="storage.tos_access_key_id_configured ? '已配置，留空保留' : ''"
+            :required="!storage[`${objectStore}_access_key_id_configured`]"
+            :placeholder="
+              storage[`${objectStore}_access_key_id_configured`] ? '已配置，留空保留' : ''
+            "
         /></label>
         <label
           >Secret Key<input
-            v-model="storage.tos_access_key_secret"
+            v-model="storage[`${objectStore}_access_key_secret`]"
             type="password"
             autocomplete="new-password"
-            :required="!storage.tos_access_key_secret_configured"
-            :placeholder="storage.tos_access_key_secret_configured ? '已配置，留空保留' : ''"
+            :required="!storage[`${objectStore}_access_key_secret_configured`]"
+            :placeholder="
+              storage[`${objectStore}_access_key_secret_configured`] ? '已配置，留空保留' : ''
+            "
         /></label>
-        <label
+        <label v-if="cloud === 'tos'"
           >STS Token（可选）<input
             v-model="storage.tos_security_token"
             type="password"
@@ -205,16 +222,13 @@ const cloudFields = [
       ><strong v-if="storage.storage_mode === 'test'"
         >执行实例的测试临时空间 · 完成后自动清理</strong
       >
-      <code v-if="storage.storage_mode === 'oss'"
-        >oss://{{ storage.oss_bucket || '{Bucket}' }}/{{
-          [storage.oss_prefix, !dataset && storage.shard_downloads ? '{视频ID}' : '']
-            .filter(Boolean)
-            .join('/')
-        }}/文件</code
-      >
-      <code v-if="storage.storage_mode === 'tos'"
-        >tos://{{ storage.tos_bucket || '{Bucket}' }}/{{
-          [storage.tos_prefix, !dataset && storage.shard_downloads ? '{视频ID}' : '']
+      <code v-if="cloud"
+        >{{ cloud }}://{{
+          [
+            storage[`${cloud}_bucket`] || '{Bucket}',
+            storage[`${cloud}_prefix`],
+            !dataset && storage.shard_downloads ? '{视频ID}' : '',
+          ]
             .filter(Boolean)
             .join('/')
         }}/文件</code
@@ -222,9 +236,7 @@ const cloudFields = [
       <small v-if="dataset && storage.storage_mode !== 'test'"
         >保留源文件的相对路径。本地文件保存在实际处理它的实例。</small
       >
-      <small v-if="!dataset && ['oss', 'tos'].includes(storage.storage_mode)"
-        >上传云端，同时保留本地副本。</small
-      >
+      <small v-if="!dataset && cloud">上传云端，同时保留本地副本。</small>
     </div>
   </section>
 </template>

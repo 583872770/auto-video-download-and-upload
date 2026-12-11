@@ -37,7 +37,7 @@ export interface ConsoleConfig {
   disk_failure_log_days: number;
 }
 export type ConfigKey = keyof ConsoleConfig;
-export const taskStorageKeys = ["path", "dir", "shard_downloads", "storage_mode", "oss_endpoint", "oss_bucket", "oss_prefix", "oss_access_key_id", "oss_access_key_secret", "oss_security_token", "oss_upload_threads", "oss_part_size_mb", "oss_upload_limit", "tos_region", "tos_bucket", "tos_prefix", "tos_access_key_id", "tos_access_key_secret", "tos_security_token"] as const;
+export const taskStorageKeys = ["path", "dir", "shard_downloads", "storage_mode", "oss_endpoint", "oss_bucket", "oss_prefix", "oss_access_key_id", "oss_access_key_secret", "oss_security_token", "oss_upload_threads", "oss_part_size_mb", "oss_upload_limit", "tos_region", "tos_bucket", "tos_prefix", "tos_access_key_id", "tos_access_key_secret", "tos_security_token", "ks3_endpoint", "ks3_region", "ks3_bucket", "ks3_prefix", "ks3_access_key_id", "ks3_access_key_secret"] as const;
 export interface TaskStorage {
   path: string;
   dir: string;
@@ -58,11 +58,19 @@ export interface TaskStorage {
   tos_access_key_id: string;
   tos_access_key_secret: string;
   tos_security_token: string;
+  ks3_endpoint: string;
+  ks3_region: string;
+  ks3_bucket: string;
+  ks3_prefix: string;
+  ks3_access_key_id: string;
+  ks3_access_key_secret: string;
   oss_access_key_secret_configured?: boolean;
   oss_security_token_configured?: boolean;
   tos_access_key_id_configured?: boolean;
   tos_access_key_secret_configured?: boolean;
   tos_security_token_configured?: boolean;
+  ks3_access_key_id_configured?: boolean;
+  ks3_access_key_secret_configured?: boolean;
 }
 export const defaultTaskStorage: TaskStorage = {
   "path": "videos",
@@ -83,7 +91,13 @@ export const defaultTaskStorage: TaskStorage = {
   "tos_prefix": "",
   "tos_access_key_id": "",
   "tos_access_key_secret": "",
-  "tos_security_token": ""
+  "tos_security_token": "",
+  "ks3_endpoint": "",
+  "ks3_region": "",
+  "ks3_bucket": "",
+  "ks3_prefix": "",
+  "ks3_access_key_id": "",
+  "ks3_access_key_secret": ""
 };
 export const constraints: Partial<Record<ConfigKey, readonly [number, number]>> = {
   "download_attempts": [

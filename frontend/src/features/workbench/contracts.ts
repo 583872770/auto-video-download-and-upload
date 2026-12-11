@@ -242,6 +242,7 @@ export const stageLabels: Record<string, string> = {
   cleaning: '清理文件',
   uploading_oss: '上传 OSS',
   uploading_tos: '上传火山云 TOS',
+  uploading_ks3: '上传金山云 KS3',
   preparing: '准备中',
   waiting_cookie: '等待账号',
   waiting_request: '等待请求间隔',

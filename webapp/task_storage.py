@@ -18,9 +18,15 @@ def validate_tos_storage(config):
     validate_tos(config)
 
 
+def validate_ks3_storage(config):
+    from webapp.ks3_storage import validate_ks3
+    validate_ks3(config)
+
+
 CLOUD_VALIDATORS = {
     'oss': validate_oss_storage,
     'tos': validate_tos_storage,
+    'ks3': validate_ks3_storage,
 }
 CLOUD_MODES = tuple(CLOUD_VALIDATORS)
 STORAGE_MODES = ('local', *CLOUD_MODES, 'test')
@@ -51,7 +57,7 @@ def normalize(value=None, previous=None):
         elif type(raw) is not spec.value_type or isinstance(raw, str) and (len(raw) > 4096 or any(ord(c) < 32 for c in raw)):
             raise ValueError(f'{key} 格式不正确。')
     if result['storage_mode'] not in STORAGE_MODES:
-        raise ValueError('请选择本地保存、阿里云 OSS、火山云 TOS 或测试处理。')
+        raise ValueError('请选择本地保存、阿里云 OSS、火山云 TOS、金山云 KS3 或测试处理。')
     result['path'] = result['path'].strip()
     if not result['path']:
         raise ValueError('请填写本任务的素材根目录。')

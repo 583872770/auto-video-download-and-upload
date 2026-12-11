@@ -1,27 +1,33 @@
 """Stream executor-owned files without exposing its node credentials."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from flask import Response, request, stream_with_context
 import requests
 
 
 @contextmanager
 def cloud_client(config):
-    if config['storage_mode'] == 'oss':
+    mode = config['storage_mode']
+    if mode == 'oss':
         from Utils.oss_storage import OSSStorage
         yield OSSStorage(config).bucket
     else:
-        from webapp.tos_storage import open_tos
-        client = open_tos(config)
-        try:
+        if mode == 'ks3':
+            from webapp.ks3_storage import open_ks3 as open_client
+        else:
+            from webapp.tos_storage import open_tos as open_client
+        with closing(open_client(config)) as client:
             yield client
-        finally:
-            client.close()
 
 
 def cloud_object_size(config, key):
     with cloud_client(config) as client:
-        if config['storage_mode'] == 'oss':
+        mode = config['storage_mode']
+        if mode == 'oss':
             return client.head_object(key).content_length
+        if mode == 'ks3':
+            from webapp.ks3_storage import head
+            result = head(client, config['ks3_bucket'], key)
+            return result['ContentLength'] if result is not None else None
         from webapp.tos_storage import head
         result = head(client, config['tos_bucket'], key)
         return result.content_length if result else None
@@ -29,14 +35,21 @@ def cloud_object_size(config, key):
 
 def cloud_target(config, key):
     mode = config['storage_mode']
-    return (mode, config['oss_endpoint'] if mode == 'oss' else config['tos_region'], config[mode + '_bucket'], key)
+    location = config['tos_region'] if mode == 'tos' else config[mode + '_endpoint']
+    return (mode, location, config[mode + '_bucket'], key)
 
 
 def delete_cloud_object(config, key):
     with cloud_client(config) as client:
-        if config['storage_mode'] == 'oss':
+        mode = config['storage_mode']
+        if mode == 'oss':
             client.delete_object(key)
             exists = client.object_exists(key)
+        elif mode == 'ks3':
+            from webapp.ks3_storage import head
+            bucket = config['ks3_bucket']
+            client.delete_object(Bucket=bucket, Key=key)
+            exists = head(client, bucket, key) is not None
         else:
             from webapp.tos_storage import head
             bucket = config['tos_bucket']

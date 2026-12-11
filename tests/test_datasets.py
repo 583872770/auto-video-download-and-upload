@@ -298,6 +298,44 @@ class DatasetPageTests(unittest.TestCase):
             self.assertEqual(bucket.put_object.call_args.args, ('incoming/data/1.tar', b'data'))
             self.assertEqual(self.client.get(f'/api/jobs/{identity}').json['state'], 'complete')
 
+    def test_ks3_dataset_streams_with_original_path_and_registers_delivery(self):
+        from botocore.exceptions import ClientError
+        from base64 import b64encode
+
+        key = {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}
+        storage = dict(storage_mode='ks3', ks3_endpoint='ks3-cn-beijing.ksyuncs.com',
+                       ks3_region='beijing', ks3_bucket='customer-bucket', ks3_prefix='incoming',
+                       ks3_access_key_id='private-access', ks3_access_key_secret='private-secret')
+        with patch.dict(os.environ, key):
+            response = self.client.post('/api/jobs/datasets', json=dict(source='nvidia/fixture',
+                customer='测试客户', name='KS3 交付', storage=storage), headers=self.headers)
+            self.assertEqual(response.status_code, 201, response.json)
+            identity = response.json['id']
+            endpoint = '/api/jobs/datasets/' + identity + '/control'
+            self.assertEqual(self.client.post(endpoint, json={'action': 'start'}, headers=self.headers).status_code, 200)
+            item = dict(object_row(identity, 1, 4), content_type='application/octet-stream')
+            cloud = Mock()
+            cloud.head_object.side_effect = [ClientError({'ResponseMetadata': {'HTTPStatusCode': 404}}, 'HeadObject'),
+                dict(ContentLength=4, ResponseMetadata={'HTTPHeaders': {'x-kss-meta-hf-xet-hash': item['content_hash']}})]
+            settings = lambda: ({}, self.root)
+            with patch('webapp.datasets.io.source_page', return_value=([item], None)), \
+                 patch('webapp.datasets.stream.resolve', return_value='fixture-url'), \
+                 patch('webapp.datasets.stream.read_range', return_value=b'data'), \
+                 patch('webapp.ks3_storage.open_ks3', return_value=cloud), \
+                 patch('webapp.datasets.destination.download') as download:
+                run_one(self.store, settings, claim(self.store, identity))
+                run_one(self.store, settings, claim(self.store, identity))
+                download.assert_not_called()
+            cloud.put_object.assert_called_once_with(Bucket='customer-bucket', Key='incoming/data/1.tar',
+                Body=b'data', ContentLength=4, ContentType='application/octet-stream',
+                ContentMD5=b64encode(hashlib.md5(b'data', usedforsecurity=False).digest()).decode(),
+                Metadata={'hf-xet-hash': item['content_hash']})
+            saved = self.client.get(f'/api/jobs/{identity}').json
+            self.assertEqual((saved['storage_mode'], saved['state'], saved['region'], saved['completed_bytes']),
+                             ('ks3', 'complete', 'BEIJING', 4))
+            self.assertEqual(saved['storage']['ks3_access_key_secret'], '')
+            self.assertTrue(saved['storage']['ks3_access_key_secret_configured'])
+
     def test_oss_multipart_aborts_on_incomplete_source_read(self):
         from webapp.datasets.stream import upload_oss_parts
 

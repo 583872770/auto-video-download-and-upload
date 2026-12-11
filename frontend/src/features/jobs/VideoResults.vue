@@ -7,6 +7,7 @@ import WorkspaceDialog from '../../components/WorkspaceDialog.vue';
 import ArtifactPreview from '../delivery/ArtifactPreview.vue';
 import { outputLabels, type DeliveryArtifact } from '../delivery/model';
 import { jobEndpoint, videoStates, formatGB } from './contracts';
+import { storageNames } from './storageChoices';
 import {
   expiry,
   requirementText,
@@ -141,15 +142,7 @@ async function resample() {
           >
             <span
               >{{ file.language }} {{ formatGB(file.size) }} ·
-              {{
-                file.storage === 'test'
-                  ? '测试留样'
-                  : file.storage === 'oss'
-                    ? 'OSS'
-                    : file.storage === 'tos'
-                      ? '火山云 TOS'
-                      : '本地'
-              }}
+              {{ file.storage === 'test' ? '测试留样' : storageNames[file.storage] || '本地' }}
               · {{ file.instance_id }}</span
             >
             <button @click="preview = file">

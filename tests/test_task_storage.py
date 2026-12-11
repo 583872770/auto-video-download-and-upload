@@ -69,11 +69,20 @@ class TaskStorageTests(TestCase):
                 normalize({**value, 'oss_access_key_secret': '', 'oss_access_key_id': ''})
 
     def test_artifact_destination_survives_new_contract_and_run_version(self):
+        storage = dict(storage_mode='ks3', ks3_endpoint='ks3-cn-beijing.ksyuncs.com',
+                       ks3_region='BEIJING', ks3_bucket='original-bucket',
+                       ks3_access_key_id='fixture', ks3_access_key_secret='saved-secret')
         with self.store.connect() as db:
-            save_contract(db, 'j' * 32, {'storage': {'oss_bucket': 'original-bucket'}})
-            save_contract(db, 'j' * 32, {'storage': {'oss_bucket': 'new-bucket'}})
-            self.assertEqual(storage_config(db, {'job_id': 'j' * 32, 'contract_version': 1})['oss_bucket'], 'original-bucket')
-            self.assertEqual(current(db, 'j' * 32)['spec']['storage']['oss_bucket'], 'new-bucket')
+            save_contract(db, 'j' * 32, {'storage': storage})
+            save_contract(db, 'j' * 32, {'storage': {'ks3_bucket': 'new-bucket', 'ks3_access_key_secret': ''}})
+            pinned = storage_config(db, {'job_id': 'j' * 32, 'contract_version': 1, 'storage': 'ks3'})
+            self.assertEqual(pinned['ks3_bucket'], 'original-bucket')
+            latest = current(db, 'j' * 32)['spec']['storage']
+            self.assertEqual((latest['ks3_bucket'], latest['ks3_access_key_secret']), ('new-bucket', 'saved-secret'))
+        for endpoint in ('https://example.org', 'http://ks3-cn-beijing.ksyuncs.com',
+                         'https://ks3-cn-beijing.ksyuncs.com@localhost', 'https://ks3-cn-beijing.ksyuncs.com/a'):
+            with self.subTest(endpoint=endpoint), self.assertRaises(ValueError):
+                normalize({**storage, 'ks3_endpoint': endpoint})
 
     def test_invalid_subdirectories_rejected_before_any_filesystem_operation(self):
         for directory in ('../outside', '/absolute', 'C:\\outside', 'a/./b', 'a/../b'):

@@ -11,6 +11,7 @@ from webapp.delivery import artifacts as ledger
 from webapp.delivery.verify import media_output, convert, verify, inspect, stream_codec, LocalDeliveryError
 from webapp.disk_budget import DiskBudget, DISK_FIELDS, safe_path, size_of, file_lock, alive
 from webapp.downloads import DownloadProgress
+from webapp.task_storage import CLOUD_MODES
 
 
 def enqueue(session, *, resume_network=False):
@@ -73,10 +74,9 @@ def run(store, task_id, work, report, *, slot=0):
     config = dict(plan['config'])
     runtime = store.runtime()
     config.update({key: runtime[key] for key in DISK_FIELDS if key in runtime})
-    # OSS credentials are resolved from the pinned task's storage profile.
     payload = store.get(task_id, private=True)['payload']
     mode = config.get('storage_mode')
-    if mode in ('oss', 'tos'):
+    if mode in CLOUD_MODES:
         config.update({key: value for key, value in payload['config'].items() if key.startswith(mode + '_')})
     budget = DiskBudget(store.directory, config)
     lease = budget.adopt(work['disk_lease'], task_id, work['workspace'])

@@ -127,7 +127,7 @@ def failure_evidence(error, *, phase=None, source=None, task_id=None, profile_id
                 term in lower for term in ('network is unreachable', 'network is down',
                                           'no route to host', 'host is unreachable')):
             network_reason = 'network_unreachable'
-    if any(type(c).__name__ in ('OSSUploadError', 'TOSUploadError') for c in chain):
+    if any(type(c).__name__ in ('OSSUploadError', 'TOSUploadError', 'KS3UploadError') for c in chain):
         kind, source, phase = 'storage_failure', 'oss', 'upload'
     elif local:
         kind, source, evidence = 'local_resource', 'local', 'typed_exception'

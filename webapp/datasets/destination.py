@@ -181,8 +181,45 @@ def publish_to_tos(store, settings, job, item, storage, token, guard, received):
                 raise TransferError('上传完成后未找到目标对象。')
 
 
+def publish_to_ks3(store, settings, job, item, storage, token, guard, received):
+    import requests
+    from webapp import ks3_storage
+    from webapp.datasets import stream
+    from webapp.disk_budget import DiskBudget
+
+    bucket = storage['ks3_bucket']
+    key = '/'.join(filter(None, (storage['ks3_prefix'], item['path'])))
+    size = item['size']
+    metadata = {'hf-xet-hash': item['content_hash']}
+    content_type = item.get('content_type')
+    track = partial(track_upload, store, job)
+
+    with closing(ks3_storage.open_ks3(storage)) as client:
+        def write():
+            try:
+                if ks3_storage.part_size(size) > stream.MAX_PART:
+                    raise stream.RangeUnavailable()
+                url = stream.resolve(job, item, token)
+                with requests.Session() as source:
+                    def read(offset, length):
+                        return bytes(stream.read_range(url, item, offset, length, guard,
+                                     get=source.get, received=received)) if length else b''
+
+                    ks3_storage.write_object(client, bucket, key, size, read, guard, metadata, content_type, track=track)
+            except stream.RangeUnavailable:
+                with DiskBudget(store.directory, settings()[0]).lease(
+                        'downloads', task=workspace_task(job['id']), reserve=max(MIB, size)) as lease:
+                    temporary = lease.path / 'payload'
+                    guard()
+                    download(job, item, token, temporary, received=received)
+                    ks3_storage.write_file(client, bucket, key, temporary, size, guard, metadata, content_type, track=track)
+
+        ks3_storage.checked_publish(client, bucket, key, size, metadata, write)
+
+
 DATASET_DESTINATIONS = {
     'local': publish_local,
     'oss': publish_to_oss,
     'tos': publish_to_tos,
+    'ks3': publish_to_ks3,
 }

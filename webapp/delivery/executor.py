@@ -200,24 +200,34 @@ def publish_to_oss(session, target, root, subdirectory, kind, _task_id, _identit
 
 
 def publish_to_tos(session, target, _root, subdirectory, kind, task_id, identity):
+    from webapp.tos_storage import publish as upload_tos
+    return publish_cloud_file(session, target, subdirectory, kind, task_id, identity, 'tos', upload_tos)
+
+
+def publish_to_ks3(session, target, _root, subdirectory, kind, task_id, identity):
+    from webapp.ks3_storage import publish as upload_ks3
+    return publish_cloud_file(session, target, subdirectory, kind, task_id, identity, 'ks3', upload_ks3)
+
+
+def publish_cloud_file(session, target, subdirectory, kind, task_id, identity, mode, upload):
     from webapp.delivery.storage import content_type
     from webapp.local_processing import local_processing
-    from webapp.tos_storage import publish as upload_tos
-    key = '/'.join(filter(None, (session.config['tos_prefix'], subdirectory.as_posix() if subdirectory.parts else '', target.name)))
+    directory = subdirectory.as_posix() if subdirectory.parts else ''
+    key = '/'.join(filter(None, (session.config[mode + '_prefix'], directory, target.name)))
     def guard():
         with session.store.connect() as db:
             ledger.fenced_run(session.store, db, task_id)
 
     # 后处理可能已持有本地处理额度，上传使用独立槽位，避免进程互相等锁。
-    with local_processing(session.store.directory, session.config, session.progress, 'tos_upload',
-                          size=target.stat().st_size, resource='tos-upload-slots'):
-        session.progress.state.update(stage='uploading_tos', output_kind=kind)
+    with local_processing(session.store.directory, session.config, session.progress, mode + '_upload',
+                          size=target.stat().st_size, resource=mode + '-upload-slots'):
+        session.progress.state.update(stage='uploading_' + mode, output_kind=kind)
         session.progress.save(force=True)
-        upload_tos(session.config, key, target, identity, content_type(target), guard)
+        upload(session.config, key, target, identity, content_type(target), guard)
     return key
 
 
-VIDEO_CLOUD_DESTINATIONS = {'oss': publish_to_oss, 'tos': publish_to_tos}
+VIDEO_CLOUD_DESTINATIONS = {'oss': publish_to_oss, 'tos': publish_to_tos, 'ks3': publish_to_ks3}
 
 
 def publish(session, source, kind, language='', *, retained=False, subtitle_source='', verified=False, destination=None, batch=None):

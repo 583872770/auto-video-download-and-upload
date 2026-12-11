@@ -16,6 +16,7 @@ from webapp.disk_budget import DiskBudget, DiskPressure, file_lock, is_disk_full
 from webapp.fleet import database_time
 from webapp.datasets.destination import DATASET_DESTINATIONS, storage_settings
 from webapp.datasets.cleanup import clean_next, workspace_task
+from webapp.task_storage import CLOUD_MODES
 
 
 LEASE = 120
@@ -276,13 +277,17 @@ def run_one(store, settings, claimed, received=None, cancellation=None):
             error = io.TransferError(str(failure))
             space = True
         except Exception as failure:
+            from webapp.ks3_storage import KS3UploadError
             status = getattr(failure, 'status_code', getattr(failure, 'status', None))
             if is_disk_full(failure):
                 error = io.TransferError('等待当前实例的磁盘空间。')
                 space = True
+            elif isinstance(failure, KS3UploadError):
+                destination_blocked = status in (401, 403)
+                error = io.TransferError(str(failure), retry=failure.retryable)
             elif isinstance(status, int):
-                destination_blocked = mode in ('oss', 'tos') and item is not None and status in (401, 403)
-                message = ('请检查对象存储凭据、地域和桶权限。' if mode in ('oss', 'tos')
+                destination_blocked = mode in CLOUD_MODES and item is not None and status in (401, 403)
+                message = ('请检查对象存储凭据、地域和桶权限。' if mode in CLOUD_MODES
                            else 'Hugging Face 下载失败，请检查源桶和 Token。')
                 error = io.TransferError(f'{message}（HTTP {status}）',
                                          retry=status >= 500 or status in (408, 429))

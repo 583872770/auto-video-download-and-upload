@@ -11,6 +11,7 @@ from webapp.delivery import artifacts as ledger
 from webapp.delivery.contracts import packed
 from webapp.delivery.listing import page as artifact_page
 from webapp.statistics import stamp
+from webapp.task_storage import CLOUD_MODES
 
 
 def register_delivery(app, store):
@@ -56,7 +57,7 @@ def register_delivery(app, store):
                 abort(403)
             from webapp.delivery.storage import remote_content
             return remote_content(store.fleet, row['instance_id'])
-        if row['storage'] in ('oss', 'tos'):
+        if row['storage'] in CLOUD_MODES:
             from contextlib import ExitStack
             from webapp.delivery.storage import cloud_client
             with store.connect() as db:
@@ -86,6 +87,9 @@ def register_delivery(app, store):
                     return Response(status=status, mimetype=mime, headers=headers)
                 if row['storage'] == 'oss':
                     obj = client.get_object(row['object_key'], byte_range=(start, stop - 1))
+                elif row['storage'] == 'ks3':
+                    obj = client.get_object(Bucket=config['ks3_bucket'], Key=row['object_key'],
+                                            Range=f'bytes={start}-{stop - 1}')['Body']
                 else:
                     obj = client.get_object(config['tos_bucket'], row['object_key'], range_start=start, range_end=stop - 1)
                     opened.callback(obj.resp.resp.close)

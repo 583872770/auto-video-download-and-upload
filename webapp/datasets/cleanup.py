@@ -114,6 +114,12 @@ def clear_local_partials(store, job_id, storage, base):
 
 
 def abort_upload(job, storage, item):
+    if job['storage_mode'] == 'ks3':
+        from webapp import ks3_storage
+        with closing(ks3_storage.open_ks3(storage)) as client:
+            ks3_storage.abort_upload(client, storage['ks3_bucket'], item['object_key'], item['upload_id'])
+        return
+
     from oss2.exceptions import NoSuchUpload
     from tos.exceptions import TosServerError
     from Utils.oss_storage import OSSStorage

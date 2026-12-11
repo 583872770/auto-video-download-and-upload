@@ -1,3 +1,5 @@
+import { storageNames } from '../jobs/storageChoices';
+
 export interface LogEntry {
   time: string;
   text: string;
@@ -126,7 +128,7 @@ export function readableLog(raw: string): LogEntry[] {
         case 'execution_policy':
           add(
             time,
-            `文件保存位置：${record.storage_mode === 'oss' ? 'OSS 云存储' : record.storage_mode === 'tos' ? '火山云 TOS' : '本地交付目录'}。`,
+            `文件保存位置：${storageNames[String(record.storage_mode)] || '本地交付目录'}。`,
           );
           break;
         case 'connection_selected':
