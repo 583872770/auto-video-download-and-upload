@@ -1,6 +1,7 @@
 ﻿"""Let the user sign in normally, then save this independent YouTube session."""
 import argparse
 import asyncio
+from contextlib import nullcontext
 from pathlib import Path
 import re
 import sys
@@ -53,7 +54,7 @@ async def current_account_name(page):
 
 
 async def login(config, output, *, on_status=None, cancelled=None, timeout_seconds=600,
-                credentials=None, expected_email=None, automatic_only=False):
+                credentials=None, expected_email=None, automatic_only=False, direct=False):
     """Use a fresh visible session; cancellation also closes its browser."""
     def report(state, message):
         if on_status:
@@ -66,6 +67,8 @@ async def login(config, output, *, on_status=None, cancelled=None, timeout_secon
     options = {'credentials': credentials, 'expected_email': expected_email} if credentials or expected_email else {}
     if automatic_only:
         options['automatic_only'] = True
+    if direct:
+        options['direct'] = True
     operation = asyncio.create_task(_login(config, output, report, **options))
     cancellation = asyncio.create_task(watch_cancel())
     try:
@@ -92,19 +95,23 @@ class GoogleSignIn:
                  'input#idvPin:visible, input[name="idvPin"]:visible')
     EMAIL_NEXT = '#idvPreregisteredEmailNext button:visible, #idvEmailNext button:visible'
     HUMAN_CHECK = 'iframe[src*="recaptcha"]:visible, input[name="ca"]:visible'
+    WORKSPACE_NOTICE = re.compile(r'/speedbump/workspacetermsofservice/?$')
 
-    def __init__(self, credentials, report, *, inbox=None):
+    def __init__(self, credentials, report, *, inbox=None, direct=False):
         self.email = credentials['email']
         self.password = credentials['password']
         self.report = report
         self.email_sent = self.password_sent = self.stopped = False
         self.inbox = inbox
+        self.direct = direct
         self.code_started = None
         self.code_sent = False
         self.choice_started = None
         self.choice_sent_at = None
         self.consent_started = None
         self.consent_sent_at = None
+        self.workspace_notice_started = None
+        self.workspace_notice_acknowledged = False
         self.manual_reason = None
 
     @staticmethod
@@ -151,6 +158,25 @@ class GoogleSignIn:
         self.password = None
         self.manual_reason = message
         self.report('waiting', message)
+
+    async def acknowledge_workspace_notice(self, page):
+        address = page.url
+        if self.workspace_notice_started is None:
+            self.workspace_notice_started = time.monotonic()
+        if time.monotonic() - self.workspace_notice_started >= 15:
+            self.hand_off('请在浏览器窗口确认 Google Workspace 首次使用说明，再继续登录。')
+            return
+        if self.workspace_notice_acknowledged or not self.password_sent:
+            return
+        # 登录时选择的账号必须出现在说明页上，且只确认此页指定的按钮。
+        account = page.get_by_text(re.compile(
+            r'(?<![\w.+@-])' + re.escape(self.email) + r'(?![\w+@-]|\.[\w-])', re.IGNORECASE)).first
+        button = page.get_by_role('button', name=re.compile(r'^(?:I understand|我明白了|我了解了|我知道了)$', re.IGNORECASE)).first
+        if (await account.is_visible() and await button.is_visible() and await button.is_enabled()
+                and not await page.locator(self.CHALLENGE).first.is_visible() and page.url == address):
+            self.workspace_notice_acknowledged = True
+            await button.click(timeout=3000)
+            self.report('waiting', '已确认 Google Workspace 首次使用说明，正在继续登录。')
 
     async def confirm_email(self, page):
         # This confirmation belongs to the exact mailbox option we selected.
@@ -228,6 +254,13 @@ class GoogleSignIn:
         if self.stopped or not self.trusted(page):
             return
         try:
+            path = urlsplit(page.url).path
+            if self.direct and self.WORKSPACE_NOTICE.search(path):
+                await self.acknowledge_workspace_notice(page)
+                return
+            if self.direct and re.search(r'/challenge/(?!pwd(?:/|$))', path):
+                self.hand_off('Google 要求额外验证，请在浏览器窗口继续完成登录。')
+                return
             if (re.search(r'/challenge/ipe/consent/?$', urlsplit(page.url).path)
                     and not await page.locator(self.HUMAN_CHECK).first.is_visible()):
                 await self.confirm_email(page)
@@ -290,12 +323,12 @@ async def account_disabled(page, expected_email):
     return await email.first.is_visible() and page.url == address
 
 
-async def _login(config, output, report, *, credentials=None, expected_email=None, automatic_only=False):
+async def _login(config, output, report, *, credentials=None, expected_email=None, automatic_only=False, direct=False):
     async with async_playwright() as driver:
         async with (
             browser_session(driver, headless=False, proxy_server=config.get('proxy', ''),
                             executable_path=config.get('browser_executable') or None) as context,
-            email_inbox(driver, credentials, config, report) as inbox,
+            (nullcontext() if direct else email_inbox(driver, credentials, config, report)) as inbox,
         ):
             if automatic_only and inbox and inbox.error:
                 reason = inbox.error if isinstance(inbox.error, str) else '邮件接码暂不可用，需要检查接码服务。'
@@ -311,7 +344,7 @@ async def _login(config, output, report, *, credentials=None, expected_email=Non
             print('YouTube 登录窗口已打开，请在网页中完成正常登录，最多等待 10 分钟。', flush=True)
             rejected = page.get_by_text(re.compile(
                 r'此浏览器或应用可能不安全|This browser or app may not be secure', re.IGNORECASE)).first
-            assistant = GoogleSignIn(credentials, report, inbox=inbox) if credentials else None
+            assistant = GoogleSignIn(credentials, report, inbox=inbox, direct=direct) if credentials else None
             credentials = None
             while True:
                 try:

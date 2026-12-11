@@ -19,7 +19,7 @@ interface Login {
 }
 const item = ref(props.item),
   target = ref(props.item.instance_id || ''),
-  automatic = ref(true),
+  mode = ref<'email' | 'direct' | 'manual'>('email'),
   status = ref<Login>(),
   op = useOperation();
 const statusTitle = computed(() => {
@@ -55,7 +55,7 @@ async function action(cancel: boolean) {
             : {
                 version: item.value.version,
                 instance_id: target.value,
-                automatic: automatic.value,
+                automatic: mode.value === 'direct' ? 'direct' : mode.value === 'email',
               },
         },
       );
@@ -99,7 +99,7 @@ usePolling(
     @close="emit('close')"
   >
     <div class="login-account-name">{{ item.email }}</div>
-    <p class="login-description">自动填写账号资料，登录成功后保存 Cookie。</p>
+    <p class="login-description">登录成功后自动保存 Cookie。</p>
     <p v-if="op.error.value" class="notice error" role="alert">{{ op.error.value }}</p>
     <div class="login-options">
       <label
@@ -113,17 +113,17 @@ usePolling(
           </option>
         </select></label
       >
-      <label class="login-automatic"
-        ><input
-          v-model="automatic"
-          type="checkbox"
-          :disabled="op.busy.value || status?.active"
-        /><span
-          ><strong>自动填写并接收邮件验证码</strong
-          ><small>使用已保存的邮箱、密码和固定接码服务</small></span
-        ></label
+      <label class="login-mode"
+        >登录方式<select v-model="mode" :disabled="op.busy.value || status?.active">
+          <option value="email">自动填写并接收邮件验证码</option>
+          <option value="direct">直接登录（不接码）</option>
+          <option value="manual">手动登录</option>
+        </select></label
       >
-      <div class="login-provider">
+      <p v-if="mode === 'direct'" class="login-mode-hint">
+        自动填写已保存的邮箱和密码，并确认当前账号的 Google Workspace 首次使用说明。若 Google 要求验证，请在浏览器窗口完成。
+      </p>
+      <div v-if="mode === 'email'" class="login-provider">
         <span>邮件接码</span
         ><a :href="emailCodeOrigin" target="_blank" rel="noopener noreferrer">fbvjdjcf.asia ↗</a
         ><small>系统固定</small>
@@ -141,7 +141,9 @@ usePolling(
     </div>
     <details class="login-help">
       <summary>验证方式与远程窗口说明</summary>
-      <p>邮件每 30 秒检查一次，最多等待 3 分钟。短信、验证器和图片验证需要在浏览器中完成。</p>
+      <p v-if="mode === 'email'">
+        邮件每 30 秒检查一次，最多等待 3 分钟。短信、验证器和图片验证需要在浏览器中完成。
+      </p>
       <p>服务器登录窗口通过 noVNC 远程桌面查看。关闭此面板不会取消登录；登录最多等待 10 分钟。</p>
       <p v-if="status?.connection">{{ status.connection }}</p>
     </details>
@@ -181,31 +183,16 @@ usePolling(
   display: grid;
   gap: 18px;
 }
-.login-options > label:first-child {
+.login-options > label {
   display: grid;
   gap: 7px;
   font-size: 12px;
   color: #475569;
 }
-.login-automatic {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 14px;
-  border: 1px solid #d4e8e2;
-  border-radius: 8px;
-  background: #f5faf8;
-}
-.login-automatic strong {
-  display: block;
-  font-size: 13px;
-  font-weight: 500;
-}
-.login-automatic small {
-  display: block;
-  font-size: 11px;
+.login-mode-hint {
+  margin: -10px 0 0;
+  font-size: 12px;
   color: var(--muted);
-  margin-top: 3px;
 }
 .login-provider {
   display: flex;

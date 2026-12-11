@@ -23,11 +23,13 @@ class AccountBulkTests(unittest.TestCase):
         self.release, self.entered = threading.Event(), threading.Event()
         self.release.set()
         self.calls = []
+        self.direct_modes = []
 
         async def browser(config, output, *, on_status, cancelled, credentials, expected_email, **options):
             from scripts.login_youtube import AutomaticLoginNeedsUser, GoogleAccountDisabled, LoginCancelled
             self.assertTrue(options.get('automatic_only'))
             self.calls.append(expected_email)
+            self.direct_modes.append(options.get('direct', False))
             self.entered.set()
             on_status('waiting', '测试账号正在自动登录。')
             while not self.release.is_set():
@@ -82,6 +84,7 @@ class AccountBulkTests(unittest.TestCase):
         self.assertEqual(status['counts']['succeeded'], 2)
         self.assertEqual(status['counts']['needs_attention'], 1)
         self.assertEqual(self.calls, ['first@example.test', 'manual@example.test', 'last@example.test'])
+        self.assertEqual(self.direct_modes, [False, False, False])
         self.assertEqual(self.detail(last)['instance_id'], self.scope)
         self.assertEqual(self.detail(first)['cookie_count'], 1)
         self.assertEqual(self.detail(manual)['cookie_count'], 0)
@@ -90,6 +93,17 @@ class AccountBulkTests(unittest.TestCase):
         compact = self.client.get(PREFIX+'/batch-login?compact=1').json
         self.assertNotIn('items', compact)
         self.assertEqual(compact['counts'], status['counts'])
+
+    def test_direct_batch_passes_mode_and_continues_after_verification(self):
+        first = self.add('manual@example.test', instance_id=self.scope)
+        second = self.add('next@example.test', instance_id=self.scope)
+        self.assertEqual(self.start([first, second], automatic=False).status_code, 400)
+        self.assertEqual(self.start([first, second], automatic='direct').status_code, 202)
+        status = self.finish()
+        self.assertEqual(status['automatic'], 'direct')
+        self.assertEqual(self.direct_modes, [True, True])
+        self.assertEqual([row['state'] for row in status['items']], ['needs_attention', 'succeeded'])
+        self.assertEqual(self.detail(second)['cookie_count'], 1)
 
     def test_stale_account_fails_without_blocking_later_accounts(self):
         first, second = self.add(instance_id=self.scope), self.add('next@example.test', instance_id=self.scope)
@@ -162,6 +176,32 @@ class AccountBulkTests(unittest.TestCase):
         self.assertEqual(self.client.post(PREFIX+'/'+second+'/secrets', headers=self.headers,
             json={'field': 'password'}).json['value'], ' a&!#Secret 123 ')
 
+    def test_batch_delete_scopes_deletion_and_reports_individual_conflicts(self):
+        from tests.test_account_library import AccountLibraryTests
+        from webapp.database import cookie_profiles
+
+        stale = self.add('stale@example.test')
+        removable = self.add('removable@example.test', instance_id=self.scope)
+        untouched = self.add('untouched@example.test')
+        profile = AccountLibraryTests.cookie(self, identity=removable)
+        items = self.selected(stale, removable)
+        self.client.patch(PREFIX+'/'+stale, headers=self.headers, json={'version': 1, 'note': 'newer'})
+        endpoint = PREFIX + '/batch-delete'
+        self.assertEqual(self.client.post(endpoint, json={'items': items}).status_code, 403)
+        self.assertEqual(self.client.post(endpoint, headers=self.headers,
+            json={'items': items + items}).status_code, 400)
+        result = self.client.post(endpoint, headers=self.headers, json={'items': items})
+        self.assertEqual(result.status_code, 200, result.json)
+        self.assertEqual([row['state'] for row in result.json['items']], ['failed', 'succeeded'])
+        self.assertEqual((result.json['succeeded'], result.json['failed']), (1, 1))
+        self.assertEqual(self.client.get(PREFIX+'/'+removable).status_code, 404)
+        self.assertEqual(self.detail(stale)['note'], 'newer')
+        self.assertEqual(self.detail(untouched)['id'], untouched)
+        with self.store.connect() as db:
+            saved = db.execute(select(cookie_profiles.c.deleted, cookie_profiles.c.content)
+                .where(cookie_profiles.c.id == profile)).one()
+        self.assertEqual(tuple(saved), (1, ''))
+
     def test_interrupted_batch_has_explicit_results(self):
         self.batch._write({'id': 'fixture', 'state': 'running', 'message': '', 'items': [
             {'id': 'one', 'state': 'succeeded'}, {'id': 'two', 'state': 'running'}, {'id': 'three', 'state': 'queued'}]})
@@ -204,12 +244,13 @@ class AccountBulkFleetTests(unittest.TestCase):
         async def browser(config, output, *, expected_email, **options):
             calls.append(expected_email)
             self.assertTrue(options['automatic_only'])
+            self.assertTrue(options['direct'])
             output.write_bytes(fleet_fixtures.COOKIE.replace(b'fleet-account-test', expected_email.encode()))
             return {'account_name': expected_email}
 
         with patch('webapp.youtube_login.login', browser):
             result = self.client.post(PREFIX+'/batch-login', headers={**self.headers, 'X-Instance-ID': 'alpha'},
-                json={'items': [{'id': first, 'version': 1}, {'id': second, 'version': 1}]})
+                json={'items': [{'id': first, 'version': 1}, {'id': second, 'version': 1}], 'automatic': 'direct'})
             self.assertEqual(result.status_code, 202, result.json)
             self.batch.thread.join(8)
             self.assertFalse(self.batch.thread.is_alive())

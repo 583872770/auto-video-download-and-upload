@@ -88,6 +88,12 @@ def register_accounts(app):
         actor, data = admin(), body()
         return jsonify(bind_accounts(library(), selection(data.get('items')), data.get('instance_id'), actor))
 
+    @app.post(PREFIX + '/batch-delete')
+    def youtube_account_batch_delete():
+        from webapp.account_bulk import delete_accounts, selection
+        actor, data = admin(), body()
+        return jsonify(delete_accounts(library(), selection(data.get('items')), actor))
+
     @app.get(PREFIX + '/batch-login')
     def youtube_account_batch_login_status():
         admin()
@@ -100,8 +106,11 @@ def register_accounts(app):
     def youtube_account_batch_login_start():
         from webapp.account_bulk import login_rows, selection
         actor, data = admin(), body()
+        automatic = data.get('automatic', True)
+        if automatic is not True and automatic != 'direct':
+            raise ValueError('请选择批量自动登录方式。')
         rows = login_rows(library(), selection(data.get('items')), data.get('instance_id'))
-        return jsonify(app.extensions['account_login_batch'].start(rows, actor)), 202
+        return jsonify(app.extensions['account_login_batch'].start(rows, actor, automatic=automatic)), 202
 
     @app.post(PREFIX + '/batch-login/cancel')
     def youtube_account_batch_login_cancel():

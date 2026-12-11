@@ -15,21 +15,29 @@ import {
 } from './contracts';
 
 const props = defineProps<{
-  mode: 'login' | 'bind' | 'check';
+  mode: 'login' | 'bind' | 'check' | 'delete';
   items: AccountSelection[];
   nodes: Node[];
   resume?: boolean;
 }>();
-const emit = defineEmits<{ close: []; changed: [] }>();
+const emit = defineEmits<{ close: []; changed: [deleted?: string[]] }>();
 const selected = [...props.items];
 const checking = props.mode === 'check';
-const title = props.mode === 'bind' ? '批量修改实例' : checking ? '批量检测登录' : '批量自动登录';
-const endpoint = base + (checking ? '/batch-check' : '/batch-login');
+const deleting = props.mode === 'delete';
+const synchronous = props.mode === 'bind' || deleting;
+const title = {
+  bind: '批量修改实例',
+  check: '批量检测登录',
+  login: '批量自动登录',
+  delete: '批量删除账号',
+}[props.mode];
+const endpoint = base + '/batch-' + props.mode;
 const target = ref(''),
+  loginMode = ref<'direct' | 'email'>('direct'),
   status = ref<AccountBatchStatus>(),
-  checked = ref(props.mode === 'bind'),
+  checked = ref(synchronous),
   op = useOperation();
-const binding = ref<{
+const result = ref<{
   items: Array<{ id: string; state: string; message: string }>;
   succeeded: number;
   failed: number;
@@ -51,23 +59,24 @@ const unbound = selected.filter((row) => !row.instance_id).length;
 const rows = computed(
   () =>
     status.value?.items ||
-    binding.value?.items.map((result) => ({
-      ...selected.find((item) => item.id === result.id)!,
-      ...result,
-      instance_id:
-        result.state === 'succeeded'
-          ? target.value
-          : selected.find((item) => item.id === result.id)?.instance_id,
-    })) ||
+    result.value?.items.map((outcome) => {
+      const item = selected.find((row) => row.id === outcome.id)!;
+      return {
+        ...item,
+        ...outcome,
+        instance_id:
+          props.mode === 'bind' && outcome.state === 'succeeded' ? target.value : item.instance_id,
+      };
+    }) ||
     selected.map((row) => ({
       ...row,
       state: 'pending',
-      message:
-        props.mode === 'bind'
-          ? '等待修改所属实例。'
-          : checking
-            ? '等待检测登录。'
-            : '等待自动登录。',
+      message: {
+        bind: '等待修改所属实例。',
+        check: '等待检测登录。',
+        login: '等待自动登录。',
+        delete: '等待确认删除。',
+      }[props.mode],
     })),
 );
 const canStart = computed(
@@ -76,8 +85,8 @@ const canStart = computed(
     selected.length > 0 &&
     !op.busy.value &&
     !status.value &&
-    !binding.value &&
-    (props.mode === 'bind' ? !!target.value : checking || !unbound || !!target.value),
+    !result.value &&
+    (props.mode === 'bind' ? !!target.value : props.mode !== 'login' || !unbound || !!target.value),
 );
 let notified = '';
 async function refresh(signal?: AbortSignal, discover = false) {
@@ -92,9 +101,7 @@ async function refresh(signal?: AbortSignal, discover = false) {
   }
 }
 usePolling(
-  computed(
-    () => props.mode !== 'bind' && !op.busy.value && (!checked.value || !!status.value?.active),
-  ),
+  computed(() => !synchronous && !op.busy.value && (!checked.value || !!status.value?.active)),
   async (signal) => {
     try {
       await refresh(signal);
@@ -109,10 +116,23 @@ async function start() {
     const body = {
       items: selected.map(({ id, version }) => ({ id, version })),
       instance_id: target.value || undefined,
+      ...(props.mode === 'login'
+        ? { automatic: loginMode.value === 'direct' ? 'direct' : true }
+        : {}),
     };
-    if (props.mode === 'bind') {
-      binding.value = await api.request(base + '/batch-bind', { method: 'POST', body });
-      emit('changed');
+    if (synchronous) {
+      const response = await api.request<NonNullable<typeof result.value>>(endpoint, {
+        method: 'POST',
+        body,
+      });
+      result.value = response;
+      if (deleting) {
+        const deleted = response.items.filter((row) => row.state === 'succeeded');
+        emit(
+          'changed',
+          deleted.map((row) => row.id),
+        );
+      } else emit('changed');
     } else {
       try {
         status.value = await api.request(endpoint, { method: 'POST', body });
@@ -145,6 +165,7 @@ const nodeName = (identity?: string | null) =>
     @close="emit('close')"
   >
     <ScopePanel
+      v-if="!deleting"
       :level="mode === 'bind' ? 'instance' : 'global'"
       purpose="operate"
       :target="
@@ -168,16 +189,17 @@ const nodeName = (identity?: string | null) =>
       }}</strong>
       <p>
         {{
-          mode !== 'bind'
-            ? checking
-              ? '依次在账号所属实例检测，关闭窗口后仍在后台继续。'
-              : '按顺序自动填写、接收邮件验证码并保存 Cookie。关闭此窗口后仍在后台继续。'
-            : '将所选账号设置为同一个实例，并逐项展示修改结果。'
+          {
+            bind: '将所选账号设置为同一个实例，并逐项展示修改结果。',
+            check: '依次在账号所属实例检测，关闭窗口后仍在后台继续。',
+            login: '依次登录并保存 Cookie。关闭窗口后仍在后台继续。',
+            delete: '删除所选账号的资料和 Cookie，此操作无法撤销。',
+          }[mode]
         }}
       </p>
     </div>
     <p v-if="op.error.value" class="notice error" role="alert">{{ op.error.value }}</p>
-    <form v-if="!status && !binding" class="batch-settings" @submit.prevent="start">
+    <form v-if="!status && !result" class="batch-settings" @submit.prevent="start">
       <label v-if="mode === 'bind' || (mode === 'login' && unbound)"
         >{{ mode === 'bind' ? '目标实例' : `${unbound} 个未绑定账号的登录实例`
         }}<select v-model="target" :disabled="op.busy.value">
@@ -192,7 +214,17 @@ const nodeName = (identity?: string | null) =>
           </option>
         </select></label
       >
-      <p v-if="mode === 'login'" class="batch-help">
+      <label v-if="mode === 'login'">
+        登录方式<select v-model="loginMode" :disabled="op.busy.value">
+          <option value="direct">直接登录（不接码）</option>
+          <option value="email">自动填写并接收邮件验证码</option>
+        </select>
+      </label>
+      <p v-if="mode === 'login' && loginMode === 'direct'" class="batch-help">
+        使用已保存的邮箱和密码，并确认当前账号的 Google Workspace
+        首次使用说明。遇到验证码或二次验证时记录原因，继续处理下一个账号。
+      </p>
+      <p v-else-if="mode === 'login'" class="batch-help">
         已绑定账号在各自所属实例登录。接码统一使用
         <a :href="emailCodeOrigin" target="_blank" rel="noopener noreferrer">fbvjdjcf.asia ↗</a
         >。需要短信、图片验证或接码不可用时记录原因，继续下一个账号。
@@ -200,15 +232,19 @@ const nodeName = (identity?: string | null) =>
       <p v-else-if="checking" class="batch-help">
         没有登录凭据或正在冷却的账号会记录原因并跳过。检测通过可恢复人工暂停，现有限流冷却不会清除。网络问题会显示为暂时无法确认，不会直接判定未登录。
       </p>
-      <p v-else class="batch-help">
+      <p v-else-if="mode === 'bind'" class="batch-help">
         已有 Cookie
         或保留实例归属的账号无法跨实例改绑；资料版本发生变化时也会跳过，其他账号继续处理。
       </p>
+      <p v-else-if="deleting" class="batch-help">
+        已加入账号池的账号需先「移出下载」。如果关联 Cookie
+        的实例仍有任务在执行，系统会保留该账号并显示原因。
+      </p>
     </form>
-    <div v-if="status || binding" class="batch-summary" role="status">
+    <div v-if="status || result" class="batch-summary" role="status">
       <span class="batch-success"
-        >成功 {{ status?.counts.succeeded || binding?.succeeded || 0 }}</span
-      ><span class="batch-failed">失败 {{ status?.counts.failed || binding?.failed || 0 }}</span
+        >成功 {{ status?.counts.succeeded || result?.succeeded || 0 }}</span
+      ><span class="batch-failed">失败 {{ status?.counts.failed || result?.failed || 0 }}</span
       ><span v-if="status?.counts.disabled" class="batch-failed"
         >已封禁 {{ status.counts.disabled }}</span
       ><span v-if="status">需人工处理 {{ status.counts.needs_attention || 0 }}</span
@@ -251,7 +287,7 @@ const nodeName = (identity?: string | null) =>
       <span>{{
         status?.active
           ? '关闭窗口后仍在后台继续'
-          : binding || status
+          : result || status
             ? '可以关闭窗口后重新选择账号操作'
             : '操作仅针对本次勾选的账号'
       }}</span>
@@ -268,8 +304,8 @@ const nodeName = (identity?: string | null) =>
             status.state === 'stopping' ? '正在停止…' : checking ? '停止批量检测' : '停止批量登录'
           }}</button
         ><button
-          v-else-if="!status && !binding"
-          class="primary"
+          v-else-if="!status && !result"
+          :class="deleting ? 'danger' : 'primary'"
           :disabled="!canStart"
           @click="start"
         >
@@ -280,10 +316,12 @@ const nodeName = (identity?: string | null) =>
                 ? '开始检测登录'
                 : mode === 'login'
                   ? '开始自动登录'
-                  : '确认修改实例'
+                  : deleting
+                    ? '确认删除'
+                    : '确认修改实例'
           }}</button
         ><button
-          v-if="op.error.value && mode !== 'bind'"
+          v-if="op.error.value && !synchronous"
           :disabled="op.busy.value"
           @click="op.run(() => refresh())"
         >

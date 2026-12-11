@@ -7,6 +7,7 @@ import time
 import uuid
 
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from werkzeug.exceptions import Conflict, HTTPException
 
 from web_worker import worker_lock
@@ -54,6 +55,19 @@ def bind_accounts(lib, rows, target, actor):
         results.append(item)
     return {'items': results, 'succeeded': sum(r['state'] == 'succeeded' for r in results),
             'failed': sum(r['state'] == 'failed' for r in results)}
+
+
+def delete_accounts(lib, rows, actor):
+    results = []
+    for row in rows:
+        item = {**row, 'state': 'succeeded', 'message': '账号及其 Cookie 已删除。'}
+        try:
+            lib.delete(row['id'], row['version'], actor)
+        except (HTTPException, ValueError, SQLAlchemyError) as error:
+            item.update(state='failed', message=message(error))
+        results.append(item)
+    succeeded = sum(row['state'] == 'succeeded' for row in results)
+    return {'items': results, 'succeeded': succeeded, 'failed': len(results) - succeeded}
 
 
 def login_rows(lib, rows, fallback):
@@ -127,7 +141,7 @@ class AccountLoginBatch:
             return {**state, 'active': state['state'] in ACTIVE, 'total': len(state['items']),
                     'finished': sum(counts.values()), 'counts': counts}
 
-    def start(self, rows, actor):
+    def start(self, rows, actor, *, automatic=True):
         with self.lock:
             guard = worker_lock(self.directory / 'session.lock')
             if not guard.__enter__():
@@ -136,6 +150,8 @@ class AccountLoginBatch:
             try:
                 state = {'id': uuid.uuid4().hex, 'state': 'running', 'actor': actor, 'items': copy.deepcopy(rows),
                          'started_at': now(), 'finished_at': None, 'message': f'正在依次处理{self.label}。'}
+                if automatic == 'direct':
+                    state['automatic'] = automatic
                 self._write(state)
                 self.thread = threading.Thread(target=self._run, args=(state, guard), name='account-login-batch', daemon=True)
                 self.thread.start()
@@ -181,7 +197,7 @@ class AccountLoginBatch:
                 raise ValueError('实例长时间被其他登录占用，请稍后重试。')
             time.sleep(self.interval)
         self._update(state, row, state='running', message='正在启动自动登录。')
-        data = {'version': row['version'], 'instance_id': target, 'automatic': True,
+        data = {'version': row['version'], 'instance_id': target, 'automatic': state.get('automatic', True),
                 'automatic_only': True, 'batch_id': state['id']}
         try:
             current = self.start_login(identity, data, state['actor'])

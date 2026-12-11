@@ -151,6 +151,64 @@ class YoutubeBrowserTests(unittest.IsolatedAsyncioTestCase):
             save.assert_not_called()
             context.cookies.assert_not_awaited()
 
+    async def test_direct_login_skips_email_inbox_and_hands_off_recovery(self):
+        from scripts.login_youtube import AutomaticLoginNeedsUser, GoogleSignIn, login
+
+        page = AsyncMock(url='https://accounts.google.com/v3/signin/challenge/kpe')
+        field = MagicMock(first=MagicMock(is_visible=AsyncMock(return_value=False)))
+        page.get_by_text = MagicMock(return_value=field)
+        page.get_by_role = MagicMock(return_value=field)
+        page.locator = MagicMock(return_value=field)
+        context = AsyncMock()
+        context.new_page.return_value = page
+        session = AsyncMock()
+        session.__aenter__.return_value = context
+        with patch('scripts.login_youtube.async_playwright'), \
+                patch('scripts.login_youtube.browser_session', return_value=session), \
+                patch('scripts.login_youtube.email_inbox') as inbox:
+            with self.assertRaisesRegex(AutomaticLoginNeedsUser, 'Google 要求额外验证'):
+                await login({}, Path('unused.txt'), direct=True, automatic_only=True,
+                            credentials={'email': 'test@example.com', 'password': 'test-only'},
+                            expected_email='test@example.com')
+        inbox.assert_not_called()
+        page.locator.assert_not_called()
+
+        page.url = 'https://accounts.google.com/v3/signin/challenge/pwd'
+        password = MagicMock(first=MagicMock(is_visible=AsyncMock(return_value=True),
+                                             fill=AsyncMock()))
+        field.first.click = AsyncMock()
+        page.locator.side_effect = lambda selector: password if selector == GoogleSignIn.PASSWORD else field
+        assistant = GoogleSignIn({'email': 'test@example.com', 'password': 'test-only'}, MagicMock(), direct=True)
+        await assistant.advance(page)
+        password.first.fill.assert_awaited_once_with('test-only', timeout=3000)
+
+    async def test_direct_login_confirms_only_matching_workspace_notice_once(self):
+        from scripts.login_youtube import GoogleSignIn
+
+        path = '/v3/signin/speedbump/workspacetermsofservice'
+        for origin, mode, display, button_label, password_sent, expected in (
+                ('accounts.google.com', True, 'fixture@example.com.', 'I understand', True, 1),
+                ('accounts.google.com', True, 'other@example.com', 'I understand', True, 0),
+                ('accounts.google.com', True, 'fixture@example.com.evil', 'I understand', True, 0),
+                ('accounts.google.com', True, 'fixture@example.com', 'Accept', True, 0),
+                ('accounts.google.com', True, 'fixture@example.com', 'I understand', False, 0),
+                ('accounts.google.com', False, 'fixture@example.com', 'I understand', True, 0),
+                ('accounts.google.com.example', True, 'fixture@example.com', 'I understand', True, 0)):
+            with self.subTest(origin=origin, direct=mode, display=display, label=button_label):
+                notice_button = MagicMock(click=AsyncMock(), is_enabled=AsyncMock(return_value=True))
+                page = MagicMock(url='https://' + origin + path + '?flow=fixture')
+                page.get_by_text.side_effect = lambda pattern: MagicMock(first=MagicMock(
+                    is_visible=AsyncMock(return_value=bool(pattern.search('Account: ' + display)))))
+                page.get_by_role.side_effect = lambda role, name: MagicMock(first=notice_button)
+                notice_button.is_visible = AsyncMock(side_effect=lambda: bool(
+                    page.get_by_role.call_args.kwargs['name'].fullmatch(button_label)))
+                page.locator.return_value.first.is_visible = AsyncMock(return_value=False)
+                assistant = GoogleSignIn({'email': 'fixture@example.com', 'password': 'test-only'}, MagicMock(), direct=mode)
+                assistant.password_sent = password_sent
+                await assistant.advance(page)
+                await assistant.advance(page)
+                self.assertEqual(notice_button.click.await_count, expected)
+
     async def test_account_label_comes_only_from_active_account_header(self):
         from scripts.login_youtube import current_account_name
         from playwright.async_api import TimeoutError as BrowserTimeoutError

@@ -47,7 +47,7 @@ const filter = reactive({
   admin = ref(false),
   capabilities = ref<{ encryption_ready: boolean; message: string }>();
 const checked = ref<Account[]>([]),
-  bulk = ref<'login' | 'bind' | 'check' | null>(null),
+  bulk = ref<'login' | 'bind' | 'check' | 'delete' | null>(null),
   resumeBatch = ref(false),
   batch = ref<AccountBatchSummary>(),
   checkBatch = ref<AccountBatchSummary>(),
@@ -187,7 +187,7 @@ function togglePage() {
     );
   else for (const row of currentRows.value) if (!checkedIds.value.has(row.id)) toggle(row);
 }
-function openBatch(mode: 'login' | 'bind' | 'check', resume = false) {
+function openBatch(mode: 'login' | 'bind' | 'check' | 'delete', resume = false) {
   batchItems.value = resume ? [] : [...checked.value];
   resumeBatch.value = resume;
   bulk.value = mode;
@@ -206,9 +206,9 @@ async function refreshBatch(signal?: AbortSignal) {
     checkBatch.value = checking;
   }
 }
-async function batchChanged() {
+async function batchChanged(deleted?: string[]) {
   const processed = new Set(
-    (bulk.value ? batchItems.value : participationItems.value).map((row) => row.id),
+    deleted ?? (bulk.value ? batchItems.value : participationItems.value).map((row) => row.id),
   );
   checked.value = checked.value.filter((row) => !processed.has(row.id));
   await Promise.all([refresh(), refreshBatch()]);
@@ -429,6 +429,9 @@ usePolling(
             </button>
             <button :disabled="pending" @click="openParticipation('join')">加入下载</button>
             <button :disabled="pending" @click="openParticipation('remove')">移出下载</button>
+            <button class="danger" :disabled="pending" @click="openBatch('delete')">
+              批量删除
+            </button>
             <button
               class="primary"
               :disabled="!capabilities?.encryption_ready || batch?.active || pending"

@@ -93,6 +93,16 @@ class AccountBrowserLoginTests(unittest.TestCase):
         self.assertEqual(self.detail(identity)['instance_id'],self.scope)
         self.assertEqual(self.finish(identity)['state'],'succeeded')
 
+    def test_direct_login_uses_saved_credentials_and_saves_the_result(self):
+        identity = self.add(instance_id=self.scope)
+        result = self.start(identity, automatic='direct')
+        self.assertEqual(result.status_code, 202, result.json)
+        self.assertTrue(self.fixture.ready.wait(5))
+        self.assertIs(self.fixture.options['direct'], True)
+        self.assertIn('password', self.fixture.options['credentials'])
+        self.assertEqual(self.finish(identity)['state'], 'succeeded')
+        self.assertEqual(self.detail(identity)['cookie_count'], 1)
+
     def test_wrong_email_never_saves_cookie_or_association(self):
         identity=self.add(instance_id=self.scope)
         self.fixture.account_name='wrong@example.com'

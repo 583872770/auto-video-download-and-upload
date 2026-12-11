@@ -9,10 +9,12 @@ from webapp.database import youtube_accounts
 
 def prepare(store, base, config, identity, data, actor):
     lib = AccountLibrary(store, base, config)
-    automatic = data.get('automatic', False)
+    mode = data.get('automatic', False)
+    direct = mode == 'direct'
+    automatic = mode is True or direct
     automatic_only = data.get('automatic_only', False)
     batch_id = data.get('batch_id', '')
-    if (type(automatic) is not bool or type(automatic_only) is not bool
+    if ((type(mode) is not bool and not direct) or type(automatic_only) is not bool
             or (automatic_only and not automatic) or type(data.get('version')) is not int
             or not isinstance(batch_id, str) or len(batch_id) > 64):
         raise ValueError('请重新读取账号，并选择登录方式。')
@@ -34,10 +36,11 @@ def prepare(store, base, config, identity, data, actor):
             db.execute(youtube_accounts.update().where(youtube_accounts.c.id == identity).values(
                 instance_id=target, version=row['version'], updated_at=time.time()))
             lib.record(db, identity, actor, 'bind_for_login')
-        lib.record(db, identity, actor, 'browser_login_auto' if automatic else 'browser_login_manual')
+        action = 'browser_login_direct' if direct else 'browser_login_auto' if automatic else 'browser_login_manual'
+        lib.record(db, identity, actor, action)
         return {'account_id': identity, 'email': row['email'], 'version': row['version'],
                 'instance_id': target, 'actor': actor, 'automatic': automatic,
-                'automatic_only': automatic_only, 'batch_id': batch_id}, credentials
+                'automatic_only': automatic_only, 'direct': direct, 'batch_id': batch_id}, credentials
 
 
 def install(store, base, config, data, account, account_name):

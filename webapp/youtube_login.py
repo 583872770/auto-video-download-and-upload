@@ -142,6 +142,8 @@ class YouTubeLogin:
                     options.update(credentials=credentials, expected_email=state['account']['email'])
                     if state['account'].get('automatic_only'):
                         options['automatic_only'] = True
+                    if state['account'].get('direct'):
+                        options['direct'] = True
                 disabled = False
                 try:
                     result = asyncio.run(login(config, output, on_status=report, cancelled=Cancellation(), **options))
