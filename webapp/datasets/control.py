@@ -77,6 +77,11 @@ def control(db, store, job, instance, action):
     retry = action == 'retry' and state in ('failed', 'transferring') and job['failed']
     if not retry and (action != 'start' or state not in (*DATASET_ACTIVE_STATES, 'draft', 'scan_failed')):
         raise Conflict('当前任务状态无法执行该操作。')
+    if job['source_type'] == 'nemo' and job['total']:
+        from webapp.datasets.nemo import LEGACY_LAYOUT_ERROR
+        from webapp.datasets.transfer import is_legacy_layout
+        if is_legacy_layout(db, job):
+            raise Conflict(LEGACY_LAYOUT_ERROR)
     node = None
     if store.fleet:
         node = db.execute(select(instances).where(instances.c.id == instance,

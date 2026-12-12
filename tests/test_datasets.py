@@ -1,8 +1,11 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import hashlib
+import json
 import os
 from threading import Event
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 import unittest
 from unittest.mock import Mock, patch
 
@@ -29,8 +32,10 @@ TOS = dict(storage_mode='tos', tos_region='cn-beijing', tos_bucket='customer-buc
 class DatasetPageTests(unittest.TestCase):
     setUp = test_scale.ScaleTests.setUp
 
-    def test_nemo_portal_mode_uses_portal_scanner_after_start(self):
-        data = dict(source_type='nemo', nemo_source_type='portal', customer='Fixture', name='NeMO', storage=dict(
+    def test_nemo_directory_unavailable_uses_portal_scanner_after_start(self):
+        from webapp.datasets.nemo import NemoError
+
+        data = dict(source_type='nemo', customer='Fixture', name='NeMO', storage=dict(
             storage_mode='ks3', ks3_endpoint='ks3-cn-beijing.ksyuncs.com', ks3_region='BEIJING',
             ks3_bucket='fixture-bucket', ks3_access_key_id='fixture-key', ks3_access_key_secret='fixture-secret'))
         endpoint = '/api/jobs/datasets'
@@ -47,10 +52,219 @@ class DatasetPageTests(unittest.TestCase):
             started = self.client.post(f'{endpoint}/{identity}/control', headers=self.headers, json={'action': 'start'})
             self.assertEqual(started.status_code, 200, started.json)
             with patch('webapp.datasets.nemo.portal_page', return_value=([], None)) as portal, \
-                 patch('webapp.datasets.nemo.directory_page') as directory:
+                 patch('webapp.datasets.nemo.directory_page', side_effect=NemoError('offline')) as directory:
                 run_one(self.store, lambda: ({}, self.root), claim(self.store, identity))
             portal.assert_called_once()
-            directory.assert_not_called()
+            directory.assert_called_once()
+            self.assertEqual(self.client.get(f'/api/jobs/{identity}').json['state'], 'finalizing')
+
+    def test_nemo_local_and_test_processing_verify_and_register_files(self):
+        from webapp.datasets import nemo
+        from webapp.datasets.cleanup import clear_local_partials
+
+        endpoint = '/api/jobs/datasets'
+        runtime = {'disk_min_free_gb': 0, 'disk_resume_free_gb': 0, 'min_free_gb': 0}
+        configuration = lambda: (runtime, self.root)
+        expected = b'data'
+        digest = hashlib.md5(expected, usedforsecurity=False).hexdigest()
+        target = self.root / 'nemo-output'
+        with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
+            for mode, payload in [('local', expected), ('test', expected), ('test', b'bad!'), ('test', b'extra')]:
+                with self.subTest(mode=mode, payload=payload):
+                    storage = dict(storage_mode=mode, path=str(target), dir='customer')
+                    data = dict(source_type='nemo', customer='测试客户',
+                                name='组学数据处理', storage=storage)
+                    created = self.client.post(endpoint, json=data, headers=self.headers)
+                    self.assertEqual(created.status_code, 201, created.json)
+                    identity = created.json['id']
+                    control = f'{endpoint}/{identity}/control'
+                    configured = self.client.post(control, json={**data, 'action': 'configure'}, headers=self.headers)
+                    self.assertEqual(configured.status_code, 200, configured.json)
+                    started = self.client.post(control, json={'action': 'start'}, headers=self.headers)
+                    self.assertEqual(started.status_code, 200, started.json)
+
+                    job = dict(id=identity, source_type='nemo')
+                    filename = f'.frameflow-{identity}-abcdefgh.partial'
+                    item = nemo._item(job, dict(size=len(expected), md5=digest, last_modified='2021-03-19 09:42'),
+                                      nemo.DIRECTORY + 'collection/subfolder/' + filename)
+                    source = Mock(status_code=200)
+                    source.iter_content.return_value = [payload]
+                    with (patch('webapp.datasets.nemo.directory_page', return_value=([item], None)),
+                          patch('webapp.datasets.nemo.requests.get', return_value=nullcontext(source)) as request,
+                          patch('webapp.ks3_storage.open_ks3') as ks3):
+                        run_one(self.store, configuration, claim(self.store, identity))
+                        run_one(self.store, configuration, claim(self.store, identity))
+                        if mode == 'local':
+                            self.assertEqual(self.client.get(f'/api/jobs/{identity}').json['state'], 'finalizing')
+                            run_one(self.store, configuration, claim(self.store, identity, local_manifest=True))
+                        self.assertEqual(request.call_count, 1)
+                        ks3.assert_not_called()
+
+                    saved = self.client.get(f'/api/jobs/{identity}').json
+                    with self.store.connect() as db:
+                        row = db.execute(select(dataset_objects).where(dataset_objects.c.job_id == identity)).mappings().one()
+                        receipts = db.execute(select(dataset_delivery_receipts.c.size).where(
+                            dataset_delivery_receipts.c.object_seq == row['seq'])).scalars().all()
+                    if payload == expected:
+                        self.assertEqual((saved['state'], saved['completed_bytes'], receipts), ('complete', 4, [4]))
+                    else:
+                        self.assertEqual((saved['state'], saved['completed_bytes'], receipts), ('failed', 0, []))
+                        self.assertIn('MD5' if len(payload) == len(expected) else '大小超出清单', row['error'])
+                    self.assertFalse(any((self.store.directory / 'test-downloads').glob('*/payload')))
+                    delivery = target / 'customer' / 'nemoarchive' / 'data.nemoarchive.org'
+                    output = delivery / 'collection' / 'subfolder' / filename
+                    if mode == 'local':
+                        self.assertEqual(output.read_bytes(), expected)
+                        manifest = delivery / 'metadatas.jsonl'
+                        record = json.loads(manifest.read_text(encoding='utf-8'))
+                        self.assertEqual(record, dict(_timestamp=record['_timestamp'], filename=filename,
+                            last_modified='2021-03-19 09:42', size_byte='4',
+                            web_file_path=nemo.DIRECTORY + item['path'], os_file_path=str(output), status='成功'))
+                        partial = output.with_name(f'.frameflow-{identity}-ijklmnop.partial')
+                        partial.write_bytes(b'incomplete')
+                        clear_local_partials(self.store, job, storage, self.root)
+                        self.assertFalse(partial.exists())
+                        self.assertEqual(output.read_bytes(), expected)
+                    else:
+                        self.assertFalse((delivery / 'collection' / 'subfolder' / filename).exists())
+
+    def test_nemo_ks3_uses_fixed_prefix_and_deduplicates_directory_and_portal(self):
+        from webapp.datasets import nemo
+
+        data = dict(source_type='nemo', customer='Fixture', name='NeMO', storage=dict(
+            storage_mode='ks3', ks3_endpoint='ks3-cn-beijing.ksyuncs.com', ks3_region='BEIJING',
+            ks3_bucket='fixture-bucket', ks3_prefix='ignored', ks3_access_key_id='fixture-key',
+            ks3_access_key_secret='fixture-secret'))
+        runtime = {'disk_min_free_gb': 0, 'disk_resume_free_gb': 0, 'min_free_gb': 0}
+        configuration = lambda: (runtime, self.root)
+        filename = 'file name.txt'
+        relative = 'biccn/project/source/' + filename
+        url = nemo.DIRECTORY + relative.replace(' ', '%20')
+        expected = b'data'
+        md5 = hashlib.md5(expected, usedforsecurity=False).hexdigest()
+        uploaded = {}
+        manifest = 'nemoarchive/data.nemoarchive.org/metadatas.jsonl'
+        manifest_attempts = []
+
+        def write(client, bucket, key, path, size, guard, metadata, content_type, *, track=None):
+            self.assertEqual(bucket, 'fixture-bucket')
+            if key == manifest:
+                manifest_attempts.append(key)
+                if len(manifest_attempts) == 1:
+                    raise OSError('temporary upload failure')
+            uploaded[key] = (path.read_bytes(), metadata)
+
+        def head(client, bucket, key):
+            if key in uploaded:
+                payload, metadata = uploaded[key]
+                return dict(ContentLength=len(payload), Metadata=metadata)
+
+        with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
+            created = self.client.post('/api/jobs/datasets', json=data, headers=self.headers)
+            self.assertEqual(created.status_code, 201, created.json)
+            identity = created.json['id']
+            started = self.client.post(f'/api/jobs/datasets/{identity}/control', json={'action': 'start'},
+                                       headers=self.headers)
+            self.assertEqual(started.status_code, 200, started.json)
+            job = dict(id=identity)
+            directory_item = nemo._item(job, dict(size=4, last_modified='2021-03-19 09:42'), url)
+            portal = dict(size=4, md5=md5, gs_path='gs://nemo-public/biccn_unbundled/project/source/' + filename)
+            portal_item = nemo._item(job, portal, nemo._source_url(portal))
+            missing = nemo._item(job, dict(size=4, md5=md5), nemo.DIRECTORY + 'biccn/missing.txt')
+            ok_response = Mock(status_code=200)
+            ok_response.iter_content.return_value = [expected]
+            bad_response = Mock(status_code=200)
+            bad_response.iter_content.return_value = [b'bad!']
+            with (patch('webapp.datasets.nemo.directory_page', side_effect=[
+                      ([directory_item], '{"queue":["next"]}'), nemo.NemoError('offline')]),
+                  patch('webapp.datasets.nemo.portal_page', return_value=([portal_item, portal_item, missing], None)),
+                  patch('webapp.datasets.nemo.requests.get', side_effect=[nullcontext(ok_response), nullcontext(bad_response),
+                                                                        nullcontext(ok_response)]) as get,
+                  patch('webapp.ks3_storage.open_ks3', return_value=Mock()) as open_client,
+                  patch('webapp.ks3_storage.head', side_effect=head),
+                  patch('webapp.ks3_storage.write_file', side_effect=write)):
+                for _ in range(5):
+                    run_one(self.store, configuration, claim(self.store, identity))
+                self.assertEqual(self.client.get(f'/api/jobs/{identity}').json['state'], 'finalizing')
+                with self.store.connect() as db:
+                    db.execute(dataset_jobs.update().where(dataset_jobs.c.id == identity).values(scan_until=0))
+                run_one(self.store, configuration, claim(self.store, identity))
+                self.assertEqual(get.call_count, 2)
+                self.assertEqual(manifest_attempts, [manifest, manifest])
+                saved = self.client.get(f'/api/jobs/{identity}').json
+                self.assertEqual((saved['state'], saved['total'], saved['completed'], saved['failed']), ('failed', 2, 1, 1))
+                records = [json.loads(line) for line in uploaded[manifest][0].splitlines()]
+                self.assertEqual([record['status'] for record in records], ['成功', '失败'])
+                retry = self.client.post(f'/api/jobs/datasets/{identity}/control', json={'action': 'retry'}, headers=self.headers)
+                self.assertEqual(retry.status_code, 200, retry.json)
+                run_one(self.store, configuration, claim(self.store, identity))
+                run_one(self.store, configuration, claim(self.store, identity))
+                self.assertEqual(self.client.get(f'/api/jobs/{identity}').json['state'], 'complete')
+                self.assertTrue(open_client.call_args.kwargs['overwrite'])
+                self.assertEqual(get.call_count, 3)
+        key = 'nemoarchive/data.nemoarchive.org/' + relative
+        self.assertEqual(set(uploaded), {key, 'nemoarchive/data.nemoarchive.org/biccn/missing.txt', manifest})
+        self.assertEqual(uploaded[key][0], expected)
+        records = [json.loads(line) for line in uploaded[manifest][0].splitlines()]
+        self.assertEqual([record['status'] for record in records], ['成功', '成功'])
+        self.assertEqual(records[0]['os_file_path'], 'ks3://fixture-bucket/' + key)
+        self.assertEqual(records[0]['web_file_path'], url)
+
+    def test_nemo_directory_preserves_paths_and_checks_rounded_sizes(self):
+        from webapp.datasets import nemo
+
+        base = nemo.DIRECTORY + 'collection/project/'
+        listing = SimpleNamespace(text='''<table>
+          <tr><td><a href="../">Parent Directory</a></td></tr>
+          <tr><td><a href="child/">child/</a></td></tr>
+          <tr><td><a href="file%20name.txt">file name.txt</a></td>
+          <td align="right">2021-03-19 09:42</td><td align="right">1.2K</td></tr>
+        </table>''')
+        head = Mock(headers={'Content-Length': '1229'})
+        with (patch('webapp.datasets.nemo._request', return_value=listing),
+              patch('webapp.datasets.nemo.requests.head', return_value=nullcontext(head)) as request):
+            entries, cursor = nemo.directory_page(dict(id='fixture', cursor=json.dumps({'queue': [base]})))
+        self.assertEqual(json.loads(cursor), {'queue': [base + 'child/']})
+        self.assertEqual([(row['path'], row['size']) for row in entries], [('collection/project/file name.txt', 1229)])
+        self.assertEqual(json.loads(entries[0]['source_meta'])['last_modified'], '2021-03-19 09:42')
+        request.assert_called_once()
+
+    def test_nemo_portal_scan_uses_id_cursor_and_counts_unmapped_paths(self):
+        from webapp.datasets import nemo
+
+        job = {'id': 'fixture'}
+        known = {'file.file_id': 'nemo:alc-a', 'file.size': 5,
+                 'file.gs': 'gs://nemo-public/biccn_unbundled/grant/sample.txt'}
+        missing = {'file.file_id': 'nemo:alc-b', 'file.size': 5}
+        first = Mock()
+        first.json.return_value = {'data': {'hits': [known, missing], 'pagination': {'total': 3}}}
+        second = Mock()
+        second.json.return_value = {'data': {'hits': [], 'pagination': {'total': 0}}}
+        with patch('webapp.datasets.nemo._request', side_effect=[first, second]) as request:
+            entries, cursor = nemo.portal_page(job)
+            self.assertEqual([entry['path'] for entry in entries], ['biccn/grant/sample.txt'])
+            self.assertEqual(json.loads(cursor)['unmapped'], 1)
+            self.assertFalse(json.loads(cursor)['done'])
+            entries, cursor = nemo.portal_page({**job, 'cursor': cursor})
+            self.assertEqual(entries, [])
+            self.assertTrue(json.loads(cursor)['done'])
+            filters = parse_qs(urlsplit(request.call_args.args[0]).query)['filters'][0]
+            self.assertEqual(json.loads(filters)['content']['value'], 'nemo:alc-b')
+
+    def test_nemo_portal_candidate_must_confirm_original_path(self):
+        from webapp.datasets import nemo
+
+        meta = dict(size=4, gs_path='gs://nemo-public/biccn_unbundled/project/source.txt')
+        item = nemo._item({'id': 'fixture'}, meta, nemo._source_url(meta))
+        head = Mock(status_code=404)
+        with patch('webapp.datasets.nemo.requests.head', return_value=nullcontext(head)):
+            with self.assertRaisesRegex(nemo.NemoError, '没有可确认的方案二原始路径'):
+                nemo.confirm_portal_path(item, Mock())
+        head = Mock(status_code=200, headers={'Content-Length': '4', 'Last-Modified': 'Fri, 19 Mar 2021 09:42:00 GMT'})
+        with patch('webapp.datasets.nemo.requests.head', return_value=nullcontext(head)):
+            nemo.confirm_portal_path(item, Mock())
+        self.assertFalse(json.loads(item['source_meta'])['portal_candidate'])
+        self.assertEqual(json.loads(item['source_meta'])['last_modified'], '2021-03-19 09:42')
 
     def test_delete_draft_only_removes_the_confirmed_task(self):
         data = dict(source='nvidia/fixture', customer='Fixture', name='Same name', storage={'storage_mode': 'test'})
@@ -434,6 +648,39 @@ class DatasetPageTests(unittest.TestCase):
 class DatasetFleetTests(unittest.TestCase):
     setUp = test_fleet.FleetTests.setUp
     setup_fleet = test_fleet.FleetTests.setup_fleet
+
+    def test_nemo_local_manifests_report_files_from_each_instance(self):
+        from webapp.datasets import nemo
+        from webapp.datasets.transfer import local_manifest_job
+
+        endpoint = '/api/jobs/datasets'
+        runtime = {'disk_min_free_gb': 0, 'disk_resume_free_gb': 0, 'min_free_gb': 0}
+        with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
+            created = self.client.post(endpoint, json=dict(source_type='nemo', customer='Fixture', name='Local',
+                storage=dict(storage_mode='local', path='results')), headers=self.headers)
+            self.assertEqual(created.status_code, 201, created.json)
+            identity = created.json['id']
+            for instance in ('alpha', 'beta'):
+                started = self.client.post(f'{endpoint}/{identity}/control', json={'action': 'start'},
+                    headers={**self.headers, 'X-Instance-ID': instance})
+                self.assertEqual(started.status_code, 200, started.json)
+            scan, _, owner = claim(self.a, identity)
+            items = [nemo._item(scan, {'size': 4}, nemo.DIRECTORY + 'collection/' + instance + '.txt')
+                     for instance in ('alpha', 'beta')]
+            save_page(self.a, scan, owner, items, None)
+            response = Mock(status_code=200)
+            response.iter_content.return_value = [b'data']
+            with patch('webapp.datasets.nemo.requests.get', side_effect=lambda *args, **kwargs: nullcontext(response)):
+                for instance, store in [('alpha', self.a), ('beta', self.b)]:
+                    run_one(store, lambda: (runtime, self.root / instance), claim(store, identity))
+            for instance, store, state in [('alpha', self.a, 'finalizing'), ('beta', self.b, 'complete')]:
+                self.assertEqual(local_manifest_job(store, instance), identity)
+                run_one(store, lambda: (runtime, self.root / instance), claim(store, identity, local_manifest=True))
+                directory = self.root / instance / 'results' / 'nemoarchive' / 'data.nemoarchive.org'
+                result = json.loads((directory / 'metadatas.jsonl').read_text(encoding='utf-8'))
+                self.assertEqual(result['filename'], instance + '.txt')
+                self.assertEqual((directory / 'collection' / result['filename']).read_bytes(), b'data')
+                self.assertEqual(self.client.get(f'/api/jobs/{identity}').json['state'], state)
 
     def test_delete_waits_for_all_instances_and_preserves_delivery_receipts(self):
         from webapp.datasets.metrics import session_key

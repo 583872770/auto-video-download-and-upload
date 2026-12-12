@@ -12,7 +12,6 @@ const sourceEditable = !props.job || props.job.state === 'draft';
 const form = reactive({
   customer: props.job?.customer || '',
   name: props.job?.name || '',
-  nemo_source_type: props.job?.source || 'portal',
   storage: { ...defaultStorage(), storage_mode: 'ks3', ...props.job?.storage },
 });
 const baseline = ref(JSON.stringify(form));
@@ -53,21 +52,13 @@ async function save() {
           >任务名称 *<input v-model="form.name" required maxlength="100"
         /></label>
       </div>
-      <label class="field"
-        >数据来源<select v-model="form.nemo_source_type" :disabled="!sourceEditable">
-          <option value="portal">NeMO Portal（优先）</option>
-          <option value="directory">data.nemoarchive.org（备用）</option>
-        </select></label
-      >
+      <p class="muted">优先读取 data.nemoarchive.org，访问失败时切换到 NeMO Portal。</p>
       <TaskStorageEditor
         v-model="form.storage"
         dataset
         source-type="nemo"
         :destination-locked="!sourceEditable"
       />
-      <p class="muted">
-        组学数据任务固定交付到金山云 KS3，并按项目、模态、file_id 和文件名组织对象。
-      </p>
       <p v-if="error" role="alert" class="form-error">{{ error }}</p>
       <button class="primary" type="submit">
         {{ busy ? '处理中…' : props.job ? '保存任务设置' : '创建任务' }}

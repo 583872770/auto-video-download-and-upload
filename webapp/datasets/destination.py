@@ -1,13 +1,13 @@
 """数据集目的地与任务配置之间的转换，以及本地和 OSS 发布。"""
 from contextlib import closing
 import errno
+import hashlib
 import json
 import os
 import shutil
 import tempfile
 from functools import partial
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from urllib.parse import urlsplit
 
 from webapp import task_storage
 from webapp.datasets.cleanup import track_upload, workspace_task
@@ -23,8 +23,16 @@ def storage_settings(job, secret):
             'tos_security_token': secret.get('security_token', '')}
 
 
-def publish_local(store, settings, job, item, storage, token, guard, received=None):
+def local_root(job, storage, base):
     from Utils.config import video_directory
+    from webapp.datasets.nemo import DELIVERY_DIRECTORY
+
+    root = video_directory(storage, base).resolve()
+    return root / DELIVERY_DIRECTORY if job['source_type'] == 'nemo' else root / 'huggingface' / job['id']
+
+
+def publish_local(store, settings, job, item, storage, token, guard, received=None):
+    from webapp.datasets import nemo
     from webapp.disk_budget import DiskBudget, DiskPressure
 
     raw = item['path']
@@ -35,14 +43,16 @@ def publish_local(store, settings, job, item, storage, token, guard, received=No
                                       or part.endswith(('.', ' ')) for part in parts)):
         raise TransferError('源对象路径无法安全保存在当前实例的文件系统。', retry=False)
     runtime, base = settings()
-    root = video_directory(storage, base).resolve() / 'huggingface' / job['id']
+    root = local_root(job, storage, base)
     target = root.joinpath(*parts)
     if target.resolve() != target:
         raise TransferError('本地目标路径包含符号链接，请检查任务目录。', retry=False)
     target.parent.mkdir(parents=True, exist_ok=True)
 
+    is_nemo = job['source_type'] == 'nemo'
+    md5 = item['content_hash'] if is_nemo else ''
     if target.exists():
-        validate_local(target, item)
+        validate_local(target, item, guard, md5)
         return
     # 使用实例共享的临时额度，同盘发布不复制内容。跨盘时在目标磁盘上完成副本后再发布。
     with DiskBudget(store.directory, runtime).lease(
@@ -50,20 +60,26 @@ def publish_local(store, settings, job, item, storage, token, guard, received=No
         lease.check_media_space(target.parent)
         guard()
         temporary = lease.path / 'payload'
-        download(job, item, token, temporary, received=received)
+        source_url = None
+        if is_nemo:
+            source_url = nemo.download(item, temporary, guard, received)
+        else:
+            download(job, item, token, temporary, received=received)
         guard()
         try:
             os.link(temporary, target)
         except FileExistsError:
             # 旧执行者可能在失去租约前已经发布此清单对象。
-            pass
+            validate_local(target, item, guard, md5)
+            return source_url
         except OSError as error:
             if error.errno != errno.EXDEV and getattr(error, 'winerror', None) != 17:
                 raise
             retained = max(int(lease.budget.config.get('min_free_gb', 2)) * 2**30, lease.budget.watermarks[0])
             if shutil.disk_usage(target.parent).free < retained + item['size']:
                 raise DiskPressure('本地目标磁盘空间不足，无法复制文件。') from None
-            with tempfile.NamedTemporaryFile(dir=target.parent, prefix='.frameflow-', suffix='.partial', delete=False) as output:
+            prefix = f".frameflow-{job['id']}-" if is_nemo else '.frameflow-'
+            with tempfile.NamedTemporaryFile(dir=target.parent, prefix=prefix, suffix='.partial', delete=False) as output:
                 staged = Path(output.name)
             try:
                 shutil.copyfile(temporary, staged)
@@ -71,15 +87,25 @@ def publish_local(store, settings, job, item, storage, token, guard, received=No
                 try:
                     os.link(staged, target)
                 except FileExistsError:
-                    pass
+                    validate_local(target, item, guard, md5)
+                    return source_url
             finally:
                 staged.unlink(missing_ok=True)
         validate_local(target, item)
+        return source_url
 
 
-def validate_local(target, item):
+def validate_local(target, item, guard=None, md5=''):
     if target.is_symlink() or not target.is_file() or target.stat().st_size != item['size']:
         raise TransferError('本地目标已有同名文件，大小与清单不一致。', retry=False)
+    if md5:
+        digest = hashlib.md5(usedforsecurity=False)
+        with target.open('rb') as payload:
+            while chunk := payload.read(MIB):
+                guard()
+                digest.update(chunk)
+        if digest.hexdigest() != md5:
+            raise TransferError('本地目标已有同名文件，MD5 与清单不一致。', retry=False)
 
 
 def oss_existing(bucket, key, item):
@@ -219,25 +245,29 @@ def publish_to_ks3(store, settings, job, item, storage, token, guard, received):
         ks3_storage.checked_publish(client, bucket, key, size, metadata, write)
 
 
-def publish_nemo(store, settings, job, item, storage, guard, received):
-    """Stage one Nemo object, verify its MD5, then publish to the selected store."""
+def publish_nemo_to_ks3(store, settings, job, item, storage, guard, received):
     from webapp.datasets import nemo
     from webapp.disk_budget import DiskBudget
     from webapp.ks3_storage import checked_publish, open_ks3, write_file
 
-    if storage['storage_mode'] != 'ks3':
-        raise TransferError('NeMO 任务当前必须选择金山云 KS3 保存。', retry=False)
-    with DiskBudget(store.directory, settings()[0]).lease(
-            'downloads', task=workspace_task(job['id']), reserve=max(MIB, item['size'])) as lease:
-        temporary = lease.path / 'payload'
-        nemo.download(item, temporary, guard, received)
-        source_host = urlsplit(json.loads(item['source_meta'])['source_url']).netloc or 'portal.nemoarchive.org'
-        key = '/'.join(filter(None, ('nemoarchive', source_host, item['path'])))
-        metadata = {'nemo-md5': item['content_hash'], 'frameflow-artifact': item['path_hash']}
-        with closing(open_ks3(storage)) as client:
-            checked_publish(client, storage['ks3_bucket'], key, item['size'], metadata,
-                lambda: write_file(client, storage['ks3_bucket'], key, temporary, item['size'],
-                                   guard, metadata, item.get('content_type')))
+    key = f"{nemo.DELIVERY_DIRECTORY}/{item['path']}"
+    bucket = storage['ks3_bucket']
+    source_url = None
+    metadata = {'frameflow-artifact': item['path_hash']}
+    if item['content_hash']:
+        metadata['nemo-md5'] = item['content_hash']
+    with closing(open_ks3(storage)) as client:
+        def write():
+            nonlocal source_url
+            with DiskBudget(store.directory, settings()[0]).lease(
+                    'downloads', task=workspace_task(job['id']), reserve=max(MIB, item['size'])) as lease:
+                temporary = lease.path / 'payload'
+                source_url = nemo.download(item, temporary, guard, received)
+                write_file(client, bucket, key, temporary, item['size'], guard, metadata, item.get('content_type'),
+                           track=partial(track_upload, store, job))
+
+        checked_publish(client, bucket, key, item['size'], metadata, write)
+    return source_url
 
 
 DATASET_DESTINATIONS = {

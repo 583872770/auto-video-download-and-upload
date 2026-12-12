@@ -19,8 +19,9 @@ def public(row, assigned):
     if not saved and row['storage_mode'] == 'tos':
         storage.update(tos_access_key_id_configured=True, tos_access_key_secret_configured=True)
     kind = 'nemo' if row['source_type'] == 'nemo' else 'huggingface'
+    unmapped = json.loads(row['cursor'] or '{}').get('unmapped', 0) if kind == 'nemo' else 0
     return {key: row[key] for key in keys} | dict(task_type=kind, storage=storage,
-        paused=int(row['paused'] or 'running' not in assigned))
+        unmapped_count=unmapped, paused=int(row['paused'] or 'running' not in assigned))
 
 
 display_jobs = select(jobs, func.coalesce(profiles.c.customer, '').label('customer'),

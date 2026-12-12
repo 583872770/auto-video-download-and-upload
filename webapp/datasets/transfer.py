@@ -1,3 +1,4 @@
+import json
 import logging
 import threading
 import time
@@ -10,10 +11,11 @@ from sqlalchemy import and_, or_, select
 from webapp.datasets import io, metrics, stream, nemo
 from webapp.account_secrets import AccountSecrets
 from webapp.config.schema import DEFAULTS
-from webapp.database import dataset_delivery_receipts
+from webapp.database import dataset_delivery_receipts, settings as settings_table
 from webapp.database import download_instance_tasks as assignments, dataset_jobs as jobs, dataset_objects as objects
 from webapp.disk_budget import DiskBudget, DiskPressure, file_lock, is_disk_full
 from webapp.fleet import database_time
+from webapp.source_admission import DATASET_ACTIVE_STATES
 from webapp.datasets.destination import DATASET_DESTINATIONS, storage_settings
 from webapp.datasets.cleanup import clean_next, workspace_task
 from webapp.task_storage import CLOUD_MODES
@@ -62,17 +64,29 @@ def current_instance(db, store):
     return store.fleet.id
 
 
-def claim(store, job_id):
+def claim(store, job_id, *, local_manifest=False):
     with transaction(store) as db:
         # 所有对象结算与认领都先锁任务行。分页、下载和上传均在事务外执行。
         job = db.execute(select(jobs).where(jobs.c.id == job_id).with_for_update()).mappings().first()
         instance = current_instance(db, store)
         assigned = db.execute(select(assignments.c.dataset_state).where(assignments.c.task_type.in_(['huggingface', 'nemo']),
             assignments.c.job_id == job_id, assignments.c.instance_id == instance)).scalar()
-        if not job or job['paused'] or assigned != 'running':
+        if not job or job['paused']:
             return None
         stamp = clock(db, store)
         owner = uuid.uuid4().hex
+        if job['state'] == 'finalizing':
+            local = job['storage_mode'] == 'local'
+            slot = instance if local else '*'
+            pending = json.loads(job['cursor'])['pending']
+            if (assigned not in ('running', 'paused') or local_manifest and not local
+                    or slot not in pending or job['scan_until'] > stamp):
+                return None
+            db.execute(jobs.update().where(jobs.c.id == job_id)
+                       .values(scan_owner=owner, scan_instance_id=instance, scan_until=stamp + LEASE))
+            return {**job, 'manifest_instance': slot}, None, owner
+        if assigned != 'running' or local_manifest:
+            return None
         if job['state'] == 'scanning' and job['scan_until'] <= stamp:
             db.execute(jobs.update().where(jobs.c.id == job_id)
                        .values(scan_owner=owner, scan_instance_id=instance, scan_until=stamp + LEASE))
@@ -153,28 +167,95 @@ def checked_job(db, store, job, item, owner):
 def save_page(store, job, owner, entries, cursor):
     with transaction(store) as db:
         saved = checked_job(db, store, job, None, owner)
+        if saved['source_type'] == 'nemo' and saved['total'] and is_legacy_layout(db, saved):
+            raise nemo.NemoError(nemo.LEGACY_LAYOUT_ERROR, retry=False)
         # 对象和分页游标在同一个事务提交。重启后从上次成功提交的页继续。
-        keys = [entry['path_hash'] for entry in entries]
-        existing = set(db.execute(select(objects.c.path_hash).where(objects.c.job_id == job['id'],
-            objects.c.path_hash.in_(keys))).scalars()) if keys else set()
-        fresh = [entry for entry in entries if entry['path_hash'] not in existing]
+        fresh = {}
+        for start in range(0, len(entries), 1000):
+            page = entries[start:start + 1000]
+            keys = [entry['path_hash'] for entry in page]
+            existing = {item['path_hash']: item for item in db.execute(select(
+                objects.c.path_hash, objects.c.path, objects.c.size, objects.c.content_hash, objects.c.source_meta
+            ).where(objects.c.job_id == job['id'], objects.c.path_hash.in_(keys))).mappings()}
+            for entry in page:
+                key = entry['path_hash']
+                previous = fresh.get(key) or existing.get(key)
+                if previous is None:
+                    fresh[key] = entry
+                elif job['source_type'] == 'nemo':
+                    merged = nemo.merge_sources(previous, entry)
+                    if key in fresh:
+                        fresh[key] = {**previous, **merged}
+                    else:
+                        db.execute(objects.update().where(objects.c.job_id == job['id'],
+                            objects.c.path_hash == key).values(**merged))
+                        existing[key] = {**previous, **merged}
         if fresh:
-            db.execute(objects.insert(), fresh)
+            db.execute(objects.insert(), list(fresh.values()))
         total = saved['total'] + len(fresh)
-        state = 'scanning' if cursor else 'transferring' if total else 'complete'
+        portal = json.loads(cursor) if cursor and saved['source_type'] == 'nemo' else {}
+        scan_complete = not cursor or portal.get('done')
+        state = ('transferring' if total else 'complete') if scan_complete else 'scanning'
+        if scan_complete:
+            cursor = json.dumps({'unmapped': portal['unmapped']}) if portal.get('unmapped') else None
+        if state == 'complete' and delivers_manifest(saved):
+            state, cursor = 'finalizing', manifest_slots(db, store, {**saved, 'cursor': cursor})
         db.execute(jobs.update().where(jobs.c.id == job['id']).values(
-            total=total, total_bytes=saved['total_bytes'] + sum(entry['size'] for entry in fresh),
+            total=total, total_bytes=saved['total_bytes'] + sum(entry['size'] for entry in fresh.values()),
             state=state, cursor=cursor, scan_owner=None, scan_instance_id=None, scan_until=0, error=None,
             transfer_started_at=clock(db, store) if state == 'transferring' else None))
 
 
-def settle(store, job, item, owner, error=None, *, space=False, destination_blocked=False, stopped=False):
+def delivers_manifest(job):
+    return job['source_type'] == 'nemo' and job['storage_mode'] in ('local', 'ks3')
+
+
+def is_legacy_layout(db, job):
+    return job['source_type'] == 'nemo' and nemo.legacy_layout(db.execute(select(objects.c.source_meta)
+        .where(objects.c.job_id == job['id']).order_by(objects.c.seq).limit(1)).scalar())
+
+
+def manifest_slots(db, store, job):
+    progress = json.loads(job['cursor'] or '{}')
+    if job['storage_mode'] == 'ks3':
+        return json.dumps({**progress, 'pending': ['*']})
+    prefix = metrics.session_prefix(job['id'])
+    participants = {key.removeprefix(prefix) for key in db.execute(select(settings_table.c.key).where(
+        settings_table.c.key.startswith(prefix, autoescape=True))).scalars()}
+    return json.dumps({**progress, 'pending': sorted(participants or {current_instance(db, store)})})
+
+
+def local_manifest_job(store, instance):
+    with store.connect() as db:
+        row = db.execute(select(jobs.c.id, jobs.c.cursor).join(assignments, assignments.c.job_id == jobs.c.id)
+            .where(jobs.c.state == 'finalizing', jobs.c.storage_mode == 'local', jobs.c.paused == 0,
+                jobs.c.scan_until <= clock(db, store), assignments.c.instance_id == instance,
+                assignments.c.dataset_state.in_(['running', 'paused']))).first()
+        return row.id if row and instance in json.loads(row.cursor)['pending'] else None
+
+
+def settle(store, job, item, owner, error=None, *, space=False, destination_blocked=False, stopped=False,
+           source_url=None):
     with transaction(store) as db:
         saved = checked_job(db, store, job, item, owner)
         target = jobs.update().where(jobs.c.id == job['id'])
         if item is None:
             if stopped:
                 db.execute(target.values(scan_owner=None, scan_instance_id=None, scan_until=0))
+                return
+            if saved['state'] == 'finalizing':
+                progress = json.loads(saved['cursor'])
+                pending = progress['pending']
+                if error is None:
+                    pending.remove(job['manifest_instance'])
+                stamp = clock(db, store)
+                state = 'finalizing' if pending else 'failed' if saved['failed'] else 'complete'
+                if not pending:
+                    del progress['pending']
+                db.execute(target.values(state=state, cursor=json.dumps(progress) if progress else None,
+                    scan_owner=None, scan_instance_id=None, scan_until=stamp + 45 if error else 0,
+                    paused=int(saved['paused'] or error is not None and not error.retry),
+                    finished_at=None if pending else stamp, error=str(error) if error else None))
                 return
             retry = error.retry
             db.execute(target.values(state='scanning' if retry else 'scan_failed', scan_owner=None, scan_instance_id=None,
@@ -190,11 +271,18 @@ def settle(store, job, item, owner, error=None, *, space=False, destination_bloc
         else:
             state = 'failed'
         instance = store.fleet.id if store.fleet else 'local'
-        db.execute(objects.update().where(objects.c.seq == item['seq']).values(
+        values = dict(
             state=state, owner=None, lease_until=0,
             instance_id=None if stopped else instance,
             available_at=stamp + min(300, 5 * 2 ** min(item['attempts'], 6)) if state == 'queued' and not stopped else 0,
-            attempts=item['attempts'] - int(space or destination_blocked or stopped), error=str(error) if error else None))
+            attempts=item['attempts'] - int(space or destination_blocked or stopped), error=str(error) if error else None)
+        if delivers_manifest(saved) and state in ('complete', 'failed'):
+            meta = json.loads(item['source_meta'])
+            meta['downloaded_at'] = int(stamp)
+            if source_url:
+                meta['source_url'] = source_url
+            values['source_meta'] = json.dumps(meta, ensure_ascii=False)
+        db.execute(objects.update().where(objects.c.seq == item['seq']).values(**values))
         if state == 'complete':
             # 租约已在同一事务内校验。回执跟随成功结算提交，由实际完成的实例记账。
             db.execute(dataset_delivery_receipts.insert().values(object_seq=item['seq'],
@@ -203,13 +291,17 @@ def settle(store, job, item, owner, error=None, *, space=False, destination_bloc
         completed = saved['completed'] + int(state == 'complete')
         failed = saved['failed'] + int(state == 'failed')
         parent = 'transferring'
+        cursor = saved['cursor']
         if completed + failed == saved['total']:
-            parent = 'failed' if failed else 'complete'
+            if delivers_manifest(saved):
+                parent, cursor = 'finalizing', manifest_slots(db, store, saved)
+            else:
+                parent = 'failed' if failed else 'complete'
         if destination_blocked:
             db.execute(assignments.update().where(assignments.c.job_id == job['id'],
                 assignments.c.task_type.in_(['huggingface', 'nemo']), assignments.c.dataset_state == 'running')
                 .values(dataset_state='paused'))
-        db.execute(target.values(state=parent, busy=saved['busy'] - 1,
+        db.execute(target.values(state=parent, cursor=cursor, busy=saved['busy'] - 1,
             completed=completed, failed=failed,
             completed_bytes=saved['completed_bytes'] + (item['size'] if state == 'complete' else 0),
             paused=int(destination_blocked or saved['paused']),
@@ -235,6 +327,7 @@ def run_one(store, settings, claimed, received=None, cancellation=None):
     error = None
     space = False
     destination_blocked = False
+    source_url = None
     mode = job['storage_mode']
     with heartbeat(store, job, item, owner) as check_lease:
         def guard():
@@ -253,6 +346,20 @@ def run_one(store, settings, claimed, received=None, cancellation=None):
             token = secret.get('hf_token')
             storage = storage_settings(job, secret)
             if item is None:
+                if job['state'] == 'finalizing':
+                    from webapp.datasets.manifest import publish
+                    def check_publication():
+                        guard()
+                        with transaction(store) as db:
+                            saved = checked_job(db, store, job, None, owner)
+                            assigned = db.execute(select(assignments.c.dataset_state).where(
+                                assignments.c.job_id == job['id'],
+                                assignments.c.instance_id == current_instance(db, store))).scalar()
+                            if saved['paused'] or assigned not in ('running', 'paused'):
+                                raise TransferStopped()
+                    publish(store, settings, job, storage, guard, check_publication)
+                    settle(store, job, None, owner)
+                    return
                 if mode == 'tos' and job['cursor'] is None:
                     with closing(io.tos_client(job, secret)) as client:
                         client.head_bucket(job['bucket'])
@@ -260,6 +367,11 @@ def run_one(store, settings, claimed, received=None, cancellation=None):
                 guard()
                 save_page(store, job, owner, entries, cursor)
                 return
+            if job['source_type'] == 'nemo' and nemo.legacy_layout(item['source_meta']):
+                destination_blocked = True
+                raise io.TransferError(nemo.LEGACY_LAYOUT_ERROR, retry=False)
+            if job['source_type'] == 'nemo':
+                nemo.confirm_portal_path(item, guard)
             if mode == 'test':
                 if job['source_type'] == 'nemo':
                     with DiskBudget(store.directory, settings()[0]).lease(
@@ -267,12 +379,14 @@ def run_one(store, settings, claimed, received=None, cancellation=None):
                         nemo.download(item, lease.path / 'payload', guard, on_received)
                 else:
                     verify_source(store, settings, job, item, token, guard, on_received)
-            elif job['source_type'] == 'nemo':
-                from webapp.datasets.destination import publish_nemo
-                publish_nemo(store, settings, job, item, storage, guard, on_received)
+            elif job['source_type'] == 'nemo' and mode == 'ks3':
+                from webapp.datasets.destination import publish_nemo_to_ks3
+                source_url = publish_nemo_to_ks3(store, settings, job, item, storage, guard, on_received)
             else:
                 publish = DATASET_DESTINATIONS[mode]
-                publish(store, settings, job, item, storage, token, guard, on_received)
+                result = publish(store, settings, job, item, storage, token, guard, on_received)
+                if job['source_type'] == 'nemo':
+                    source_url = result
         except TransferStopped:
             # 先退出传输和临时文件上下文，再释放租约，其他实例才可重新领取。
             settle(store, job, item, owner, stopped=True)
@@ -307,7 +421,8 @@ def run_one(store, settings, claimed, received=None, cancellation=None):
         if error is not None and cancellation is not None and cancellation.is_set():
             settle(store, job, item, owner, stopped=True)
         else:
-            settle(store, job, item, owner, error, space=space, destination_blocked=destination_blocked)
+            settle(store, job, item, owner, error, space=space, destination_blocked=destination_blocked,
+                   source_url=source_url)
 
 
 def worker_capacity(resources):
@@ -374,8 +489,16 @@ def start_worker(store, settings):
                             cancellation.set()
                         elif not pending:
                             cancellation.clear()
-                        if (selected and selected.selection_state == 'running' and not selected.paused
-                                and selected.state in ('scanning', 'transferring') and not cancellation.is_set()):
+                        if not pending and not cancellation.is_set():
+                            job_id = local_manifest_job(store, identity)
+                            work = claim(store, job_id, local_manifest=True) if job_id else None
+                            if work:
+                                with pending_lock:
+                                    future = pool.submit(run_one, store, settings, work, meter.received, cancellation)
+                                    pending[future] = job_id
+                        if (selected and (selected.selection_state == 'running' or
+                                selected.selection_state == 'paused' and selected.state == 'finalizing') and not selected.paused
+                                and selected.state in DATASET_ACTIVE_STATES and not cancellation.is_set()):
                             capacity, _ = file_capacity_limits(resource_limits(), settings()[0])
                             for _ in range(capacity - len(pending)):
                                 with pending_lock:

@@ -30,11 +30,14 @@ def session_rows(job_id):
 
 
 def finish(db, job_id):
+    from webapp.datasets.manifest import local_manifest_prefix
+
     if db.execute(select(queue.c.id).where(queue.c.job_id == job_id).limit(1).with_for_update()).first():
         return False
     db.execute(objects.delete().where(objects.c.job_id == job_id))
     db.execute(profiles.delete().where(profiles.c.job_id == job_id))
-    db.execute(settings.delete().where(session_rows(job_id)))
+    db.execute(settings.delete().where(session_rows(job_id) |
+        settings.c.key.startswith(local_manifest_prefix(job_id), autoescape=True)))
     db.execute(jobs.delete().where(jobs.c.id == job_id))
     db.execute(batches.delete().where(batches.c.id == job_id))
     return True
@@ -80,12 +83,13 @@ def workspace_task(job_id):
     return 'dataset:' + job_id
 
 
-def clear_local_partials(store, job_id, storage, base):
-    from Utils.config import video_directory
+def clear_local_partials(store, job, storage, base):
+    from webapp.datasets.destination import local_root
 
+    job_id = job['id']
     if not re.fullmatch(r'[a-f0-9]{32}', job_id):
         raise ValueError('任务编号无效，无法安全清理。')
-    root = video_directory(storage, base).resolve() / 'huggingface' / job_id
+    root = local_root(job, storage, base)
     if not root.exists():
         return
     if root.resolve() != root:
@@ -94,21 +98,22 @@ def clear_local_partials(store, job_id, storage, base):
     def walk_error(error):
         raise error
 
+    prefix = f'.frameflow-{job_id}-' if job['source_type'] == 'nemo' else '.frameflow-'
+    partial = re.compile(re.escape(prefix) + r'[a-z0-9_]{8}\.partial')
     for directory, children, files in os.walk(root, onerror=walk_error):
         parent = Path(directory)
         children[:] = [name for name in children if (parent / name).resolve() == parent / name]
         for name in files:
-            if not re.fullmatch(r'.frameflow-[a-z0-9_]{8}.partial', name):
+            if not partial.fullmatch(name):
                 continue
             path = parent / name
             if path.resolve() != path or not path.is_file():
                 continue
             relative = path.relative_to(root).as_posix()
-            # 来源桶的真实文件也可能叫 .frameflow-*.partial。只移除未列入清单的暂存文件。
-            fingerprint = hashlib.sha256(relative.encode()).hexdigest()
+            # 来源站的真实文件也可能与暂存文件同名。
+            match = objects.c.path_hash == hashlib.sha256(relative.encode()).hexdigest()
             with store.connect() as db:
-                listed = db.execute(select(objects.c.path).where(objects.c.job_id == job_id,
-                    objects.c.path_hash == fingerprint)).scalar()
+                listed = db.execute(select(objects.c.path).where(objects.c.job_id == job_id, match).limit(1)).scalar()
             if listed != relative:
                 path.unlink(missing_ok=True)
 
@@ -167,7 +172,7 @@ def clean_next(store, configuration, busy_jobs=lambda: ()):
             if job['storage_mode'] == 'local':
                 with store.connect() as db:
                     storage = db.execute(select(profiles.c.storage).where(profiles.c.job_id == job['id'])).scalar_one()
-                clear_local_partials(store, job['id'], json.loads(storage), base)
+                clear_local_partials(store, job, json.loads(storage), base)
     except Exception as error:
         # 外部系统异常时保留清理记录和必要凭据。日志只记录错误类型。
         LOGGER.warning('数据集 %s 在实例 %s 的清理将在稍后重试（%s）。', job['id'], instance, type(error).__name__)

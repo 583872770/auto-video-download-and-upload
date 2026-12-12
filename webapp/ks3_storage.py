@@ -1,6 +1,7 @@
 """金山云 KS3 对象上传、校验和读取。"""
 from base64 import b64encode
 from contextlib import closing
+from functools import partial
 import hashlib
 from io import BufferedReader, RawIOBase
 import re
@@ -43,15 +44,16 @@ def validate_ks3(config):
                   ks3_bucket=bucket, ks3_prefix=prefix)
 
 
-def upload_headers(params, **_):
+def upload_headers(params, *, overwrite=False, **_):
     headers = params['headers']
     for name in tuple(headers):
         if name.lower().startswith('x-amz-meta-'):
             headers['x-kss-meta-' + name[11:]] = headers.pop(name)
-    headers['x-kss-forbid-overwrite'] = 'true'
+    if not overwrite:
+        headers['x-kss-forbid-overwrite'] = 'true'
 
 
-def open_ks3(config):
+def open_ks3(config, *, overwrite=False):
     region = config['ks3_region']
     client = Session().create_client('s3', endpoint_url=config['ks3_endpoint'], region_name=region.replace('_', '-'),
         aws_access_key_id=config['ks3_access_key_id'], aws_secret_access_key=config['ks3_access_key_secret'],
@@ -65,7 +67,7 @@ def open_ks3(config):
 
         client.meta.events.register('before-sign.s3', sign_with_ks3_region)
     for operation in ('PutObject', 'CreateMultipartUpload', 'CompleteMultipartUpload'):
-        client.meta.events.register('before-call.s3.' + operation, upload_headers)
+        client.meta.events.register('before-call.s3.' + operation, partial(upload_headers, overwrite=overwrite))
     return client
 
 

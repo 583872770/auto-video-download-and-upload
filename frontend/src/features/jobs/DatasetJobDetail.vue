@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { isCloudStorage, storageNames } from './storageChoices';
+import { isCloudStorage, nemoDeliveryDirectory, storageNames } from './storageChoices';
 import { computed, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { api } from '../../api';
@@ -130,11 +130,19 @@ const rate = computed(() => {
         <p>{{ datasetStatus(job) }} · {{ storageNames[job.storage_mode] }}</p>
         <dl>
           <dt>数据来源</dt>
-          <dd>{{ job.task_type === 'nemo' ? 'NeMO ' + job.source : job.source }}</dd>
+          <dd>{{ job.task_type === 'nemo' ? 'data.nemoarchive.org（优先）' : job.source }}</dd>
           <template v-if="isCloudStorage(job.storage_mode)"
             ><dt>目标位置</dt>
             <dd>
-              {{ [job.region, job.bucket, job.prefix].filter(Boolean).join(' / ') }}
+              {{
+                [
+                  job.region,
+                  job.bucket,
+                  job.task_type === 'nemo' ? nemoDeliveryDirectory : job.prefix,
+                ]
+                  .filter(Boolean)
+                  .join(' / ')
+              }}
             </dd></template
           >
           <template v-else-if="job.storage_mode === 'local'">
@@ -144,8 +152,7 @@ const rate = computed(() => {
                 [
                   job.storage.path.replace(/[\\/]+$/, ''),
                   job.storage.dir,
-                  job.task_type === 'nemo' ? 'nemo' : 'huggingface',
-                  job.id,
+                  job.task_type === 'nemo' ? nemoDeliveryDirectory : 'huggingface/' + job.id,
                 ]
                   .filter(Boolean)
                   .join('/')
@@ -170,6 +177,9 @@ const rate = computed(() => {
           aria-label="文件处理进度"
         />
         <p v-if="job.error" class="form-error" role="alert">{{ job.error }}</p>
+        <p v-if="job.unmapped_count" class="form-error" role="status">
+          Portal 有 {{ job.unmapped_count.toLocaleString('zh-CN') }} 条记录缺少可映射到方案二的路径，未列入交付。
+        </p>
       </section>
       <section v-if="tab === 'files'" class="card">
         <div class="section-heading">

@@ -6,7 +6,6 @@ from sqlalchemy import select
 from werkzeug.exceptions import Conflict, Forbidden
 
 from webapp.datasets import io
-from webapp.datasets import nemo
 from webapp import task_storage
 from webapp.account_secrets import AccountSecrets
 from webapp.database import (batches, dataset_job_profiles as profiles, dataset_jobs as jobs,
@@ -47,8 +46,10 @@ def validate_task_settings(data):
 
 
 def validate_nemo_storage(source_kind, storage):
-    if source_kind == 'nemo' and storage['storage_mode'] != 'ks3':
-        raise ValueError('组学数据（NeMO）任务必须交付到金山云 KS3。')
+    if source_kind == 'nemo':
+        if storage['storage_mode'] not in ('local', 'ks3', 'test'):
+            raise ValueError('组学数据（NeMO）任务支持本地保存、金山云 KS3 和测试处理。')
+        storage['ks3_prefix'] = ''
 
 
 def register_datasets(app, store):
@@ -75,7 +76,6 @@ def register_datasets(app, store):
         data = form()
         try:
             if data.get('source_type', 'huggingface') == 'nemo':
-                nemo.source_type(field(data, 'nemo_source_type', 32, required=True))
                 return jsonify(files=None, bytes=None)
             return jsonify(io.bucket_info(io.source_id(field(data, 'source', 400, required=True)),
                                           field(data, 'hf_token', 2048)))
@@ -92,7 +92,7 @@ def register_datasets(app, store):
         if source_kind not in ('huggingface', 'nemo'):
             raise ValueError('不支持的任务类型。')
         source = (io.source_id(field(data, 'source', 400, required=True)) if source_kind == 'huggingface'
-                  else nemo.source_type(field(data, 'nemo_source_type', 32, required=True)))
+                  else 'directory')
         storage = task_storage.normalize(data.get('storage'))
         validate_nemo_storage(source_kind, storage)
         secret = dict(hf_token=field(data, 'hf_token', 2048), storage=storage)
@@ -156,13 +156,13 @@ def register_datasets(app, store):
                 locked = {'storage_mode', 'path', 'dir', 'oss_endpoint', 'oss_bucket', 'oss_prefix',
                           'tos_region', 'tos_bucket', 'tos_prefix',
                           'ks3_endpoint', 'ks3_region', 'ks3_bucket', 'ks3_prefix'}
+                if row['source_type'] == 'nemo':
+                    locked.remove('ks3_prefix')
                 if row['state'] != 'draft' and any(storage[key] != previous.get(key, '') for key in locked):
                     raise Conflict('任务已经启动。请新建任务以更换保存方式或目标位置。')
                 if row['state'] == 'draft':
-                    if row['source_type'] == 'nemo':
-                        source = nemo.source_type(field({**row, **data}, 'nemo_source_type', 32, required=True))
-                    else:
-                        source = io.source_id(field({**row, **data}, 'source', 400, required=True))
+                    source = ('directory' if row['source_type'] == 'nemo'
+                              else io.source_id(field({**row, **data}, 'source', 400, required=True)))
                     change.update(destination(storage), source=source)
                 secret = dict(hf_token=field(data, 'hf_token', 2048) or secret.get('hf_token', ''), storage=storage)
                 change.update(key_id=secrets.key_id, secrets_ciphertext=secrets.encrypt(identity, secret))

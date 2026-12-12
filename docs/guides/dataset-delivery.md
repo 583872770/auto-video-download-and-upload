@@ -16,5 +16,11 @@
 
 创建任务或编辑尚未启动的任务时，在「任务设置 → 本任务文件保存」选择「测试处理」。启动后按完整清单下载和验证文件，按对象记录已验证数量、字节数、执行实例及失败原因。流式读取时校验完即释放内存，使用 Xet 时回收测试临时文件。测试处理无需云存储凭据，结果保留在任务详情供核对。
 
+「组学数据（NeMO）」优先读取 `data.nemoarchive.org`。目录站不可用时切换到 Portal，按文件 ID 续扫，以方案二的原始相对路径合并同一文件的来源。只允许用目录扫描结果或目录站文件响应确认 Portal 的映射。缺少候选路径的记录计入任务提示，候选路径核实失败的文件计入失败结果。文件大小或已有 MD5 冲突时，任务详情显示清单错误。
+
+本地保存和金山云 KS3 都使用 `nemoarchive/data.nemoarchive.org/<站点原始相对路径>`。本地的保存根目录可配，KS3 从桶根目录起算。文件处理完后，`nemoarchive/data.nemoarchive.org/metadatas.jsonl` 记录方案二源地址、交付路径及成功或失败状态。本地多实例各自在保存目录中生成本站文件的清单。已发布清单可随原任务重试更新。重试以外的独立交付使用独立的本地保存根目录或 KS3 桶。测试处理使用实例的测试临时空间，结果在任务详情查看。
+
+已按旧目录登记文件的组学任务可在任务中心查看。需要按方案二交付时，新建组学任务。
+
 各实例使用同一发布版本和当前数据库结构。如果视频与数据集分别存表，先在同一 MySQL 上准备专用库并授权应用账号，再在所有参与实例的部署环境中配置相同的 `VIDEO_DATASET_MYSQL_SCHEMA`。目标 TOS 凭据需要桶访问、上传对象、查询对象和分片上传权限。 [当前数据合同](../development/current-schema.md) · [多实例部署](../deployment/instances.md) · [Hugging Face Storage Buckets](https://huggingface.co/docs/hub/storage-buckets) · [火山云 TOS](https://www.volcengine.com/docs/6349)
 

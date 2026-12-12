@@ -21,6 +21,7 @@ export interface DatasetJob {
   prefix: string;
   state: string;
   error: string | null;
+  unmapped_count?: number;
   total: number;
   total_bytes: number;
   completed: number;
@@ -42,7 +43,7 @@ export interface DatasetSelection extends DatasetJob {
 
 export function datasetInstanceStatus(job: DatasetSelection) {
   if (job.stopping) return '清理临时文件中';
-  if (['scanning', 'transferring'].includes(job.state)) {
+  if (['scanning', 'transferring', 'finalizing'].includes(job.state)) {
     if (!job.selected_here) return '未加入';
     if (job.paused) return job.in_flight ? '暂停领取 · 正在收尾' : '已暂停领取';
   }
@@ -50,7 +51,7 @@ export function datasetInstanceStatus(job: DatasetSelection) {
 }
 
 export function datasetStatus(job: DatasetJob) {
-  if (job.paused && ['scanning', 'transferring'].includes(job.state)) {
+  if (job.paused && ['scanning', 'transferring', 'finalizing'].includes(job.state)) {
     return job.busy ? '暂停领取 · 文件仍在处理' : '已暂停领取';
   }
   return (
@@ -59,7 +60,8 @@ export function datasetStatus(job: DatasetJob) {
       scanning: '生成文件清单',
       scan_failed: '清单生成失败',
       transferring: job.storage_mode === 'test' ? '测试处理中' : '传输中',
-      complete: job.storage_mode === 'test' ? '测试完成' : '交付完成',
+      finalizing: job.error ? '交付清单待重试' : '生成交付清单',
+      complete: job.unmapped_count ? '部分源文件无交付路径' : job.storage_mode === 'test' ? '测试完成' : '交付完成',
       failed: '部分文件失败',
     }[job.state] || job.state
   );

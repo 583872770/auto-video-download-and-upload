@@ -13,12 +13,14 @@ import { useInstances } from '../../stores/instances';
 
 const props = defineProps<{ job: DatasetSelection; disabled: boolean }>();
 const emit = defineEmits<{ changed: []; busy: [value: boolean] }>();
-const active = computed(() => ['scanning', 'transferring'].includes(props.job.state));
+const active = computed(() => ['scanning', 'transferring', 'finalizing'].includes(props.job.state));
 const error = ref('');
 const instances = useInstances();
 const finished = computed(() => props.job.completed + props.job.failed);
 const showProgress = computed(
-  () => props.job.total > 0 && ['transferring', 'complete', 'failed'].includes(props.job.state),
+  () =>
+    props.job.total > 0 &&
+    ['transferring', 'finalizing', 'complete', 'failed'].includes(props.job.state),
 );
 const progress = computed(() => (100 * finished.value) / Math.max(1, props.job.total));
 

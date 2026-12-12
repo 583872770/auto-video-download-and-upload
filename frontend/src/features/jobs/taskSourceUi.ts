@@ -23,7 +23,7 @@ export const taskSourceUi = {
     form: defineAsyncComponent(() => import('./NemoJobForm.vue')),
     adminOnly: true,
     afterCreateTab: '',
-    createHint: '优先读取 NeMO Portal，任务完成后按项目和模态写入 KS3。',
+    createHint: '配置保存方式后，从下载工作台选择任务并启动。',
   },
 } satisfies Record<
   TaskSource,

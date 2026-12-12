@@ -1,4 +1,5 @@
 export const cloudStorageModes = ['oss', 'tos', 'ks3'] as const;
+export const nemoDeliveryDirectory = 'nemoarchive/data.nemoarchive.org';
 export type StorageMode = 'local' | 'test' | (typeof cloudStorageModes)[number];
 
 export function isCloudStorage(mode: string) {

@@ -15,7 +15,7 @@ def lock_selection(db, store):
         db.execute(select(settings.c.key).where(settings.c.key == key).with_for_update()).first()
 
 
-DATASET_ACTIVE_STATES = ('scanning', 'transferring')
+DATASET_ACTIVE_STATES = ('scanning', 'transferring', 'finalizing')
 
 
 def dataset_files_in_flight(now, instance_ids=None, *, job_id=None):
