@@ -17,6 +17,7 @@ from webapp.datasets.metrics import session_prefix
 
 LOGGER = logging.getLogger(__name__)
 RETRY_SECONDS = 30
+PURGE_BATCH_SIZE = 5000
 
 
 def enqueue(db, job_id, instance_id, **values):
@@ -34,7 +35,13 @@ def finish(db, job_id):
 
     if db.execute(select(queue.c.id).where(queue.c.job_id == job_id).limit(1).with_for_update()).first():
         return False
-    db.execute(objects.delete().where(objects.c.job_id == job_id))
+    # 任务行已被调用方锁定，且已标记删除。每次只清理一批，提交后再继续，避免长事务阻塞其他任务。
+    file_ids = db.execute(select(objects.c.seq).where(objects.c.job_id == job_id)
+                          .order_by(objects.c.state, objects.c.seq).limit(PURGE_BATCH_SIZE)).scalars().all()
+    if file_ids:
+        db.execute(objects.delete().where(objects.c.seq.in_(file_ids)))
+        if len(file_ids) == PURGE_BATCH_SIZE:
+            return False
     db.execute(profiles.delete().where(profiles.c.job_id == job_id))
     db.execute(settings.delete().where(session_rows(job_id) |
         settings.c.key.startswith(local_manifest_prefix(job_id), autoescape=True)))
@@ -157,9 +164,21 @@ def clean_next(store, configuration, busy_jobs=lambda: ()):
             queue.c.instance_id == instance, queue.c.retry_at <= clock(db, store),
             jobs.c.state == 'deleted', queue.c.job_id.not_in(busy))
             .order_by(queue.c.retry_at, queue.c.id).limit(1)).mappings().first()
-        if not item:
-            return
-        job = db.execute(select(jobs).where(jobs.c.id == item['job_id'])).mappings().one()
+        if item:
+            job = db.execute(select(jobs).where(jobs.c.id == item['job_id'])).mappings().one_or_none()
+        else:
+            pending = select(queue.c.id).where(queue.c.job_id == jobs.c.id).exists()
+            purge_id = db.execute(select(jobs.c.id).where(jobs.c.state == 'deleted', ~pending)
+                                  .order_by(jobs.c.created_at, jobs.c.id).limit(1)).scalar()
+    if not item:
+        if purge_id:
+            with transaction(store) as db:
+                if db.execute(select(jobs.c.id).where(jobs.c.id == purge_id,
+                        jobs.c.state == 'deleted').with_for_update()).scalar():
+                    finish(db, purge_id)
+        return
+    if not job:
+        return
     if job['id'] in busy_jobs():
         return
     try:

@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+import gzip
 import hashlib
 import json
 import os
@@ -58,6 +59,17 @@ class DatasetPageTests(unittest.TestCase):
             directory.assert_called_once()
             self.assertEqual(self.client.get(f'/api/jobs/{identity}').json['state'], 'finalizing')
 
+    def test_nemo_directory_scan_keeps_pending_pages_on_source_error(self):
+        from webapp.datasets import nemo
+
+        cursor = json.dumps({'queue': [nemo.DIRECTORY + 'pending/', nemo.DIRECTORY + 'next/']})
+        job = dict(id='fixture', cursor=cursor)
+        with (patch('webapp.datasets.nemo.directory_page', side_effect=nemo.NemoError('offline')),
+              patch('webapp.datasets.nemo.portal_page') as portal):
+            with self.assertRaisesRegex(nemo.NemoError, 'offline'):
+                nemo.page(job)
+        portal.assert_not_called()
+
     def test_nemo_can_deliver_before_scan_completes_without_finishing_early(self):
         from webapp.datasets import nemo
 
@@ -66,7 +78,7 @@ class DatasetPageTests(unittest.TestCase):
         checksum = hashlib.md5(payload, usedforsecurity=False).hexdigest()
         runtime = {'disk_min_free_gb': 0, 'disk_resume_free_gb': 0, 'min_free_gb': 0}
         response = Mock(status_code=200)
-        response.iter_content.return_value = [payload]
+        response.raw.stream.return_value = [payload]
         with (patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}),
               patch('webapp.datasets.nemo.requests.get', return_value=nullcontext(response)) as download):
             created = self.client.post(endpoint, json=dict(source_type='nemo', customer='Fixture', name='Streaming',
@@ -125,7 +137,7 @@ class DatasetPageTests(unittest.TestCase):
                     item = nemo._item(job, dict(size=len(expected), md5=digest, last_modified='2021-03-19 09:42'),
                                       nemo.DIRECTORY + 'collection/subfolder/' + filename)
                     source = Mock(status_code=200)
-                    source.iter_content.return_value = [payload]
+                    source.raw.stream.return_value = [payload]
                     with (patch('webapp.datasets.nemo.directory_page', return_value=([item], None)),
                           patch('webapp.datasets.nemo.requests.get', return_value=nullcontext(source)) as request,
                           patch('webapp.ks3_storage.open_ks3') as ks3):
@@ -209,12 +221,11 @@ class DatasetPageTests(unittest.TestCase):
             portal_item = nemo._item(job, portal, nemo._source_url(portal))
             missing = nemo._item(job, dict(size=4, md5=md5), nemo.DIRECTORY + 'biccn/missing.txt')
             ok_response = Mock(status_code=200)
-            ok_response.iter_content.return_value = [expected]
+            ok_response.raw.stream.return_value = [expected]
             bad_response = Mock(status_code=200)
-            bad_response.iter_content.return_value = [b'bad!']
-            with (patch('webapp.datasets.nemo.directory_page', side_effect=[
-                      ([directory_item], '{"queue":["next"]}'), nemo.NemoError('offline')]),
-                  patch('webapp.datasets.nemo.portal_page', return_value=([portal_item, portal_item, missing], None)),
+            bad_response.raw.stream.return_value = [b'bad!']
+            with (patch('webapp.datasets.nemo.page', side_effect=[
+                      ([directory_item], '{"queue":["next"]}'), ([portal_item, portal_item, missing], None)]),
                   patch('webapp.datasets.nemo.requests.get', side_effect=[nullcontext(ok_response), nullcontext(bad_response),
                                                                         nullcontext(ok_response)]) as get,
                   patch('webapp.ks3_storage.open_ks3', return_value=Mock()) as open_client,
@@ -265,6 +276,27 @@ class DatasetPageTests(unittest.TestCase):
         self.assertEqual([(row['path'], row['size']) for row in entries], [('collection/project/file name.txt', 1229)])
         self.assertEqual(json.loads(entries[0]['source_meta'])['last_modified'], '2021-03-19 09:42')
         request.assert_called_once()
+
+    def test_nemo_preserves_original_gzip_bytes(self):
+        from io import BytesIO
+        from requests import Response
+        from urllib3.response import HTTPResponse
+        from webapp.datasets import nemo
+
+        original = gzip.compress(b'fixture' * 100)
+        digest = hashlib.md5(original, usedforsecurity=False).hexdigest()
+        url = nemo.DIRECTORY + 'fixture/sample.RDS'
+        target = self.root / 'sample.RDS'
+        item = nemo._item({'id': 'fixture'}, {'size': len(original), 'md5': digest}, url)
+        response = Response()
+        response.status_code = 200
+        response.raw = HTTPResponse(body=BytesIO(original), preload_content=False,
+                                    headers={'Content-Encoding': 'x-gzip', 'Content-Length': str(len(original))})
+        with patch('webapp.datasets.nemo.requests.get', return_value=response) as request:
+            self.assertEqual(nemo.download(item, target, Mock()), url)
+        self.assertEqual(request.call_args.kwargs['headers'], {'Accept-Encoding': 'identity'})
+        self.assertEqual(target.read_bytes(), original)
+        self.assertEqual(item['verified_md5'], digest)
 
     def test_nemo_portal_scan_uses_id_cursor_and_counts_unmapped_paths(self):
         from webapp.datasets import nemo
@@ -334,6 +366,39 @@ class DatasetPageTests(unittest.TestCase):
             self.assertIsNone(db.execute(select(dataset_job_profiles.c.job_id)
                 .where(dataset_job_profiles.c.job_id == identity)).scalar())
             self.assertIsNone(db.execute(select(batches.c.id).where(batches.c.id == identity)).scalar())
+
+    def test_delete_large_manifest_defers_bounded_cleanup(self):
+        data = dict(source_type='nemo', customer='Fixture', name='Large manifest', storage={'storage_mode': 'test'})
+        with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
+            created = self.client.post('/api/jobs/datasets', json=data, headers=self.headers)
+        self.assertEqual(created.status_code, 201, created.json)
+        identity = created.json['id']
+        another = 'f' * 32
+        with self.store.connect() as db:
+            db.execute(dataset_jobs.update().where(dataset_jobs.c.id == identity).values(state='failed', total=5))
+            db.execute(dataset_objects.insert(), [object_row(identity, number) for number in range(5)]
+                       + [object_row(another, 0)])
+
+        response = self.client.post(f'/api/jobs/datasets/{identity}/control', headers=self.headers,
+                                    json={'action': 'delete', 'confirmation': data['name']})
+        self.assertEqual(response.status_code, 202, response.json)
+        self.assertTrue(response.json['cleanup_pending'])
+        self.assertEqual(self.client.get(f'/api/jobs/{identity}').status_code, 404)
+
+        def remaining():
+            with self.store.connect() as db:
+                return len(db.execute(select(dataset_objects.c.seq).where(
+                    dataset_objects.c.job_id == identity)).all())
+
+        self.assertEqual(remaining(), 5)
+        config = lambda: ({}, self.root)
+        with patch('webapp.datasets.cleanup.PURGE_BATCH_SIZE', 2):
+            for expected in (3, 1, 0):
+                clean_next(self.store, config)
+                self.assertEqual(remaining(), expected)
+        with self.store.connect() as db:
+            self.assertIsNone(db.execute(select(dataset_jobs.c.id).where(dataset_jobs.c.id == identity)).scalar())
+            self.assertEqual(db.execute(select(dataset_objects.c.job_id)).scalar_one(), another)
 
     def test_delete_retries_only_recorded_multipart_uploads(self):
         name = 'Failed upload'
@@ -724,7 +789,7 @@ class DatasetFleetTests(unittest.TestCase):
                     self.assertEqual(tuple(capacity.json[key] for key in ('configured_limit', 'effective_limit',
                                                                          'inflight')), expected)
             response = Mock(status_code=200)
-            response.iter_content.return_value = [b'data']
+            response.raw.stream.return_value = [b'data']
             with patch('webapp.datasets.nemo.requests.get', side_effect=lambda *args, **kwargs: nullcontext(response)):
                 for instance, store in [('alpha', self.a), ('beta', self.b)]:
                     run_one(store, lambda: (runtime, self.root / instance), work_by_instance[instance])
@@ -1070,6 +1135,7 @@ class DatasetFleetTests(unittest.TestCase):
 class MySQLNemoScanTests(test_mysql.StandaloneMySQLFixture, unittest.TestCase):
     test_nemo_can_deliver_before_scan_completes_without_finishing_early = (
         DatasetPageTests.test_nemo_can_deliver_before_scan_completes_without_finishing_early)
+    test_delete_large_manifest_defers_bounded_cleanup = DatasetPageTests.test_delete_large_manifest_defers_bounded_cleanup
 
 
 class MySQLDatasetFleetTests(test_mysql.MySQLFixture, DatasetFleetTests):

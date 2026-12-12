@@ -27,19 +27,19 @@ def delete_job(db, store, job, confirmation):
     accepting = job['state'] in DATASET_ACTIVE_STATES and not job['paused'] and db.execute(
         select(assignments.c.instance_id).where(selected, assignments.c.dataset_state == 'running').limit(1)
     ).first()
+    if accepting:
+        raise Conflict('请先在下载工作台或下载实例暂停此任务，等在途文件处理完毕后再删除。')
     running = (objects.c.job_id == identity) & (objects.c.state == 'running')
     # 先锁执行中的文件租约，再判断是否过期，避免待删除任务的租约被迟到续租。
     leases = db.execute(select(objects.c.lease_until).where(running).with_for_update()).scalars().all()
     now = database_time(db, store.db.mysql)
     scanning = job['scan_owner'] and job['scan_until'] > now
     transferring = any(lease > now for lease in leases)
-    if accepting or scanning or transferring:
+    if scanning or transferring:
         raise Conflict('请先在下载工作台或下载实例暂停此任务，等在途文件处理完毕后再删除。')
+    # 启动和首次领取会登记实例会话。会话保留到任务清理结束，可直接定位参与实例。
     participants = {key.removeprefix(session_prefix(identity)) for key in
                     db.execute(select(settings.c.key).where(session_rows(identity))).scalars()}
-    if job['storage_mode'] == 'local':
-        participants.update(db.execute(select(objects.c.instance_id).where(objects.c.job_id == identity,
-            objects.c.instance_id.is_not(None)).distinct()).scalars())
     if job['scan_instance_id']:
         participants.add(job['scan_instance_id'])
     for instance in participants:
@@ -53,7 +53,7 @@ def delete_job(db, store, job, confirmation):
         stopped = select(assignments.c.instance_id).where(selected, assignments.c.dataset_state == 'stopping')
         db.execute(instances.update().where(instances.c.id.in_(stopped)).values(stop_requested=0))
     db.execute(assignments.delete().where(selected))
-    return finish(db, identity)
+    return not job['total'] and finish(db, identity)
 
 
 def control(db, store, job, instance, action):

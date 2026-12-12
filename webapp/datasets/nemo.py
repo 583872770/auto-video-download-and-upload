@@ -7,6 +7,7 @@ import re
 from urllib.parse import quote, unquote, urljoin, urlsplit
 
 import requests
+from urllib3.exceptions import HTTPError as StreamError
 
 PORTAL = 'https://portal.nemoarchive.org'
 DIRECTORY = 'https://data.nemoarchive.org/'
@@ -148,7 +149,8 @@ def confirm_portal_path(item, guard):
         with requests.head(meta['source_urls'][0], timeout=(10, 30), allow_redirects=True,
                            headers={'Accept-Encoding': 'identity'}) as response:
             if response.status_code in (403, 404, 410):
-                raise NemoError('Portal 文件没有可确认的方案二原始路径。', retry=False)
+                raise NemoError(f'Portal 文件没有可确认的方案二原始路径（目录站 HTTP {response.status_code}）。',
+                                retry=False)
             response.raise_for_status()
             if int(response.headers['Content-Length']) != item['size']:
                 raise NemoError('Portal 文件和方案二候选路径的大小不一致。', retry=False)
@@ -213,10 +215,9 @@ def page(job):
     try:
         return directory_page(job)
     except NemoError as error:
-        if not error.retry:
+        if cursor or not error.retry:
             raise
-        fallback = dict(job, cursor=None)
-        return portal_page(fallback)
+        return portal_page(job)
 
 
 def read_range(item, offset, size, guard, received=None):
@@ -247,13 +248,14 @@ def download(item, path, guard, received=None):
         digest = hashlib.md5(usedforsecurity=False)
         remaining = item['size']
         try:
-            with requests.get(url, stream=True, timeout=(10, 60)) as response:
+            with requests.get(url, headers={'Accept-Encoding': 'identity'}, stream=True,
+                              timeout=(10, 60)) as response:
                 if response.status_code in (403, 404):
                     last_error = response.status_code
                     continue
                 response.raise_for_status()
                 with path.open('wb') as output:
-                    for chunk in response.iter_content(1024 * 1024):
+                    for chunk in response.raw.stream(1024 * 1024, decode_content=False):
                         guard()
                         remaining -= len(chunk)
                         if remaining < 0:
@@ -267,7 +269,7 @@ def download(item, path, guard, received=None):
                 raise NemoError('NeMO 文件大小或 MD5 校验失败。', retry=False)
             item['verified_md5'] = actual
             return url
-        except requests.RequestException as error:
+        except (requests.RequestException, StreamError) as error:
             last_error = error
         except NemoError as error:
             last_error = error
