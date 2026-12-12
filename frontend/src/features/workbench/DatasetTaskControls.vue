@@ -20,7 +20,8 @@ const finished = computed(() => props.job.completed + props.job.failed);
 const showProgress = computed(
   () =>
     props.job.total > 0 &&
-    ['transferring', 'finalizing', 'complete', 'failed'].includes(props.job.state),
+    (['transferring', 'finalizing', 'complete', 'failed'].includes(props.job.state) ||
+      (props.job.task_type === 'nemo' && props.job.state === 'scanning')),
 );
 const progress = computed(() => (100 * finished.value) / Math.max(1, props.job.total));
 
@@ -82,12 +83,12 @@ async function control(action: 'start' | 'pause' | 'retry') {
       </div>
     </div>
     <div v-if="showProgress" class="dataset-workbench-progress">
-      <label for="dataset-file-progress">文件处理进度</label>
+      <label for="dataset-file-progress">{{ job.state === 'scanning' ? '已发现文件的处理进度' : '文件处理进度' }}</label>
       <strong>{{ finished.toLocaleString() }} / {{ job.total.toLocaleString() }}</strong>
       <progress id="dataset-file-progress" :value="progress" max="100" />
     </div>
     <p v-else-if="job.state === 'scanning' && !job.paused" class="muted">
-      正在读取文件清单，清单生成后开始传输。
+      {{ job.task_type === 'nemo' ? '正在扫描目录，发现文件后开始处理。' : '正在读取文件清单，清单生成后开始传输。' }}
     </p>
     <p v-if="error || job.error" role="alert" class="form-error">{{ error || job.error }}</p>
     <div class="actions">

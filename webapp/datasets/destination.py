@@ -52,7 +52,7 @@ def publish_local(store, settings, job, item, storage, token, guard, received=No
     is_nemo = job['source_type'] == 'nemo'
     md5 = item['content_hash'] if is_nemo else ''
     if target.exists():
-        validate_local(target, item, guard, md5)
+        validate_local(target, item, guard, md5, verify_digest=is_nemo)
         return
     # 使用实例共享的临时额度，同盘发布不复制内容。跨盘时在目标磁盘上完成副本后再发布。
     with DiskBudget(store.directory, runtime).lease(
@@ -70,7 +70,7 @@ def publish_local(store, settings, job, item, storage, token, guard, received=No
             os.link(temporary, target)
         except FileExistsError:
             # 旧执行者可能在失去租约前已经发布此清单对象。
-            validate_local(target, item, guard, md5)
+            validate_local(target, item, guard, md5, verify_digest=is_nemo)
             return source_url
         except OSError as error:
             if error.errno != errno.EXDEV and getattr(error, 'winerror', None) != 17:
@@ -87,7 +87,7 @@ def publish_local(store, settings, job, item, storage, token, guard, received=No
                 try:
                     os.link(staged, target)
                 except FileExistsError:
-                    validate_local(target, item, guard, md5)
+                    validate_local(target, item, guard, md5, verify_digest=is_nemo)
                     return source_url
             finally:
                 staged.unlink(missing_ok=True)
@@ -95,17 +95,19 @@ def publish_local(store, settings, job, item, storage, token, guard, received=No
         return source_url
 
 
-def validate_local(target, item, guard=None, md5=''):
+def validate_local(target, item, guard=None, md5='', *, verify_digest=False):
     if target.is_symlink() or not target.is_file() or target.stat().st_size != item['size']:
         raise TransferError('本地目标已有同名文件，大小与清单不一致。', retry=False)
-    if md5:
+    if verify_digest:
         digest = hashlib.md5(usedforsecurity=False)
         with target.open('rb') as payload:
             while chunk := payload.read(MIB):
                 guard()
                 digest.update(chunk)
-        if digest.hexdigest() != md5:
+        actual = digest.hexdigest()
+        if md5 and actual != md5:
             raise TransferError('本地目标已有同名文件，MD5 与清单不一致。', retry=False)
+        item['verified_md5'] = actual
 
 
 def oss_existing(bucket, key, item):
@@ -263,10 +265,13 @@ def publish_nemo_to_ks3(store, settings, job, item, storage, guard, received):
                     'downloads', task=workspace_task(job['id']), reserve=max(MIB, item['size'])) as lease:
                 temporary = lease.path / 'payload'
                 source_url = nemo.download(item, temporary, guard, received)
-                write_file(client, bucket, key, temporary, item['size'], guard, metadata, item.get('content_type'),
+                checksum = {'nemo-md5': item['verified_md5']} if item.get('verified_md5') else {}
+                write_file(client, bucket, key, temporary, item['size'], guard, {**metadata, **checksum}, item.get('content_type'),
                            track=partial(track_upload, store, job))
 
-        checked_publish(client, bucket, key, item['size'], metadata, write)
+        result = checked_publish(client, bucket, key, item['size'], metadata, write)
+        headers = result.get('ResponseMetadata', {}).get('HTTPHeaders', {})
+        item['verified_md5'] = headers.get('x-kss-meta-nemo-md5', result.get('Metadata', {}).get('nemo-md5'))
     return source_url
 
 

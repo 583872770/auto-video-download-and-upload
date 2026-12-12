@@ -195,20 +195,21 @@ def checked_publish(client, bucket, key, size, metadata, write):
             headers.get('x-kss-meta-' + name, result.get('Metadata', {}).get(name)) == value
             for name, value in metadata.items()
         ):
-            return True
+            return result
         raise KS3UploadError('金山云 KS3 已有同名文件，文件标识或大小不一致。', retryable=False)
 
     try:
-        if verified():
-            return
+        if result := verified():
+            return result
         try:
             write()
         except (ClientError, BotoCoreError):
-            if verified():
-                return
+            if result := verified():
+                return result
             raise
-        if not verified():
+        if not (result := verified()):
             raise KS3UploadError('金山云 KS3 上传后未找到目标文件。')
+        return result
     except ClientError as error:
         code = status(error)
         raise KS3UploadError('金山云 KS3 上传或校验失败，请检查 Endpoint、地域、桶权限和网络。',

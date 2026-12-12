@@ -1,6 +1,11 @@
 import type { ConfigKey } from '../../generated/config';
 
-export type Section = 'youtube' | 'huggingface' | 'maintenance';
+export const datasetConcurrencyKeys = {
+  huggingface: 'dataset_file_concurrency',
+  nemo: 'nemo_file_concurrency',
+} as const satisfies Record<string, ConfigKey>;
+export type DatasetSettingsSection = keyof typeof datasetConcurrencyKeys;
+export type Section = 'youtube' | DatasetSettingsSection | 'maintenance';
 export interface Field {
   key: ConfigKey;
   label: string;
@@ -51,7 +56,10 @@ export const groups = {
       '转换、校验和文件交付使用独立队列，网络下载完成后即释放账号。',
     ),
   ],
-  dataset: [field('dataset_file_concurrency', '文件并发上限', 'huggingface')],
+  dataset: [
+    field(datasetConcurrencyKeys.huggingface, '文件并发上限', 'huggingface'),
+    field(datasetConcurrencyKeys.nemo, '文件并发上限', 'nemo'),
+  ],
   disk: [
     field(
       'disk_min_free_gb',

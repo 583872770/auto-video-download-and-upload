@@ -5,6 +5,7 @@ import { usePolling } from '../../composables/polling';
 import { constraints } from '../../generated/config';
 import { useInstances } from '../../stores/instances';
 import { useSettings } from '../../stores/settings';
+import { datasetConcurrencyKeys, type DatasetSettingsSection } from './fields';
 
 interface DatasetCapacity {
   configured_limit: number;
@@ -13,9 +14,10 @@ interface DatasetCapacity {
   memory_limited: boolean;
 }
 
+const props = defineProps<{ sourceType: DatasetSettingsSection }>();
 const instances = useInstances();
 const settings = useSettings();
-const key = 'dataset_file_concurrency';
+const key = datasetConcurrencyKeys[props.sourceType];
 const manual = computed(() => settings.draft[key] !== 0);
 const capacity = ref<DatasetCapacity>();
 const unavailable = ref(false);
@@ -24,11 +26,10 @@ const online = computed(() => instances.current?.online !== false);
 async function refresh(signal: AbortSignal) {
   const scope = instances.scope();
   try {
-    capacity.value = await api.request<DatasetCapacity>('/api/config/dataset-capacity', {
-      scope,
-      signal,
-      cache: 'no-store',
-    });
+    capacity.value = await api.request<DatasetCapacity>(
+      `/api/config/dataset-capacity?source_type=${props.sourceType}`,
+      { scope, signal, cache: 'no-store' },
+    );
     unavailable.value = false;
   } catch (failure) {
     if (scope.isCurrent() && !signal.aborted) {

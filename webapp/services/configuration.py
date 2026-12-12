@@ -1,5 +1,6 @@
 """ConfigurationService operations independent of route registration."""
 from flask import g, has_request_context
+from webapp.config.schema import DATASET_CONCURRENCY_KEYS
 from webapp.config.settings import DEFAULTS, validate_settings
 
 
@@ -24,28 +25,28 @@ class ConfigurationService:
                        config_path=str(self.context.config_path), media_directory='由任务中心的文件保存配置决定',
                        instance_id=self.context.fleet.id if self.context.fleet else None)
 
-    def dataset_capacity(self):
+    def dataset_capacity(self, source_type):
+        if source_type not in DATASET_CONCURRENCY_KEYS:
+            raise ValueError('不支持的数据集任务类型。')
         fleet = self.context.fleet
         if fleet and fleet.can_manage and not (has_request_context() and g.fleet_rpc):
             target = self.context.dependencies.selected_id()
             if target != fleet.id:
-                return self.context.dependencies.rpc(fleet, target, '/api/config/dataset-capacity')
+                return self.context.dependencies.rpc(fleet, target, f'/api/config/dataset-capacity?source_type={source_type}')
         from sqlalchemy import func, select
         from webapp.database import dataset_jobs as jobs, dataset_objects as objects
         from webapp.datasets.transfer import clock, file_capacity_limits
+        from webapp.source_admission import DATASET_ACTIVE_STATES
         from webapp.throughput import resource_limits
         store = self.context.store
         with store.connect() as db:
-            active_jobs = db.execute(select(jobs.c.id).where(
-                jobs.c.state.in_(('scanning', 'transferring')))).scalars().all()
-            inflight = 0
-            if active_jobs:
-                inflight = db.execute(select(func.count()).select_from(objects).where(
-                    objects.c.job_id.in_(active_jobs), objects.c.instance_id == (fleet.id if fleet else 'local'),
-                    objects.c.state == 'running', objects.c.lease_until > clock(db, store))).scalar_one()
+            inflight = db.execute(select(func.count()).select_from(objects.join(jobs, objects.c.job_id == jobs.c.id)).where(
+                jobs.c.source_type == source_type, jobs.c.state.in_(DATASET_ACTIVE_STATES),
+                objects.c.instance_id == (fleet.id if fleet else 'local'), objects.c.state == 'running',
+                objects.c.lease_until > clock(db, store))).scalar_one()
         config, _ = self.context.settings()
-        effective, requested = file_capacity_limits(resource_limits(), config)
-        return dict(configured_limit=config['dataset_file_concurrency'],
+        effective, requested = file_capacity_limits(resource_limits(), config, source_type)
+        return dict(configured_limit=config[DATASET_CONCURRENCY_KEYS[source_type]],
                     effective_limit=effective, inflight=inflight, memory_limited=effective < requested)
 
     def update_config(self, data):

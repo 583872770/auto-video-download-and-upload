@@ -58,6 +58,43 @@ class DatasetPageTests(unittest.TestCase):
             directory.assert_called_once()
             self.assertEqual(self.client.get(f'/api/jobs/{identity}').json['state'], 'finalizing')
 
+    def test_nemo_can_deliver_before_scan_completes_without_finishing_early(self):
+        from webapp.datasets import nemo
+
+        endpoint = '/api/jobs/datasets'
+        payload = b'data'
+        checksum = hashlib.md5(payload, usedforsecurity=False).hexdigest()
+        runtime = {'disk_min_free_gb': 0, 'disk_resume_free_gb': 0, 'min_free_gb': 0}
+        response = Mock(status_code=200)
+        response.iter_content.return_value = [payload]
+        with (patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}),
+              patch('webapp.datasets.nemo.requests.get', return_value=nullcontext(response)) as download):
+            created = self.client.post(endpoint, json=dict(source_type='nemo', customer='Fixture', name='Streaming',
+                storage=dict(storage_mode='local', path=str(self.root / 'delivery'))), headers=self.headers)
+            self.assertEqual(created.status_code, 201, created.json)
+            identity = created.json['id']
+            started = self.client.post(f'{endpoint}/{identity}/control', json={'action': 'start'}, headers=self.headers)
+            self.assertEqual(started.status_code, 200, started.json)
+            scan, _, owner = claim(self.store, identity, scan=True)
+            url = nemo.DIRECTORY + 'biccn/project/file.txt'
+            initial = nemo._item(scan, {'size': len(payload)}, url)
+            save_page(self.store, scan, owner, [initial], json.dumps({'queue': [nemo.DIRECTORY + 'biccn/']}))
+
+            next_scan, _, next_owner = claim(self.store, identity, scan=True)
+            run_one(self.store, lambda: (runtime, self.root), claim(self.store, identity, scan=False))
+            job = self.client.get(f'/api/jobs/{identity}').json
+            self.assertEqual((job['state'], job['total'], job['completed']), ('scanning', 1, 1))
+            self.assertIsNone(claim(self.store, identity, local_manifest=True))
+
+            duplicate = nemo._item(next_scan, dict(size=len(payload), md5=checksum,
+                gs_path='gs://nemo-public/biccn_unbundled/project/file.txt'), url)
+            save_page(self.store, next_scan, next_owner, [duplicate], None)
+            self.assertEqual(self.client.get(f'/api/jobs/{identity}').json['state'], 'finalizing')
+            run_one(self.store, lambda: (runtime, self.root), claim(self.store, identity, local_manifest=True))
+            job = self.client.get(f'/api/jobs/{identity}').json
+            self.assertEqual((job['state'], job['total'], job['completed']), ('complete', 1, 1))
+            self.assertEqual(download.call_count, 1)
+
     def test_nemo_local_and_test_processing_verify_and_register_files(self):
         from webapp.datasets import nemo
         from webapp.datasets.cleanup import clear_local_partials
@@ -638,11 +675,15 @@ class DatasetPageTests(unittest.TestCase):
         self.assertEqual(worker_capacity({'cpu_cores': 24, 'memory_total': 32*gib, 'memory_available': 24*gib}), (102, 16))
         restricted = {'cpu_cores': 12, 'memory_total': gib, 'memory_available': gib // 2}
         self.assertEqual(worker_capacity(restricted), (2, 16))
-        self.assertEqual(file_capacity_limits(restricted, {'dataset_file_concurrency': 0}), (2, 16))
         resources = {'cpu_cores': 4, 'memory_total': 12*gib, 'memory_available': 8*gib}
-        self.assertEqual(file_capacity_limits(resources, {'dataset_file_concurrency': 0}), (8, 8))
-        self.assertEqual(file_capacity_limits(resources, {'dataset_file_concurrency': 3}), (3, 3))
-        self.assertEqual(file_capacity_limits(resources, {'dataset_file_concurrency': 64}), (34, 64))
+        for source_type, key in [('huggingface', 'dataset_file_concurrency'), ('nemo', 'nemo_file_concurrency')]:
+            with self.subTest(source_type=source_type):
+                self.assertEqual(file_capacity_limits(restricted, {key: 0}, source_type), (2, 16))
+                self.assertEqual(file_capacity_limits(resources, {key: 0}, source_type), (8, 8))
+                self.assertEqual(file_capacity_limits(resources, {}, source_type), (34, 64))
+        config = {'dataset_file_concurrency': 3, 'nemo_file_concurrency': 5}
+        self.assertEqual(file_capacity_limits(resources, config, 'huggingface'), (3, 3))
+        self.assertEqual(file_capacity_limits(resources, config, 'nemo'), (5, 5))
 
 
 class DatasetFleetTests(unittest.TestCase):
@@ -668,11 +709,25 @@ class DatasetFleetTests(unittest.TestCase):
             items = [nemo._item(scan, {'size': 4}, nemo.DIRECTORY + 'collection/' + instance + '.txt')
                      for instance in ('alpha', 'beta')]
             save_page(self.a, scan, owner, items, None)
+            work_by_instance = {instance: claim(store, identity)
+                                for instance, store in [('alpha', self.a), ('beta', self.b)]}
+            test_fleet.FleetTests.serve(self, 'alpha')
+            alpha_headers = {**self.headers, 'X-Instance-ID': 'alpha'}
+            saved = self.client.put('/api/config', json={'nemo_file_concurrency': 2}, headers=alpha_headers)
+            self.assertEqual(saved.status_code, 200, saved.json)
+            with patch('webapp.throughput.resource_limits', return_value={
+                    'memory_available': 8 * 1024**3, 'memory_total': 12 * 1024**3, 'cpu_cores': 4}):
+                for source_type, expected in [('nemo', (2, 2, 1)), ('huggingface', (64, 34, 0))]:
+                    capacity = self.client.get(f'/api/config/dataset-capacity?source_type={source_type}',
+                                               headers=alpha_headers)
+                    self.assertEqual(capacity.status_code, 200, capacity.json)
+                    self.assertEqual(tuple(capacity.json[key] for key in ('configured_limit', 'effective_limit',
+                                                                         'inflight')), expected)
             response = Mock(status_code=200)
             response.iter_content.return_value = [b'data']
             with patch('webapp.datasets.nemo.requests.get', side_effect=lambda *args, **kwargs: nullcontext(response)):
                 for instance, store in [('alpha', self.a), ('beta', self.b)]:
-                    run_one(store, lambda: (runtime, self.root / instance), claim(store, identity))
+                    run_one(store, lambda: (runtime, self.root / instance), work_by_instance[instance])
             for instance, store, state in [('alpha', self.a, 'finalizing'), ('beta', self.b, 'complete')]:
                 self.assertEqual(local_manifest_job(store, instance), identity)
                 run_one(store, lambda: (runtime, self.root / instance), claim(store, identity, local_manifest=True))
@@ -1010,6 +1065,11 @@ class DatasetFleetTests(unittest.TestCase):
                 dataset_delivery_receipts.c.size).order_by(dataset_delivery_receipts.c.object_seq)).all()
         self.assertEqual((result['state'], result['total'], result['busy'], result['completed_bytes']), ('complete', 2, 0, 200))
         self.assertEqual(receipts, [('beta', 100), ('beta', 100)])
+
+
+class MySQLNemoScanTests(test_mysql.StandaloneMySQLFixture, unittest.TestCase):
+    test_nemo_can_deliver_before_scan_completes_without_finishing_early = (
+        DatasetPageTests.test_nemo_can_deliver_before_scan_completes_without_finishing_early)
 
 
 class MySQLDatasetFleetTests(test_mysql.MySQLFixture, DatasetFleetTests):

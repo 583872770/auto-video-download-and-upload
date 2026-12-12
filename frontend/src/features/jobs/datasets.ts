@@ -57,7 +57,7 @@ export function datasetStatus(job: DatasetJob) {
   return (
     {
       draft: '待启动',
-      scanning: '生成文件清单',
+      scanning: job.task_type === 'nemo' && job.total > 0 ? '扫描目录并处理已发现文件' : '生成文件清单',
       scan_failed: '清单生成失败',
       transferring: job.storage_mode === 'test' ? '测试处理中' : '传输中',
       finalizing: job.error ? '交付清单待重试' : '生成交付清单',

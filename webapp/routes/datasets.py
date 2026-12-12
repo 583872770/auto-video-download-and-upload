@@ -8,6 +8,7 @@ from werkzeug.exceptions import Conflict, Forbidden
 from webapp.datasets import io
 from webapp import task_storage
 from webapp.account_secrets import AccountSecrets
+from webapp.config.schema import DATASET_CONCURRENCY_KEYS
 from webapp.database import (batches, dataset_job_profiles as profiles, dataset_jobs as jobs,
                              dataset_objects as objects, instances)
 from webapp.statistics import stamp
@@ -41,7 +42,7 @@ def destination(storage):
 
 
 def validate_task_settings(data):
-    if {'instance_id', 'instances', 'parallel', 'dataset_file_concurrency'} & data.keys():
+    if {'instance_id', 'instances', 'parallel', *DATASET_CONCURRENCY_KEYS.values()} & data.keys():
         raise ValueError('请在下载工作台或下载实例选择任务，并在实例设置中配置文件并发。')
 
 

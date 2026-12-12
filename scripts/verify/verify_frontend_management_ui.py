@@ -51,7 +51,9 @@ def main(*, settings_only=False):
             base = root / identity
             base.mkdir()
             config = base / 'config.yaml'
-            config.write_text(f'path: videos-{identity}\nproxy_mode: direct\nmin_free_gb: 0\n', encoding='utf-8')
+            config.write_text(f'path: videos-{identity}\nproxy_mode: direct\nmin_free_gb: 0\n'
+                              'disk_min_free_gb: 0\ndisk_resume_free_gb: 0\n'
+                              'dataset_file_concurrency: 0\nnemo_file_concurrency: 0\n', encoding='utf-8')
             app = create_app(config, base / 'state', start_worker=False, role='hybrid', instance_id=identity,
                              instance_name=identity, database_url='sqlite:///' + (root / 'shared.db').as_posix())
             apps[identity] = app
@@ -156,19 +158,29 @@ def main(*, settings_only=False):
                 expect(page).to_have_url(re.compile(r'/settings\?instance_id=beta#maintenance$'))
                 page.get_by_role('button', name=re.compile('^Hugging Face')).click()
                 expect(limit).to_have_value('3')
+                page.get_by_role('button', name=re.compile('^组学数据')).click()
+                expect(page).to_have_url(re.compile(r'/settings\?instance_id=beta#nemo$'))
+                expect(mode).to_have_value('auto')
+                mode.select_option('manual')
+                nemo_limit = page.locator('[name="nemo_file_concurrency"]')
+                nemo_limit.fill('5')
                 page.get_by_role('button', name='保存到 beta').click()
                 expect(page.get_by_role('status')).to_contain_text('「beta」实例设置已保存')
-                for identity, expected in [('alpha', 0), ('beta', 3)]:
+                page.reload()
+                expect(nemo_limit).to_have_value('5')
+                for identity, expected in [('alpha', (0, 0)), ('beta', (3, 5))]:
                     config = client.get('/api/config', headers={'X-Instance-ID': identity}).json['config']
-                    assert config['dataset_file_concurrency'] == expected, config['dataset_file_concurrency']
+                    assert (config['dataset_file_concurrency'], config['nemo_file_concurrency']) == expected
 
-                page.route('**/api/config/dataset-capacity', lambda route: route.fulfill(json={
+                page.get_by_role('button', name=re.compile('^Hugging Face')).click()
+                capacity_endpoint = re.compile(r'/api/config/dataset-capacity\?source_type=huggingface$')
+                page.route(capacity_endpoint, lambda route: route.fulfill(json={
                     'configured_limit': 3, 'effective_limit': 2, 'inflight': 4, 'memory_limited': True,
                 }))
                 page.reload()
                 expect(page.get_by_text('受当前内存预算限制，有效上限已降低。')).to_be_visible()
                 expect(page.get_by_text('在途文件正在收尾。', exact=False)).to_be_visible()
-                page.unroute('**/api/config/dataset-capacity')
+                page.unroute(capacity_endpoint)
 
                 limit.fill('5')
                 picker.select_option('alpha')

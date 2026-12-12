@@ -20,6 +20,7 @@ export interface ConsoleConfig {
   download_task_limit: number;
   download_auto_reduce: boolean;
   dataset_file_concurrency: number;
+  nemo_file_concurrency: number;
   youtube_hourly_start_limit: number;
   youtube_daily_start_limit: number;
   postprocess_limit: number;
@@ -148,6 +149,10 @@ export const constraints: Partial<Record<ConfigKey, readonly [number, number]>> 
     0,
     2147483647
   ],
+  "nemo_file_concurrency": [
+    0,
+    2147483647
+  ],
   "youtube_hourly_start_limit": [
     0,
     5000
@@ -230,6 +235,7 @@ export const defaultConfig: ConsoleConfig = {
   "download_task_limit": 0,
   "download_auto_reduce": false,
   "dataset_file_concurrency": 64,
+  "nemo_file_concurrency": 64,
   "youtube_hourly_start_limit": 0,
   "youtube_daily_start_limit": 0,
   "postprocess_limit": 8,

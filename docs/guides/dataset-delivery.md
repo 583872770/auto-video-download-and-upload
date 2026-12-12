@@ -20,6 +20,8 @@
 
 本地保存和金山云 KS3 都使用 `nemoarchive/data.nemoarchive.org/<站点原始相对路径>`。本地的保存根目录可配，KS3 从桶根目录起算。文件处理完后，`nemoarchive/data.nemoarchive.org/metadatas.jsonl` 记录方案二源地址、交付路径及成功或失败状态。本地多实例各自在保存目录中生成本站文件的清单。已发布清单可随原任务重试更新。重试以外的独立交付使用独立的本地保存根目录或 KS3 桶。测试处理使用实例的测试临时空间，结果在任务详情查看。
 
+在「下载实例 → 实例设置 → 组学数据」配置当前实例的文件并发。默认手动上限为 64，可切换为自动分配。页面显示受内存预算约束后的有效上限及组学数据在途文件数。保存即生效，调低上限时在途文件继续处理。
+
 已按旧目录登记文件的组学任务可在任务中心查看。需要按方案二交付时，新建组学任务。
 
 各实例使用同一发布版本和当前数据库结构。如果视频与数据集分别存表，先在同一 MySQL 上准备专用库并授权应用账号，再在所有参与实例的部署环境中配置相同的 `VIDEO_DATASET_MYSQL_SCHEMA`。目标 TOS 凭据需要桶访问、上传对象、查询对象和分片上传权限。 [当前数据合同](../development/current-schema.md) · [多实例部署](../deployment/instances.md) · [Hugging Face Storage Buckets](https://huggingface.co/docs/hub/storage-buckets) · [火山云 TOS](https://www.volcengine.com/docs/6349)

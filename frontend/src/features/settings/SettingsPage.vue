@@ -13,7 +13,7 @@ import { allFields, type Section } from './fields';
 import { validate } from './model';
 import ScopePanel from '../../components/ScopePanel.vue';
 import YouTubeSettings from './YouTubeSettings.vue';
-import HuggingFaceSettings from './HuggingFaceSettings.vue';
+import DatasetSettings from './DatasetSettings.vue';
 import MaintenanceSettings from './MaintenanceSettings.vue';
 import DiagnosticsSettings from './DiagnosticsSettings.vue';
 const instances = useInstances(),
@@ -23,6 +23,7 @@ const boot = bootstrap(),
 const sections: Array<[Section, string, string]> = [
   ['youtube', 'YouTube', '视频下载、后处理与重试'],
   ['huggingface', 'Hugging Face', '文件并发与运行状态'],
+  ['nemo', '组学数据', '文件并发与运行状态'],
   ['maintenance', '通用资源', '磁盘保护、临时空间与诊断'],
 ];
 const section = ref<Section>('youtube'),
@@ -172,7 +173,11 @@ onMounted(() => {
           <form novalidate @submit.prevent="save">
             <fieldset :disabled="busy || (!admin && section !== 'maintenance')">
               <YouTubeSettings v-if="section === 'youtube'" />
-              <HuggingFaceSettings v-else-if="section === 'huggingface'" :key="instances.epoch" />
+              <DatasetSettings
+                v-else-if="section === 'huggingface' || section === 'nemo'"
+                :key="`${section}:${instances.epoch}`"
+                :source-type="section"
+              />
               <MaintenanceSettings v-else :key="instances.epoch" />
             </fieldset>
           </form>

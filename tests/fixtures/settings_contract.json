@@ -24,6 +24,7 @@
     "download_task_limit": 0,
     "download_auto_reduce": false,
     "dataset_file_concurrency": 64,
+    "nemo_file_concurrency": 64,
     "youtube_hourly_start_limit": 0,
     "youtube_daily_start_limit": 0,
     "postprocess_limit": 8,
@@ -89,6 +90,7 @@
     "log_retention_days",
     "max_log_mb",
     "min_free_gb",
+    "nemo_file_concurrency",
     "oss_access_key_id",
     "oss_access_key_secret",
     "oss_bucket",
@@ -175,6 +177,10 @@
       5000
     ],
     "dataset_file_concurrency": [
+      0,
+      2147483647
+    ],
+    "nemo_file_concurrency": [
       0,
       2147483647
     ],
@@ -268,6 +274,7 @@
     "log_retention_days",
     "max_log_mb",
     "min_free_gb",
+    "nemo_file_concurrency",
     "postprocess_limit",
     "proxy",
     "proxy_mode",

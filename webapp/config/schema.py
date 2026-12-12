@@ -75,6 +75,7 @@ SETTINGS = MappingProxyType({
                                               persist_runtime=True, pipeline_key=True),
     'download_auto_reduce': Setting(False, persist_runtime=True, pipeline_key=True),
     'dataset_file_concurrency': Setting(64, limits=(0, 2**31 - 1)),
+    'nemo_file_concurrency': Setting(64, limits=(0, 2**31 - 1)),
     'youtube_hourly_start_limit': Setting(0, limits=(0, 5000), family='pacing'),
     'youtube_daily_start_limit': Setting(0, limits=(0, 5000), family='pacing'),
     'postprocess_limit': Setting(8, limits=(1, 8), persist_runtime=True),
@@ -122,6 +123,10 @@ def default_settings(*, family=None):
 
 # Consumer projections from the shared setting definitions.
 DEFAULTS = default_settings()
+DATASET_CONCURRENCY_KEYS = MappingProxyType({
+    'huggingface': 'dataset_file_concurrency',
+    'nemo': 'nemo_file_concurrency',
+})
 DOWNLOAD_FIELDS = {key for key, spec in SETTINGS.items() if spec.download}
 INTEGER_FIELDS = {key: spec.limits for key, spec in SETTINGS.items() if spec.limits is not None}
 TEXT_FIELDS = {key for key, spec in SETTINGS.items() if spec.value_type is str and not spec.custom}

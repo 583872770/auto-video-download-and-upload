@@ -76,10 +76,11 @@ def _item(job, meta, url):
 def merge_sources(previous, entry):
     first = previous['content_hash']
     second = entry['content_hash']
-    if (previous['path'] != entry['path'] or previous['size'] != entry['size']
-            or (first and second and first != second)):
-        raise NemoError(f"NeMO 两份清单对同一路径的文件大小或校验值不一致：{entry['path']}", retry=False)
     meta = json.loads(previous['source_meta'])
+    actual = meta.get('verified_md5')
+    if (previous['path'] != entry['path'] or previous['size'] != entry['size']
+            or (second and any(digest and digest != second for digest in (first, actual)))):
+        raise NemoError(f"NeMO 两份清单对同一路径的文件大小或校验值不一致：{entry['path']}", retry=False)
     other = json.loads(entry['source_meta'])
     meta['source_urls'] = list(dict.fromkeys(meta['source_urls'] + other['source_urls']))
     meta['md5'] = first or second
@@ -261,8 +262,10 @@ def download(item, path, guard, received=None):
                         digest.update(chunk)
                         if received:
                             received(len(chunk))
-            if remaining or (expected and digest.hexdigest() != expected):
+            actual = digest.hexdigest()
+            if remaining or (expected and actual != expected):
                 raise NemoError('NeMO 文件大小或 MD5 校验失败。', retry=False)
+            item['verified_md5'] = actual
             return url
         except requests.RequestException as error:
             last_error = error

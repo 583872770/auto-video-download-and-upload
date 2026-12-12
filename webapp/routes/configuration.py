@@ -1,4 +1,5 @@
 """Configuration HTTP endpoints."""
+from flask import request
 from webapp.helpers import get_body, json_result
 
 
@@ -16,4 +17,4 @@ def register_configuration_routes(context, configuration):
 
     @app.get('/api/config/dataset-capacity')
     def dataset_capacity():
-        return json_result(configuration.dataset_capacity())
+        return json_result(configuration.dataset_capacity(request.args.get('source_type', 'huggingface')))
