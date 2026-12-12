@@ -112,7 +112,12 @@ async function save() {
           }}</small
         >
       </div>
-      <TaskStorageEditor v-model="form.storage" dataset :destination-locked="!sourceEditable" />
+      <TaskStorageEditor
+        v-model="form.storage"
+        dataset
+        source-type="huggingface"
+        :destination-locked="!sourceEditable"
+      />
       <p class="muted">保存后，在「下载工作台」或「下载实例」为实例选择此任务。</p>
       <p v-if="error" role="alert" class="form-error">{{ error }}</p>
       <button class="primary" type="submit" :disabled="busy">

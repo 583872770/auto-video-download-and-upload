@@ -11,7 +11,8 @@ export interface DatasetInstance {
 
 export interface DatasetJob {
   id: string;
-  task_type: 'huggingface';
+  task_type: 'huggingface' | 'nemo';
+  source_type?: 'huggingface' | 'nemo';
   customer: string;
   name: string;
   source: string;

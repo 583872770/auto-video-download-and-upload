@@ -53,7 +53,6 @@ COPY app.py web_worker.py ./
 COPY Utils/ ./Utils/
 COPY webapp/ ./webapp/
 COPY templates/ ./templates/
-COPY static/ ./static/
 COPY --from=frontend-build /build/static/frontend /app/static/frontend
 COPY scripts/login_youtube.py ./scripts/login_youtube.py
 COPY scripts/migrate_mysql.py ./scripts/migrate_mysql.py

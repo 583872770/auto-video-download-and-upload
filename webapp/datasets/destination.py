@@ -1,11 +1,13 @@
 """数据集目的地与任务配置之间的转换，以及本地和 OSS 发布。"""
 from contextlib import closing
 import errno
+import json
 import os
 import shutil
 import tempfile
 from functools import partial
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from urllib.parse import urlsplit
 
 from webapp import task_storage
 from webapp.datasets.cleanup import track_upload, workspace_task
@@ -215,6 +217,27 @@ def publish_to_ks3(store, settings, job, item, storage, token, guard, received):
                     ks3_storage.write_file(client, bucket, key, temporary, size, guard, metadata, content_type, track=track)
 
         ks3_storage.checked_publish(client, bucket, key, size, metadata, write)
+
+
+def publish_nemo(store, settings, job, item, storage, guard, received):
+    """Stage one Nemo object, verify its MD5, then publish to the selected store."""
+    from webapp.datasets import nemo
+    from webapp.disk_budget import DiskBudget
+    from webapp.ks3_storage import checked_publish, open_ks3, write_file
+
+    if storage['storage_mode'] != 'ks3':
+        raise TransferError('NeMO 任务当前必须选择金山云 KS3 保存。', retry=False)
+    with DiskBudget(store.directory, settings()[0]).lease(
+            'downloads', task=workspace_task(job['id']), reserve=max(MIB, item['size'])) as lease:
+        temporary = lease.path / 'payload'
+        nemo.download(item, temporary, guard, received)
+        source_host = urlsplit(json.loads(item['source_meta'])['source_url']).netloc or 'portal.nemoarchive.org'
+        key = '/'.join(filter(None, ('nemoarchive', source_host, item['path'])))
+        metadata = {'nemo-md5': item['content_hash'], 'frameflow-artifact': item['path_hash']}
+        with closing(open_ks3(storage)) as client:
+            checked_publish(client, storage['ks3_bucket'], key, item['size'], metadata,
+                lambda: write_file(client, storage['ks3_bucket'], key, temporary, item['size'],
+                                   guard, metadata, item.get('content_type')))
 
 
 DATASET_DESTINATIONS = {

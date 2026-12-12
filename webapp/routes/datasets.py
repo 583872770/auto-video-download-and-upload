@@ -6,6 +6,7 @@ from sqlalchemy import select
 from werkzeug.exceptions import Conflict, Forbidden
 
 from webapp.datasets import io
+from webapp.datasets import nemo
 from webapp import task_storage
 from webapp.account_secrets import AccountSecrets
 from webapp.database import (batches, dataset_job_profiles as profiles, dataset_jobs as jobs,
@@ -45,6 +46,11 @@ def validate_task_settings(data):
         raise ValueError('请在下载工作台或下载实例选择任务，并在实例设置中配置文件并发。')
 
 
+def validate_nemo_storage(source_kind, storage):
+    if source_kind == 'nemo' and storage['storage_mode'] != 'ks3':
+        raise ValueError('组学数据（NeMO）任务必须交付到金山云 KS3。')
+
+
 def register_datasets(app, store):
     def choices(db):
         if not store.fleet:
@@ -68,6 +74,9 @@ def register_datasets(app, store):
         administrator()
         data = form()
         try:
+            if data.get('source_type', 'huggingface') == 'nemo':
+                nemo.source_type(field(data, 'nemo_source_type', 32, required=True))
+                return jsonify(files=None, bytes=None)
             return jsonify(io.bucket_info(io.source_id(field(data, 'source', 400, required=True)),
                                           field(data, 'hf_token', 2048)))
         except io.TransferError as error:
@@ -79,8 +88,13 @@ def register_datasets(app, store):
         data = form()
         validate_task_settings(data)
         identity = uuid.uuid4().hex
-        source = io.source_id(field(data, 'source', 400, required=True))
+        source_kind = data.get('source_type', 'huggingface')
+        if source_kind not in ('huggingface', 'nemo'):
+            raise ValueError('不支持的任务类型。')
+        source = (io.source_id(field(data, 'source', 400, required=True)) if source_kind == 'huggingface'
+                  else nemo.source_type(field(data, 'nemo_source_type', 32, required=True)))
         storage = task_storage.normalize(data.get('storage'))
+        validate_nemo_storage(source_kind, storage)
         secret = dict(hf_token=field(data, 'hf_token', 2048), storage=storage)
         secrets = AccountSecrets()
         customer = field(data, 'customer', 200, required=True)
@@ -90,6 +104,7 @@ def register_datasets(app, store):
             db.execute(batches.insert().values(id=identity, seq=store.db.sequence(db, 'batch'),
                                                created_at=stamp(), name=name))
             db.execute(jobs.insert().values(**destination(storage), id=identity, source=source,
+                source_type=source_kind,
                 name=name, state='draft', created_at=clock(db, store),
                 key_id=secrets.key_id, secrets_ciphertext=secrets.encrypt(identity, secret)))
             db.execute(profiles.insert().values(job_id=identity, customer=customer,
@@ -105,7 +120,7 @@ def register_datasets(app, store):
         fields = ('seq', 'path', 'size', 'state', 'instance_id', 'attempts', 'error')
         with store.connect() as db:
             if not db.execute(select(jobs.c.id).where(jobs.c.id == identity, jobs.c.state != 'deleted')).scalar():
-                abort(404, description='Hugging Face 任务不存在。')
+                abort(404, description='数据集任务不存在。')
             rows = db.execute(select(*(objects.c[k] for k in fields)).where(
                 objects.c.job_id == identity, objects.c.state == mode, objects.c.seq > after)
                 .order_by(objects.c.seq).limit(51)).mappings().all()
@@ -136,6 +151,7 @@ def register_datasets(app, store):
                 secret = secrets.decrypt(row)
                 previous = storage_settings(row, secret)
                 storage = task_storage.normalize(data.get('storage'), previous)
+                validate_nemo_storage(row['source_type'], storage)
                 # 一个清单的核验结果绑定保存位置，开工后只能更新任务信息和凭据。
                 locked = {'storage_mode', 'path', 'dir', 'oss_endpoint', 'oss_bucket', 'oss_prefix',
                           'tos_region', 'tos_bucket', 'tos_prefix',
@@ -143,7 +159,10 @@ def register_datasets(app, store):
                 if row['state'] != 'draft' and any(storage[key] != previous.get(key, '') for key in locked):
                     raise Conflict('任务已经启动。请新建任务以更换保存方式或目标位置。')
                 if row['state'] == 'draft':
-                    source = io.source_id(field({**row, **data}, 'source', 400, required=True))
+                    if row['source_type'] == 'nemo':
+                        source = nemo.source_type(field({**row, **data}, 'nemo_source_type', 32, required=True))
+                    else:
+                        source = io.source_id(field({**row, **data}, 'source', 400, required=True))
                     change.update(destination(storage), source=source)
                 secret = dict(hf_token=field(data, 'hf_token', 2048) or secret.get('hf_token', ''), storage=storage)
                 change.update(key_id=secrets.key_id, secrets_ciphertext=secrets.encrypt(identity, secret))

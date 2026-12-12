@@ -26,7 +26,7 @@ async function submit() {
   error.value = '';
   try {
     const endpoint =
-      props.job.task_type === 'huggingface'
+      props.job.task_type === 'huggingface' || props.job.task_type === 'nemo'
         ? datasetEndpoint + '/' + props.job.id
         : jobEndpoint(props.job.id);
     await api.request(endpoint + (props.action === 'delete' ? '/control' : '/videos/remove'), {
@@ -60,14 +60,16 @@ async function submit() {
         job.customer +
         ' / ' +
         job.name +
-        (job.task_type === 'huggingface' ? ' / ' + job.id.slice(0, 8) : '')
+        (job.task_type === 'huggingface' || job.task_type === 'nemo'
+          ? ' / ' + job.id.slice(0, 8)
+          : '')
       "
       description="操作作用于此任务及承接它的全部实例。"
     />
     <p v-if="action === 'clear'" class="notice">
       清空会暂停此任务并取消未完成导入，历史账单和磁盘文件保留。
     </p>
-    <p v-else-if="job.task_type === 'huggingface'" class="notice">
+    <p v-else-if="job.task_type === 'huggingface' || job.task_type === 'nemo'" class="notice">
       请先暂停正在运行的任务，并等待在途文件处理完毕。删除后任务立即下线，后台清理任务资料、临时文件和未完成上传。离线实例恢复后继续清理。已交付文件和历史回执保留。此操作无法撤销。
     </p>
     <p v-else class="notice">

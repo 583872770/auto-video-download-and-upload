@@ -10,6 +10,7 @@ import TaskDetailLayout from './TaskDetailLayout.vue';
 import TaskConfirmation from './TaskConfirmation.vue';
 import { jobEndpoint, type CustomerTask } from './contracts';
 import DatasetJobForm from './DatasetJobForm.vue';
+import NemoJobForm from './NemoJobForm.vue';
 import {
   datasetBytes,
   datasetEndpoint,
@@ -33,7 +34,8 @@ const deleting = ref(false);
 const admin = !bootstrap().role || bootstrap().role === 'admin';
 const endpoint = computed(() => datasetEndpoint + '/' + route.params.id);
 const detail = useResource<DatasetJob>();
-if (props.initialJob.task_type === 'huggingface') detail.data.value = props.initialJob;
+if (props.initialJob.task_type === 'huggingface' || props.initialJob.task_type === 'nemo')
+  detail.data.value = props.initialJob;
 const instances = useResource<{ items: DatasetInstance[] }>();
 const files = useResource<{ items: DatasetFile[]; next_cursor: number | null }>();
 const tabs = {
@@ -113,7 +115,7 @@ const rate = computed(() => {
 
 <template>
   <TaskDetailLayout
-    source="huggingface"
+    :source="job?.task_type || 'huggingface'"
     :task="job"
     :status="job && datasetStatus(job)"
     :error="detail.error.value"
@@ -127,8 +129,8 @@ const rate = computed(() => {
         <h2>处理结果</h2>
         <p>{{ datasetStatus(job) }} · {{ storageNames[job.storage_mode] }}</p>
         <dl>
-          <dt>源 Bucket</dt>
-          <dd>{{ job.source }}</dd>
+          <dt>数据来源</dt>
+          <dd>{{ job.task_type === 'nemo' ? 'NeMO ' + job.source : job.source }}</dd>
           <template v-if="isCloudStorage(job.storage_mode)"
             ><dt>目标位置</dt>
             <dd>
@@ -139,7 +141,12 @@ const rate = computed(() => {
             <dt>本地目录</dt>
             <dd>
               {{
-                [job.storage.path.replace(/[\\/]+$/, ''), job.storage.dir, 'huggingface', job.id]
+                [
+                  job.storage.path.replace(/[\\/]+$/, ''),
+                  job.storage.dir,
+                  job.task_type === 'nemo' ? 'nemo' : 'huggingface',
+                  job.id,
+                ]
                   .filter(Boolean)
                   .join('/')
               }}
@@ -216,7 +223,8 @@ const rate = computed(() => {
       </section>
       <section v-if="tab === 'settings'" class="card">
         <h2>任务信息与保存设置</h2>
-        <DatasetJobForm :job="job" @saved="saved" />
+        <DatasetJobForm v-if="job.task_type === 'huggingface'" :job="job" @saved="saved" />
+        <NemoJobForm v-else :job="job" @saved="saved" />
         <button class="danger" @click="deleting = true">删除任务</button>
       </section>
       <TaskConfirmation

@@ -41,6 +41,10 @@ def dataset_details(jobs, db, identities):
     return catalog_rows(db, identities)
 
 
+def dataset_details_for(kind, jobs, db, identities):
+    return [row for row in dataset_details(jobs, db, identities) if row['task_type'] == kind]
+
+
 def video_detail(jobs, identity):
     value = jobs.detail(identity)
     return value if value and not value['deleted'] else None
@@ -50,6 +54,11 @@ def dataset_detail(jobs, identity):
     with jobs.store.connect() as db:
         values = dataset_details(jobs, db, [identity])
     return values[0] if values else None
+
+
+def dataset_detail_for(kind, jobs, identity):
+    value = dataset_detail(jobs, identity)
+    return value if value and value['task_type'] == kind else None
 
 
 def video_receipts(statistics, db, scope, start, end):
@@ -70,8 +79,18 @@ SOURCES = {
                          video_details, video_detail, video_receipts),
     'huggingface': TaskSource(dataset_jobs, dataset_job_profiles, dataset_job_profiles.c.job_id,
                              dataset_job_profiles.c.customer,
-                             lambda lifecycle: and_(lifecycle == 'active', dataset_jobs.c.state != 'deleted'),
-                             dataset_details, dataset_detail, dataset_receipts),
+                             lambda lifecycle: and_(lifecycle == 'active', dataset_jobs.c.state != 'deleted',
+                                                     dataset_jobs.c.source_type == 'huggingface'),
+                             lambda jobs, db, ids: dataset_details_for('huggingface', jobs, db, ids),
+                             lambda jobs, identity: dataset_detail_for('huggingface', jobs, identity),
+                             dataset_receipts),
+    'nemo': TaskSource(dataset_jobs, dataset_job_profiles, dataset_job_profiles.c.job_id,
+                       dataset_job_profiles.c.customer,
+                       lambda lifecycle: and_(lifecycle == 'active', dataset_jobs.c.state != 'deleted',
+                                               dataset_jobs.c.source_type == 'nemo'),
+                       lambda jobs, db, ids: dataset_details_for('nemo', jobs, db, ids),
+                       lambda jobs, identity: dataset_detail_for('nemo', jobs, identity),
+                       dataset_receipts),
 }
 
 

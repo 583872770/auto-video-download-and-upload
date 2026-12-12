@@ -18,7 +18,8 @@ def public(row, assigned):
     storage = json.loads(saved) if saved else task_storage.public(storage_settings(row, {}))
     if not saved and row['storage_mode'] == 'tos':
         storage.update(tos_access_key_id_configured=True, tos_access_key_secret_configured=True)
-    return {key: row[key] for key in keys} | dict(task_type='huggingface', storage=storage,
+    kind = 'nemo' if row['source_type'] == 'nemo' else 'huggingface'
+    return {key: row[key] for key in keys} | dict(task_type=kind, storage=storage,
         paused=int(row['paused'] or 'running' not in assigned))
 
 
@@ -31,7 +32,7 @@ def catalog_rows(db, ids):
         return []
     assigned = {}
     for job_id, state in db.execute(select(assignments.c.job_id, assignments.c.dataset_state).where(
-            assignments.c.task_type == 'huggingface', assignments.c.job_id.in_(ids)).distinct()):
+            assignments.c.task_type.in_(['huggingface', 'nemo']), assignments.c.job_id.in_(ids)).distinct()):
         assigned.setdefault(job_id, set()).add(state)
     return [public(row, assigned.get(row['id'], set())) for row in
             db.execute(display_jobs.where(jobs.c.id.in_(ids), jobs.c.state != 'deleted')).mappings()]
@@ -40,13 +41,13 @@ def catalog_rows(db, ids):
 def instance_rows(db, now):
     running = dict(db.execute(select(objects.c.instance_id, func.count()).join(assignments,
         (objects.c.instance_id == assignments.c.instance_id) & (objects.c.job_id == assignments.c.job_id))
-        .where(assignments.c.task_type == 'huggingface', objects.c.state == 'running', objects.c.lease_until > now)
+        .where(assignments.c.task_type.in_(['huggingface', 'nemo']), objects.c.state == 'running', objects.c.lease_until > now)
         .group_by(objects.c.instance_id)).all())
     rows = db.execute(select(assignments.c.instance_id, assignments.c.dataset_state.label('selection_state'), jobs.c.id,
-        jobs.c.name, jobs.c.state, jobs.c.paused, jobs.c.error, jobs.c.scan_instance_id, jobs.c.scan_until,
+        jobs.c.name, jobs.c.source_type, jobs.c.state, jobs.c.paused, jobs.c.error, jobs.c.scan_instance_id, jobs.c.scan_until,
         func.coalesce(profiles.c.customer, '').label('customer')).join(jobs, jobs.c.id == assignments.c.job_id)
         .outerjoin(profiles, profiles.c.job_id == jobs.c.id)
-        .where(assignments.c.task_type == 'huggingface')).mappings()
+        .where(assignments.c.task_type.in_(['huggingface', 'nemo']))).mappings()
     result = {}
     for row in rows:
         identity = row['instance_id']
@@ -55,7 +56,7 @@ def instance_rows(db, now):
         paused = bool(row['paused'] or row['selection_state'] != 'running' or row['state'] not in DATASET_ACTIVE_STATES)
         stopping = row['selection_state'] == 'stopping'
         result[identity] = dict(selected_job=dict(id=row['id'], name=row['name'], customer=row['customer'],
-            task_type='huggingface', state=row['state']), paused=paused, running=files + int(scanning),
+            task_type=('nemo' if row['source_type'] == 'nemo' else 'huggingface'), state=row['state']), paused=paused, running=files + int(scanning),
             scanning=scanning,
             transferring=files, stop_requested=stopping, cleaning_temporary=stopping and bool(files or scanning),
             error=row['error'] or '')

@@ -3,7 +3,11 @@ import { computed } from 'vue';
 import type { DeliverySpec } from '../delivery/model';
 import { cloudStorageModes, storageNames } from './storageChoices';
 const storage = defineModel<DeliverySpec['storage']>({ required: true });
-const props = defineProps<{ dataset?: boolean; destinationLocked?: boolean }>();
+const props = defineProps<{
+  dataset?: boolean;
+  destinationLocked?: boolean;
+  sourceType?: 'huggingface' | 'nemo';
+}>();
 const modes = [
   ['local', '保存到执行实例的磁盘'],
   ['oss', '上传到阿里云 OSS'],
@@ -11,6 +15,9 @@ const modes = [
   ['ks3', '上传到金山云 KS3'],
   ['test', '使用测试临时空间，保留处理结果'],
 ];
+const availableModes = computed(() =>
+  props.sourceType === 'nemo' ? modes.filter(([mode]) => mode === 'ks3') : modes,
+);
 const showLocalPath = computed(
   () =>
     storage.value.storage_mode === 'local' ||
@@ -20,7 +27,11 @@ const directory = computed(() =>
   [
     storage.value.path.replace(/[\\/]+$/, ''),
     storage.value.dir.replace(/^[\\/]+|[\\/]+$/g, ''),
-    props.dataset ? 'huggingface/{任务ID}' : storage.value.shard_downloads ? '{视频ID}' : '',
+    props.dataset
+      ? `${props.sourceType === 'nemo' ? 'nemo' : 'huggingface'}/{任务ID}`
+      : storage.value.shard_downloads
+        ? '{视频ID}'
+        : '',
   ]
     .filter(Boolean)
     .join('/'),
@@ -45,7 +56,7 @@ const objectStore = computed(() => (cloud.value === 'ks3' ? 'ks3' : 'tos'));
     </div>
     <div class="storage-mode-options">
       <label
-        v-for="[value, help] in modes"
+        v-for="[value, help] in availableModes"
         :key="value"
         class="choice"
         :class="{ selected: storage.storage_mode === value }"

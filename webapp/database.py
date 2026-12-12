@@ -14,6 +14,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.pool import NullPool
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.schema import CreateColumn
 from sqlalchemy.sql.expression import ColumnElement
 from webapp.schema_comments import apply_schema_comments
 
@@ -240,6 +241,7 @@ dataset_jobs = Table('dataset_jobs', metadata,
     Column('id', String(32), primary_key=True),
     Column('name', String(100), nullable=False),
     Column('source', String(256), nullable=False),
+    Column('source_type', String(16), nullable=False, server_default='huggingface'),
     Column('region', String(64), nullable=False),
     Column('bucket', String(63), nullable=False),
     Column('prefix', Text, nullable=False),
@@ -270,8 +272,8 @@ download_instance_tasks = Table('download_instance_tasks', metadata,
     Column('task_type', String(16), nullable=False),
     Column('dataset_state', String(16)),
     CheckConstraint("(task_type = 'youtube' AND dataset_state IS NULL) OR "
-                    "(task_type = 'huggingface' AND dataset_state IS NOT NULL AND "
-                    "dataset_state IN ('paused', 'running', 'stopping'))", name='ck_download_instance_task_source'))
+                    "(task_type IN ('huggingface', 'nemo') AND dataset_state IS NOT NULL AND "
+                    "dataset_state IN ('paused', 'running', 'stopping'))", name='ck_download_instance_task_source_v2'))
 Index('ix_download_instance_tasks_job', download_instance_tasks.c.job_id, download_instance_tasks.c.task_type)
 dataset_objects = Table('dataset_objects', metadata,
     Column('seq', BigInteger().with_variant(Integer, 'sqlite'), primary_key=True, autoincrement=True),
@@ -279,6 +281,7 @@ dataset_objects = Table('dataset_objects', metadata,
     Column('path_hash', String(64), nullable=False),
     Column('path', Text, nullable=False),
     Column('content_hash', String(64), nullable=False),
+    Column('source_meta', Text, nullable=False, server_default=text("('{}')")),
     Column('size', BigInteger, nullable=False),
     Column('content_type', String(255)),
     Column('state', String(16), nullable=False, server_default='queued'),
@@ -719,9 +722,36 @@ class Database:
         # Startup uses NullPool on MySQL; reuse one connection for reflection
         # instead of paying a remote handshake for every table inspection.
         with engine.connect() as connection:
+            self._migrate_dataset_columns(connection)
             self.validate_schema(connection)
         metadata.create_all(engine)
         with engine.begin() as db:
             stamp = datetime.now().astimezone().isoformat(timespec='seconds')
             for key, value in BOOTSTRAP_SETTINGS.items():
                 self.ensure(db, settings, {'key': key, 'value': stamp if value is None else value})
+
+    def _migrate_dataset_columns(self, connection):
+        """用带默认值的新列接入 NeMO，保留现有任务和对象记录。"""
+        if connection.dialect.name != 'mysql':
+            return
+        inspector = inspect(connection)
+        preparer = connection.dialect.identifier_preparer
+        for column in (dataset_jobs.c.source_type, dataset_objects.c.source_meta):
+            table = column.table
+            if not inspector.has_table(table.name, schema=table.schema):
+                continue
+            columns = inspector.get_columns(table.name, schema=table.schema)
+            if column.name not in {entry['name'] for entry in columns}:
+                definition = CreateColumn(column).compile(dialect=connection.dialect)
+                connection.exec_driver_sql(f'ALTER TABLE {preparer.format_table(table)} ADD COLUMN {definition}')
+        table = download_instance_tasks
+        if not inspector.has_table(table.name, schema=table.schema):
+            return
+        checks = {entry['name'] for entry in inspector.get_check_constraints(table.name, schema=table.schema)}
+        previous = 'ck_download_instance_task_source'
+        if previous in checks:
+            check = next(item for item in table.constraints if isinstance(item, CheckConstraint))
+            # 原子替换约束，升级中断时可从上一次已提交的 DDL 继续执行。
+            definition = connection.dialect.ddl_compiler(connection.dialect, None).process(check)
+            connection.exec_driver_sql(f'ALTER TABLE {preparer.format_table(table)} '
+                                       f'DROP CHECK {preparer.quote(previous)}, ADD {definition}')

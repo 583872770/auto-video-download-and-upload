@@ -12,7 +12,7 @@ from webapp.source_admission import DATASET_ACTIVE_STATES, dataset_in_flight, re
 
 def selected_dataset(db, instance, *, lock=False):
     identity = db.execute(select(assignments.c.job_id)
-        .where(assignments.c.instance_id == instance, assignments.c.task_type == 'huggingface')).scalar_one_or_none()
+        .where(assignments.c.instance_id == instance, assignments.c.task_type.in_(['huggingface', 'nemo']))).scalar_one_or_none()
     statement = select(jobs).where(jobs.c.id == identity)
     if not identity:
         return None
@@ -23,7 +23,7 @@ def delete_job(db, store, job, confirmation):
     if confirmation != job['name']:
         raise ValueError('请输入完整任务名称确认删除。')
     identity = job['id']
-    selected = (assignments.c.job_id == identity) & (assignments.c.task_type == 'huggingface')
+    selected = (assignments.c.job_id == identity) & assignments.c.task_type.in_(['huggingface', 'nemo'])
     accepting = job['state'] in DATASET_ACTIVE_STATES and not job['paused'] and db.execute(
         select(assignments.c.instance_id).where(selected, assignments.c.dataset_state == 'running').limit(1)
     ).first()
@@ -60,12 +60,12 @@ def control(db, store, job, instance, action):
     # 调用方先取得来源切换锁，再锁任务行。领取和结算都先锁任务行，切换时不会漏过在途租约。
     identity = job['id']
     selected = selection(db, instance)
-    same = selected and selected['task_type'] == 'huggingface' and selected['job_id'] == identity
+    same = selected and selected['job_id'] == identity
     state = job['state']
     now = database_time(db, store.db.mysql)
     if action in ('pause', 'stop'):
         if not same or state not in DATASET_ACTIVE_STATES:
-            raise Conflict('当前实例没有在执行此 Hugging Face 任务。')
+            raise Conflict('当前实例没有在执行此任务。')
         if selected['dataset_state'] != 'stopping' or action == 'stop':
             db.execute(assignments.update().where(assignments.c.instance_id == instance)
                        .values(dataset_state='stopping' if action == 'stop' else 'paused'))
@@ -89,7 +89,7 @@ def control(db, store, job, instance, action):
     require_dataset_idle(db, store, [instance], except_job=identity)
     if same and selected['dataset_state'] == 'stopping' and db.execute(select(jobs.c.id).where(
             jobs.c.id == identity, dataset_in_flight(now, [instance]))).first():
-        raise Conflict('正在清理当前实例的 Hugging Face 临时文件，请稍后启动。')
+        raise Conflict('正在清理当前实例的数据集临时文件，请稍后启动。')
 
     changes = dict(paused=0, error=None)
     if retry:
@@ -99,7 +99,7 @@ def control(db, store, job, instance, action):
     elif state in ('draft', 'scan_failed'):
         changes.update(state='scanning', scan_until=0)
     db.execute(jobs.update().where(jobs.c.id == identity).values(**changes))
-    assign(db, store, instance, identity, 'huggingface', dataset_state='running')
+    assign(db, store, instance, identity, 'nemo' if job['source_type'] == 'nemo' else 'huggingface', dataset_state='running')
     if not same or selected['dataset_state'] != 'running' or job['paused'] or state not in DATASET_ACTIVE_STATES:
         start_session(db, store, identity, instance, now)
     if node:

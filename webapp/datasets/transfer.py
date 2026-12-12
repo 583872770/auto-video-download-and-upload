@@ -7,7 +7,7 @@ from contextlib import closing, contextmanager
 
 from sqlalchemy import and_, or_, select
 
-from webapp.datasets import io, metrics, stream
+from webapp.datasets import io, metrics, stream, nemo
 from webapp.account_secrets import AccountSecrets
 from webapp.config.schema import DEFAULTS
 from webapp.database import dataset_delivery_receipts
@@ -50,7 +50,7 @@ def selection(store, instance):
     with store.connect() as db:
         return db.execute(select(jobs.c.id, jobs.c.state, jobs.c.paused, assignments.c.dataset_state.label('selection_state'))
             .join(assignments, assignments.c.job_id == jobs.c.id)
-            .where(assignments.c.instance_id == instance, assignments.c.task_type == 'huggingface')).first()
+            .where(assignments.c.instance_id == instance, assignments.c.task_type.in_(['huggingface', 'nemo']))).first()
 
 
 def current_instance(db, store):
@@ -67,7 +67,7 @@ def claim(store, job_id):
         # 所有对象结算与认领都先锁任务行。分页、下载和上传均在事务外执行。
         job = db.execute(select(jobs).where(jobs.c.id == job_id).with_for_update()).mappings().first()
         instance = current_instance(db, store)
-        assigned = db.execute(select(assignments.c.dataset_state).where(assignments.c.task_type == 'huggingface',
+        assigned = db.execute(select(assignments.c.dataset_state).where(assignments.c.task_type.in_(['huggingface', 'nemo']),
             assignments.c.job_id == job_id, assignments.c.instance_id == instance)).scalar()
         if not job or job['paused'] or assigned != 'running':
             return None
@@ -207,7 +207,7 @@ def settle(store, job, item, owner, error=None, *, space=False, destination_bloc
             parent = 'failed' if failed else 'complete'
         if destination_blocked:
             db.execute(assignments.update().where(assignments.c.job_id == job['id'],
-                assignments.c.task_type == 'huggingface', assignments.c.dataset_state == 'running')
+                assignments.c.task_type.in_(['huggingface', 'nemo']), assignments.c.dataset_state == 'running')
                 .values(dataset_state='paused'))
         db.execute(target.values(state=parent, busy=saved['busy'] - 1,
             completed=completed, failed=failed,
@@ -256,12 +256,20 @@ def run_one(store, settings, claimed, received=None, cancellation=None):
                 if mode == 'tos' and job['cursor'] is None:
                     with closing(io.tos_client(job, secret)) as client:
                         client.head_bucket(job['bucket'])
-                entries, cursor = io.source_page(job, token)
+                entries, cursor = (nemo.page(job) if job['source_type'] == 'nemo' else io.source_page(job, token))
                 guard()
                 save_page(store, job, owner, entries, cursor)
                 return
             if mode == 'test':
-                verify_source(store, settings, job, item, token, guard, on_received)
+                if job['source_type'] == 'nemo':
+                    with DiskBudget(store.directory, settings()[0]).lease(
+                            'test', task=workspace_task(job['id']), reserve=max(io.MIB, item['size'])) as lease:
+                        nemo.download(item, lease.path / 'payload', guard, on_received)
+                else:
+                    verify_source(store, settings, job, item, token, guard, on_received)
+            elif job['source_type'] == 'nemo':
+                from webapp.datasets.destination import publish_nemo
+                publish_nemo(store, settings, job, item, storage, guard, on_received)
             else:
                 publish = DATASET_DESTINATIONS[mode]
                 publish(store, settings, job, item, storage, token, guard, on_received)
@@ -273,6 +281,8 @@ def run_one(store, settings, claimed, received=None, cancellation=None):
             raise
         except io.TransferError as failure:
             error = failure
+        except nemo.NemoError as failure:
+            error = io.TransferError(str(failure), retry=failure.retry)
         except DiskPressure as failure:
             error = io.TransferError(str(failure))
             space = True

@@ -36,7 +36,7 @@ def dataset_in_flight(now, instance_ids):
 def active_datasets(now, instance_ids):
     return select(dataset_jobs.c.id, dataset_jobs.c.name, dataset_jobs.c.paused).join(
         assignments, assignments.c.job_id == dataset_jobs.c.id).where(
-        assignments.c.task_type == 'huggingface', assignments.c.instance_id.in_(instance_ids),
+        assignments.c.task_type.in_(['huggingface', 'nemo']), assignments.c.instance_id.in_(instance_ids),
         dataset_jobs.c.state.in_(DATASET_ACTIVE_STATES),
         or_((dataset_jobs.c.paused == 0) & (assignments.c.dataset_state == 'running'),
             dataset_in_flight(now, instance_ids)))
@@ -51,7 +51,7 @@ def require_dataset_idle(db, store, instance_ids, *, except_job=None):
         active = active.where(dataset_jobs.c.id != except_job)
     job = db.execute(active.limit(1)).first()
     if job:
-        raise Conflict(f'执行实例上的 Hugging Face 任务「{job.name}」仍在运行。请先暂停领取，等在途文件处理完毕后再启动。')
+        raise Conflict(f'执行实例上的数据集任务「{job.name}」仍在运行。请先暂停领取，等在途文件处理完毕后再启动。')
 
 
 def video_postprocessing(db, instance_ids=None):

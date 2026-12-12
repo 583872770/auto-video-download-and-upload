@@ -29,6 +29,29 @@ TOS = dict(storage_mode='tos', tos_region='cn-beijing', tos_bucket='customer-buc
 class DatasetPageTests(unittest.TestCase):
     setUp = test_scale.ScaleTests.setUp
 
+    def test_nemo_portal_mode_uses_portal_scanner_after_start(self):
+        data = dict(source_type='nemo', nemo_source_type='portal', customer='Fixture', name='NeMO', storage=dict(
+            storage_mode='ks3', ks3_endpoint='ks3-cn-beijing.ksyuncs.com', ks3_region='BEIJING',
+            ks3_bucket='fixture-bucket', ks3_access_key_id='fixture-key', ks3_access_key_secret='fixture-secret'))
+        endpoint = '/api/jobs/datasets'
+        with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
+            created = self.client.post(endpoint, json=data, headers=self.headers)
+            self.assertEqual(created.status_code, 201, created.json)
+            identity = created.json['id']
+            self.assertEqual(self.client.get(f'/api/jobs/{identity}').json['task_type'], 'nemo')
+            listing = self.client.get('/api/jobs/catalog').json['items']
+            self.assertEqual([(item['id'], item['task_type']) for item in listing], [(identity, 'nemo')])
+            selection = self.client.put('/api/jobs/workbench/selection', headers=self.headers,
+                json={'job_id': identity, 'expected_job_id': None})
+            self.assertEqual(selection.status_code, 200, selection.json)
+            started = self.client.post(f'{endpoint}/{identity}/control', headers=self.headers, json={'action': 'start'})
+            self.assertEqual(started.status_code, 200, started.json)
+            with patch('webapp.datasets.nemo.portal_page', return_value=([], None)) as portal, \
+                 patch('webapp.datasets.nemo.directory_page') as directory:
+                run_one(self.store, lambda: ({}, self.root), claim(self.store, identity))
+            portal.assert_called_once()
+            directory.assert_not_called()
+
     def test_delete_draft_only_removes_the_confirmed_task(self):
         data = dict(source='nvidia/fixture', customer='Fixture', name='Same name', storage={'storage_mode': 'test'})
         with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):

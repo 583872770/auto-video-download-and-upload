@@ -219,7 +219,9 @@ class Workbench:
                 db.execute(assignments.delete().where(assignments.c.instance_id == instance))
             elif db.execute(select(dataset_jobs.c.id).where(dataset_jobs.c.id == job_id,
                     dataset_jobs.c.state != 'deleted')).scalar_one_or_none():
-                assign(db, self.store, instance, job_id, 'huggingface', dataset_state='paused')
+                task_type = db.execute(select(dataset_jobs.c.source_type).where(dataset_jobs.c.id == job_id)).scalar_one()
+                assign(db, self.store, instance, job_id,
+                      'nemo' if task_type == 'nemo' else 'huggingface', dataset_state='paused')
             else:
                 self.jobs.require(db, job_id)
                 assign(db, self.store, instance, job_id, 'youtube')
@@ -385,7 +387,8 @@ def attach_dataset(store, value, preview, instance, *, summary_only=False):
         selected = db.execute(select(dataset_jobs.c.id, dataset_jobs.c.state, dataset_jobs.c.paused,
             assignments.c.dataset_state.label('selection_state'), dataset_in_flight(now, [instance]).label('in_flight'))
             .join(assignments, assignments.c.job_id == dataset_jobs.c.id)
-            .where(assignments.c.instance_id == instance, assignments.c.task_type == 'huggingface')).first()
+            .where(assignments.c.instance_id == instance,
+                   assignments.c.task_type.in_(['huggingface', 'nemo']))).first()
         if selected:
             value['selected_job_id'] = selected.id
         if not summary_only and preview and value['job']:

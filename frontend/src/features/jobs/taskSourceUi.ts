@@ -18,6 +18,13 @@ export const taskSourceUi = {
     afterCreateTab: '',
     createHint: '创建后进入任务详情确认配置，再从下载工作台选择实例并启动。',
   },
+  nemo: {
+    detail: defineAsyncComponent(() => import('./DatasetJobDetail.vue')),
+    form: defineAsyncComponent(() => import('./NemoJobForm.vue')),
+    adminOnly: true,
+    afterCreateTab: '',
+    createHint: '优先读取 NeMO Portal，任务完成后按项目和模态写入 KS3。',
+  },
 } satisfies Record<
   TaskSource,
   {
