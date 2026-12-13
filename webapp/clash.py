@@ -11,11 +11,10 @@ from pathlib import Path
 import secrets
 import re
 import socket
-import ssl
 import subprocess
 import threading
 import time
-from urllib.error import HTTPError, URLError
+from urllib.error import URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
@@ -29,7 +28,8 @@ TEST_URL = 'https://www.gstatic.com/generate_204'
 MAX_SUBSCRIPTION = 5 * 1024 * 1024
 MAX_SUBSCRIPTIONS = 20
 MAX_WORKERS = 96
-MAX_LISTENERS = MAX_WORKERS + 16  # parser routes cannot be changed by transfer workers
+FIRST_WORKER_LISTENER = MAX_WORKERS + 16
+MAX_LISTENERS = FIRST_WORKER_LISTENER + 1
 _manager_locks = {}
 _manager_locks_guard = threading.Lock()
 _core_children = {}
@@ -698,9 +698,8 @@ class ClashManager:
     def for_worker(self, slot):
         if type(slot) is not int or not 0 <= slot < MAX_WORKERS:
             raise ValueError(f'下载槽编号必须为 0 到 {MAX_WORKERS - 1}。')
-        if slot == 0:
-            return self
-        return ClashManager(self.directory, binary=self.binary, worker_slot=slot)
+        # 实例默认出口不参与视频轮换。首个视频进程使用独立监听口，保留其他进程的槽位。
+        return ClashManager(self.directory, binary=self.binary, worker_slot=slot or FIRST_WORKER_LISTENER)
 
     def for_parser(self, slot):
         if type(slot) is not int or not 0 <= slot < 16:
@@ -743,32 +742,6 @@ class ClashManager:
                     self.testing['running'] = False
 
         threading.Thread(target=run, name='clash-node-delays', daemon=True).start()
-
-    def test_youtube(self):
-        snapshot = self.snapshot()
-        opener = build_opener(ProxyHandler({'http': snapshot['proxy'], 'https': snapshot['proxy']}))
-        start = time.monotonic()
-        try:
-            with opener.open(Request('https://www.youtube.com/generate_204', headers={'User-Agent': 'Mozilla/5.0'}), timeout=12) as response:
-                if response.status not in (200, 204):
-                    raise ClashError(f'YouTube 测试收到 HTTP {response.status}，尚未确认访问正常；此结果不代表节点离线。')
-                response.read(1024)
-        except HTTPError as error:
-            code = error.code
-            error.close()
-            reason = {403: '访问被拒绝，可能与出口限制或站点验证有关',
-                      429: '请求受到限流，请稍后再试'}.get(code, '测试请求未通过')
-            raise ClashError(f'YouTube 测试收到 HTTP {code}：{reason}；此结果不代表节点离线。') from None
-        except (OSError, URLError) as error:
-            cause = error.reason if isinstance(error, URLError) else error
-            if isinstance(cause, TimeoutError):
-                message = '本实例通过当前代理访问 YouTube 测试地址超时（12 秒），请检查服务端出口和代理链路。'
-            elif isinstance(cause, ssl.SSLError):
-                message = 'YouTube 测试的 TLS / 证书校验失败，请检查本实例的系统时间、证书和代理链路。'
-            else:
-                message = '本实例通过当前代理访问 YouTube 测试地址失败，请检查服务端代理、DNS 和出口；此结果不代表该节点在其他设备不可用。'
-            raise ClashError(message) from None
-        return {'ok': True, 'node': snapshot['node'], 'ms': round((time.monotonic() - start) * 1000)}
 
     def status(self):
         with self.lock:

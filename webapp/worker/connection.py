@@ -25,11 +25,11 @@ def prepare_connection(config, payload, progress, *, worker_slot, rotation_compl
             # Subscription updates while paused may replace the saved node.
             # Use the current selection without rewriting millions of tasks.
             proxy['node'] = manager.config.get('selected') or proxy['node']
-        if worker_slot:
-            manager = manager.for_worker(worker_slot)
-            if not proxy.get('rotation'):
-                manager.select(proxy['node'], automatic=True)
         rotation = proxy.get('rotation')
+        if rotation or worker_slot:
+            manager = manager.for_worker(worker_slot)
+            if not rotation:
+                manager.select(proxy['node'], automatic=True)
         completed = 0
         if rotation:
             if rotation_completed is None:

@@ -3,9 +3,15 @@ from flask import abort, jsonify, request
 
 from webapp.clash import ClashError
 from webapp.config.settings import save_settings
+from webapp.network_proxy import probe_instance
 
 
 def register_clash(app, manager, store, media_lock, settings_lock, settings, config_path, sync_runtime):
+    from webapp.tasks.datasets.sources import DATASET_SOURCES
+
+    probes = {'youtube': ('YouTube', 'https://www.youtube.com/generate_204'),
+              **{kind: source.network_probe for kind, source in DATASET_SOURCES.items() if source.network_probe}}
+
     @app.errorhandler(ClashError)
     def clash_error(error):
         return jsonify(error=str(error)), 502
@@ -44,16 +50,12 @@ def register_clash(app, manager, store, media_lock, settings_lock, settings, con
         login = app.extensions.get('youtube_login')
         login_active = bool(login and login.status()['active'])
         paused_changes_locked = rotation_locked() or login_active
-        queue = store.connection_queue()
-        connection_reason = ('请先完成或取消 YouTube 登录，再应用当前连接。' if login_active else
-                             ('请先停止当前实例下载并等待当前任务结束，再应用当前连接。' if store.fleet else
-                              '请先停止全部下载并等待当前任务结束，再应用当前连接。') if paused_changes_locked or not queue['paused'] else
-                             '当前没有排队的下载或导入任务。' if not (queue['queued'] or queue['importing']) else '')
+        connection_reason = ('请先完成或取消 YouTube 登录，再修改实例连接。' if login_active else
+                             '请先暂停当前实例领取并等待在途任务结束，再修改实例连接。' if paused_changes_locked else '')
         return {**data, 'locked': paused_changes_locked,
                 'connection_edit_locked': paused_changes_locked,
-                'connection_apply_locked': bool(connection_reason),
-                'connection_apply_reason': connection_reason,
-                'download_connection': store.download_connection(),
+                'connection_lock_reason': connection_reason,
+                'probe_sources': [{'id': kind, 'name': target[0]} for kind, target in probes.items()],
                 'subscription_locked': paused_changes_locked,
                 'subscription_lock_reason': '请先完成或取消 YouTube 登录，再更新订阅。' if login_active else
                                             '请先停止全部下载并等待当前任务结束，再更新订阅。' if paused_changes_locked else '',
@@ -66,24 +68,14 @@ def register_clash(app, manager, store, media_lock, settings_lock, settings, con
     def get_clash():
         return jsonify(status())
 
-    @app.post('/api/downloads/connection')
-    def apply_connection():
-        with media_lock, settings_lock:
-            idle(subscription=True)
-            queue = store.connection_queue()
-            if not queue['paused'] or queue['running']:
-                abort(409, description='请先停止当前实例下载并等待当前任务结束，再应用当前连接。' if store.fleet else
-                      '请先停止全部下载并等待当前任务结束，再应用当前连接。')
-            if not (queue['queued'] or queue['importing']):
-                abort(409, description='当前没有排队的下载或导入任务。')
-            config, _ = settings()
-            snapshot = manager.snapshot() if config.get('proxy_mode') == 'clash' else None
-            try:
-                connection = store.apply_download_connection(config, snapshot)
-            except ValueError as error:
-                abort(409, description=str(error))
-        return jsonify(message='当前连接检查通过，待处理任务开始执行时会自动读取页面当前连接。',
-                       download_connection=connection)
+    @app.post('/api/network/test')
+    def test_connection():
+        data = request.get_json(silent=True)
+        kind = data.get('source') if isinstance(data, dict) else None
+        if not isinstance(kind, str) or kind not in probes:
+            raise ValueError('请选择支持检测的任务来源。')
+        config, _ = settings()
+        return jsonify(probe_instance(config, manager, probes[kind][1]))
 
     @app.post('/api/clash/subscription')
     def subscription():
@@ -162,7 +154,3 @@ def register_clash(app, manager, store, media_lock, settings_lock, settings, con
             raise ValueError('测速参数不正确。')
         manager.test_delays(data.get('name'))
         return jsonify(status()), 202
-
-    @app.post('/api/clash/test')
-    def test():
-        return jsonify(manager.test_youtube())

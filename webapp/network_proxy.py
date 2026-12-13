@@ -1,5 +1,6 @@
 """实例对外请求的代理选择。"""
 import os
+import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 
@@ -50,6 +51,29 @@ def configure_requests(session, proxies):
 
 def source_session():
     return configure_requests(requests.Session(), proxy_mapping())
+
+
+def probe_instance(config, clash, url):
+    mode = config.get('proxy_mode', 'manual')
+    snapshot = clash.snapshot() if mode == 'clash' else None
+    proxy = snapshot['proxy'] if snapshot else resolve_proxy(config)
+    result = dict(ok=False, mode=mode, node=snapshot['node'] if snapshot else None)
+    started = time.monotonic()
+    # 用和任务相同的出口发起小请求，只读取响应头，避免拉取大文件或泄漏上游异常详情。
+    with configure_requests(requests.Session(), {'http': proxy, 'https': proxy} if proxy else {}) as session:
+        try:
+            with session.get(url, stream=True, allow_redirects=False, timeout=(5, 10)) as response:
+                status = response.status_code
+        except requests.exceptions.Timeout:
+            return {**result, 'message': '访问源站超时。'}
+        except requests.exceptions.SSLError:
+            return {**result, 'message': '源站证书校验失败。'}
+        except requests.exceptions.RequestException:
+            return {**result, 'message': '连接源站失败，请检查本实例的出口、代理和 DNS。'}
+    message = {403: '源站拒绝访问。', 429: '源站请求受限，请稍后重试。'}.get(status, '源站返回异常响应。')
+    ok = 200 <= status < 300
+    return {**result, 'ok': ok, 'status': status, 'ms': round((time.monotonic() - started) * 1000),
+            'message': '连接成功。' if ok else message}
 
 
 def fetch_source(request, url, **kwargs):

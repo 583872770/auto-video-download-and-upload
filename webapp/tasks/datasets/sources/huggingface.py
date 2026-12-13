@@ -141,6 +141,7 @@ def verify_source(store, settings, job, item, token, guard, received=None):
 
 
 class HuggingFaceSource(DatasetSource):
+    network_probe = ('Hugging Face', HF + '/api/models?limit=1')
     cloud_modes = ('oss', 'tos', 'ks3')
 
     def source_id(self, read):

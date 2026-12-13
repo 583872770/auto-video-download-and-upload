@@ -1,11 +1,10 @@
 """下载队列的启停和任务领取控制。"""
-import hashlib
 import json
 import uuid
 
 from sqlalchemy import and_, func, or_, select
 
-from webapp.database import counters, download_lists, imports, rotations, settings, tasks, workers, job_profiles, job_imports
+from webapp.database import counters, download_lists, imports, rotations, settings, tasks, workers, job_profiles
 from webapp.tasks.instance_selection import video_selection
 
 
@@ -113,68 +112,6 @@ class QueueControl:
                     select(imports.c.id).where(imports.c.id == download_lists.c.id, imports.c.finished == 0).exists()))).scalar_one()
             return {'paused': self.downloads_paused(db), 'queued': counts.get('queued', 0), 'running': counts.get('running', 0),
                     'waiting_lists': waiting_lists, 'importing': importing.get('running', 0) + importing.get('queued', 0)}
-
-    def apply_download_connection(self, config, clash=None):
-        """Override existing jobs at execution time without rewriting their snapshots."""
-        connection = {'proxy_mode': config.get('proxy_mode', 'manual'), 'proxy': config.get('proxy', '')}
-        if connection['proxy_mode'] == 'clash' and not clash:
-            raise ValueError('请先配置并启动 Clash 代理。')
-        with self.connect() as db:
-            if self.db.sqlite:
-                db.exec_driver_sql('BEGIN IMMEDIATE')
-            queue = self.connection_queue(db, lock=True)
-            if not queue['paused']:
-                raise ValueError('请先停止当前实例的下载，再应用当前连接。' if self.fleet else '请先停止全部下载，再应用当前连接。')
-            if queue['running']:
-                raise ValueError('当前下载进程尚未停止，请稍后再应用当前连接。')
-            if not (queue['queued'] or queue['importing']):
-                raise ValueError('当前没有排队的下载或导入任务。')
-            value = {'config': connection, 'updated_at': self._timestamp()}
-            if connection['proxy_mode'] == 'clash':
-                value['clash'] = clash
-            db.execute(self.db.upsert(settings, dict(key=self._connection_key(),
-                value=json.dumps(value, ensure_ascii=False)), ['key']))
-        return {'mode': connection['proxy_mode'], 'updated_at': value['updated_at']}
-
-    def connection_queue(self, db=None, *, lock=False):
-        """Connection checks concern this executor, not other nodes' activity."""
-        if db is None:
-            with self.connect() as connection:
-                return self.connection_queue(connection, lock=lock)
-        paused = self.downloads_paused(db, lock=lock)
-        job = None
-        if self.fleet:
-            from webapp.database import instances
-            statement = select(instances.c.paused).where(instances.c.id == self.fleet.id)
-            node_paused = db.execute(statement.with_for_update() if lock else statement).scalar_one()
-            job = self.workbench_job(db)
-            paused = bool(node_paused or (paused and not job))
-        counts = self._counts(db, ['batch:' + job] if job else ['action:download'])
-        running = counts.get('running', 0)
-        if self.fleet:
-            running = db.execute(select(func.count()).select_from(tasks).where(
-                tasks.c.instance_id == self.fleet.id, tasks.c.action == 'download',
-                tasks.c.status == 'running')).scalar_one()
-        if job:
-            importing = db.execute(select(func.count()).select_from(imports.join(job_imports,
-                imports.c.id == job_imports.c.id)).where(job_imports.c.job_id == job,
-                imports.c.finished == 0)).scalar_one()
-        else:
-            pending = self._counts(db, ['action:import'])
-            importing = pending.get('running', 0) + pending.get('queued', 0)
-        return dict(paused=paused, queued=counts.get('queued', 0), running=running, importing=importing)
-
-    def _connection_key(self):
-        prefix = ('i:' + hashlib.sha256(self.fleet.id.encode()).hexdigest()[:16] + ':') if self.fleet else ''
-        return prefix + 'download_connection_override'
-
-    def download_connection(self):
-        """Public summary; proxy credentials and controller paths stay private."""
-        with self.connect() as db:
-            saved = db.execute(select(settings.c.value).where(
-                settings.c.key == self._connection_key())).scalar_one_or_none()
-        value = json.loads(saved) if saved else None
-        return {'mode': value['config']['proxy_mode'], 'updated_at': value['updated_at']} if value else None
 
     def set_download_settings(self, config, base, clash_directory):
         """One current configuration shared by all pending downloads."""

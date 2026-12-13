@@ -16,7 +16,7 @@ from urllib.request import ProxyHandler, build_opener
 import psutil
 import yaml
 
-from webapp.clash import ClashError, ClashManager, GROUP, ROOT, parse_subscription
+from webapp.clash import ClashError, ClashManager, GROUP, MAX_LISTENERS, ROOT, parse_subscription
 
 
 BINARY = ROOT / '.tools/mihomo' / ('mihomo.exe' if os.name == 'nt' else 'mihomo')
@@ -147,7 +147,7 @@ class SharedMihomoTests(unittest.TestCase):
         self.assertEqual(len({view.proxy_port for view in (self.manager, first, second)}), 3)
         self.assertFalse((self.manager.directory / 'workers').exists())
         runtime = yaml.safe_load((self.manager.directory / 'runtime.yaml').read_text(encoding='utf-8'))
-        self.assertEqual(len(runtime['listeners']), 111)
+        self.assertEqual(len(runtime['listeners']), MAX_LISTENERS - 1)
         self.assertTrue(all(listener['listen'] == '127.0.0.1' for listener in runtime['listeners']))
         real_api = ClashManager.api
 
@@ -195,7 +195,11 @@ class SharedMihomoTests(unittest.TestCase):
         self.assertEqual(len({item['snapshot']['proxy'] for item in outputs}), 4)
         self.assertEqual([item['snapshot']['node'] for item in outputs], ['A', 'B', 'A', 'B'])
         self.manager.reload()
-        self.assertEqual(self.manager.config['worker_nodes'], {'1': 'B', '2': 'A', '3': 'B'})
+        first_worker = self.manager.for_worker(0)
+        self.assertEqual(self.manager.config['worker_nodes'], {str(first_worker.worker_slot): 'A', '1': 'B', '2': 'A', '3': 'B'})
+        first_worker.select('B', automatic=True)
+        self.assertEqual(self.route(first_worker), 'B')
+        self.assertEqual(self.route(self.manager), 'A')
         process_file = str(self.manager.directory / 'runtime.yaml')
         cores = []
         for process in psutil.process_iter(['pid', 'name', 'cmdline']):

@@ -7,6 +7,7 @@ from webapp.tasks.datasets.sources.base import DatasetSource
 
 
 class NemoSource(DatasetSource):
+    network_probe = ('NeMOArchive', nemo.DIRECTORY + 'nemo_release/')
     concurrent_scan = True
     cloud_modes = ('ks3',)
     default_mode = 'ks3'

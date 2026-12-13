@@ -85,8 +85,8 @@ class InstanceManagementTests(unittest.TestCase):
                         response = client.post('/api/disk/cleanup', headers=selected)
                     self.assertEqual(response.status_code, 200, response.json)
                     self.assertIs(cleanup.call_args.args[0], app.extensions['task_store'])
-                    with patch.object(app.extensions['clash'], 'test_youtube', return_value={'instance': target}) as probe:
-                        response = client.post('/api/clash/test', headers=selected)
+                    with patch('webapp.clash_routes.probe_instance', return_value={'instance': target}) as probe:
+                        response = client.post('/api/network/test', json={'source': 'nemo'}, headers=selected)
                     self.assertEqual(response.status_code, 200, response.json)
                     self.assertEqual(response.json['instance'], target)
                     probe.assert_called_once()
@@ -165,11 +165,10 @@ class InstanceManagementTests(unittest.TestCase):
         selected = {**headers, 'X-Instance-ID': 'beta'}
         response = client.get('/api/clash', headers=selected)
         self.assertEqual(response.status_code, 200, response.json)
-        self.assertFalse(response.json['connection_apply_locked'], response.json)
-        response = client.post('/api/downloads/connection', headers=selected)
+        self.assertFalse(response.json['connection_edit_locked'], response.json)
+        with patch('webapp.clash_routes.probe_instance', return_value={'ok': True}):
+            response = client.post('/api/network/test', json={'source': 'nemo'}, headers=selected)
         self.assertEqual(response.status_code, 200, response.json)
-        self.assertIsNotNone(self.b.download_connection())
-        self.assertIsNone(self.a.download_connection())
         self.assertEqual(self.a.get(task['id'])['status'], 'running')
         with self.manager.connect() as db:
             alpha = db.execute(instances.select().where(instances.c.id == 'alpha')).mappings().one()

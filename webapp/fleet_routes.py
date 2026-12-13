@@ -42,7 +42,7 @@ def register_fleet(app, fleet):
             return None
         path = request.path
         resource = (path.startswith(('/api/clash', '/api/youtube', '/api/disk'))
-                    or path == '/api/downloads/connection'
+                    or path == '/api/network/test'
                     or path == '/api/status' and selected_id())
         target = selected_id()
         if re.fullmatch(r'/api/tasks/[a-f0-9]{32}/logs', path):

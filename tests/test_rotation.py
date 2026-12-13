@@ -102,15 +102,16 @@ class RotationTests(unittest.TestCase):
                 def completed(identity, count_failures):
                     counts.append((identity, count_failures))
                     return 5
-                with patch.object(ClashManager, 'download_snapshot', return_value=queued) as resolve, \
+                with patch.object(ClashManager, 'download_snapshot', autospec=True, return_value=queued) as resolve, \
                      patch.object(ClashManager, 'select'), \
                      patch.object(yt_dlp.YoutubeDL, 'download', return_value=0), \
                      patch('webapp.environment.require_native_environment'):
                     from webapp.downloads import DownloadProgress
                     prepare_connection(payload['config'], payload, DownloadProgress(progress.append),
                                        rotation_completed=completed, worker_slot=slot)
-                actual, count = resolve.call_args.args
+                manager, actual, count = resolve.call_args.args
                 if policy['enabled']:
+                    self.assertNotEqual(manager.group, self.manager.group)
                     self.assertEqual(actual['rotation'], saved)
                     expected_id = saved['id'] + (f':{slot}' if slot else '')
                     self.assertEqual(counts, [(expected_id, policy['count_failures'])])

@@ -78,7 +78,6 @@ def main(*, settings_only=False):
             proxy_states[identity] = fake
             stack.enter_context(patch.object(manager, 'status', side_effect=lambda fake=fake: {**fake, 'rotation': dict(fake['rotation'])}))
             stack.enter_context(patch.object(manager, 'configure_rotation', side_effect=lambda data, fake=fake: fake.update(rotation={**data, 'id': '', 'start_index': 0})))
-            stack.enter_context(patch.object(manager, 'test_youtube', return_value={'ms': 12, 'node': identity}))
             stack.enter_context(patch.object(manager, 'select', side_effect=lambda name, fake=fake: fake.update(selected=name)))
             stack.enter_context(patch.object(manager, 'test_delays', return_value=None))
             def subscription(url, *, identity=None, name=None, activate=True, manager=manager, fake=fake):
@@ -325,8 +324,9 @@ def main(*, settings_only=False):
                 page.reload()
                 expect(page.get_by_role('button', name='全部测速', exact=True)).to_be_enabled()
                 expect(page.get_by_role('cell', name='beta-one（当前）', exact=True)).to_be_visible()
-                page.get_by_label('直连源地址', exact=True).fill('::')
-                page.get_by_role('button', name='保存连接配置', exact=True).click()
+                page.get_by_text('YouTube 直连设置', exact=True).click()
+                page.get_by_label('本地出口 IP', exact=True).fill('::')
+                page.get_by_role('button', name='保存连接', exact=True).click()
                 expect(page.get_by_role('status')).to_contain_text('连接配置已保存')
                 assert client.get('/api/config', headers={'X-Instance-ID': 'alpha'}).json['config']['youtube_source_address'] == ''
                 assert client.get('/api/config', headers={'X-Instance-ID': 'beta'}).json['config']['youtube_source_address'] == '::'
@@ -341,8 +341,13 @@ def main(*, settings_only=False):
                 page.get_by_role('checkbox', name='beta-two', exact=True).check()
                 page.get_by_role('button', name='保存轮换配置', exact=True).click()
                 expect(page.get_by_role('status')).to_contain_text('自动轮换配置已保存')
-                page.get_by_role('button', name='测试 YouTube', exact=True).click()
-                expect(page.get_by_role('status')).to_contain_text('12 ms · beta')
+                with patch('webapp.clash_routes.probe_instance', return_value={
+                        'status': 200, 'ms': 12, 'message': '连接成功。', 'node': 'beta-one'}) as probe:
+                    for source in ('YouTube', 'Hugging Face', 'NeMOArchive'):
+                        row = page.get_by_role('row').filter(has=page.get_by_role('cell', name=source, exact=True))
+                        row.get_by_role('button', name='检测', exact=True).click()
+                        expect(row).to_contain_text('HTTP 200 · 12 ms · beta-one')
+                    assert all(call.args[1] is apps['beta'].extensions['clash'] for call in probe.call_args_list)
                 page.screenshot(path=str(output / 'proxy.png'), full_page=True)
 
                 page.goto(base + '/deployment?instance_id=beta')

@@ -232,15 +232,14 @@ class FleetTests(unittest.TestCase):
         self.assertFalse((self.root / 'manager/Cookies/youtube.txt').exists())
         self.assertFalse(self.b.fleet.local_settings()['config'].get('youtube_cookie'))
 
-    def test_apply_connection_is_proxied_and_scoped_to_one_worker(self):
+    def test_source_probe_runs_on_selected_worker(self):
         self.serve('beta')
-        self.queue(1)
-        self.manager.set_downloads_paused(True)
-        response = self.client.post('/api/downloads/connection', headers={**self.headers, 'X-Instance-ID': 'beta'})
+        with patch('webapp.clash_routes.probe_instance', return_value={'ok': True}) as probe:
+            response = self.client.post('/api/network/test', json={'source': 'huggingface'},
+                headers={**self.headers, 'X-Instance-ID': 'beta'})
         self.assertEqual(response.status_code, 200, response.text)
-        self.assertIsNotNone(self.b.download_connection())
-        self.assertIsNone(self.a.download_connection())
-        self.assertIsNone(self.manager.download_connection())
+        self.assertEqual(probe.call_args.args[1].directory, self.b.directory / 'clash')
+        self.assertTrue(response.json['ok'])
 
     def test_import_affinity_and_legacy_claims_are_blocked(self):
         job = self.manager.create('import', {'base': str(self.root / 'manager'), 'import_id': 'fixture'})

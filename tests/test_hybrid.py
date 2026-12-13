@@ -154,9 +154,8 @@ class HybridTests(unittest.TestCase):
         clash = self.apps['beta'].extensions['clash']
         self.assertEqual(client.get('/api/clash', headers=headers).status_code, 200)
         self.assertEqual(client.get('/api/youtube/account-login', headers=headers).status_code, 200)
-        for action, value in [('start', {}), ('stop', {}), ('select', {'name': 'Fixture'}),
-                              ('delay', {}), ('test', {})]:
-            method = {'delay': 'test_delays', 'test': 'test_youtube'}.get(action, action)
+        for action, value in [('start', {}), ('stop', {}), ('select', {'name': 'Fixture'}), ('delay', {})]:
+            method = 'test_delays' if action == 'delay' else action
             with self.subTest(action=action), patch.object(clash, method, return_value={}) as called:
                 response = client.post('/api/clash/' + action, json=value, headers=headers)
                 self.assertIn(response.status_code, (200, 202), response.json)

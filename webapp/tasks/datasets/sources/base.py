@@ -14,6 +14,7 @@ class DatasetSource:
     verify_local_digest = False
     legacy_error = ''
     concurrency_key = 'dataset_file_concurrency'
+    network_probe = None
 
     @property
     def storage_modes(self):
