@@ -26,7 +26,9 @@ const datasetTypes = Object.keys(boot.datasetSources) as DatasetSource[];
 const sections: Array<[Section, string, string]> = [
   ['youtube', 'YouTube', '视频下载、后处理与重试'],
   ...datasetTypes.map((source): [Section, string, string] => [
-    source, taskSources[source], '文件并发与运行状态',
+    source,
+    taskSources[source],
+    source === 'nemo' ? '文件并发与请求间隔' : '文件并发与运行状态',
   ]),
   ['maintenance', '通用资源', '磁盘保护、临时空间与诊断'],
 ];

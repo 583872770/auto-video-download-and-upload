@@ -574,6 +574,12 @@ def start_worker(store, settings, clash=None):
                             cleanup = pool.submit(clean_next, store, settings, busy_jobs, clash=clash)
                             next_cleanup = now + 3
                         selected = selection(store, identity)
+                        config = None
+                        if (selected and selected.source_type == 'nemo'
+                                and (pending or selected.selection_state == 'running')):
+                            config, _ = settings()
+                            interval = config.get('nemo_request_interval_seconds', DEFAULTS['nemo_request_interval_seconds'])
+                            pacing.configure(interval)
                         if selected and selected.selection_state == 'stopping':
                             cancellation.set()
                         elif not pending:
@@ -587,7 +593,9 @@ def start_worker(store, settings, clash=None):
                         if (selected and (selected.selection_state == 'running' or
                                 selected.selection_state == 'paused' and selected.state == 'finalizing') and not selected.paused
                                 and selected.state in DATASET_ACTIVE_STATES and not cancellation.is_set()):
-                            capacity, _ = file_capacity_limits(resource_limits(), settings()[0], selected.source_type)
+                            if config is None:
+                                config, _ = settings()
+                            capacity, _ = file_capacity_limits(resource_limits(), config, selected.source_type)
                             streaming_scan = selected.state == 'scanning' and dataset_source(selected.source_type).concurrent_scan
                             if streaming_scan and scan_future not in pending:
                                 with pending_lock:

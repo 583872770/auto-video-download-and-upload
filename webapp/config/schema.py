@@ -76,6 +76,7 @@ SETTINGS = MappingProxyType({
     'download_auto_reduce': Setting(False, persist_runtime=True, pipeline_key=True),
     'dataset_file_concurrency': Setting(64, limits=(0, 2**31 - 1)),
     'nemo_file_concurrency': Setting(64, limits=(0, 2**31 - 1)),
+    'nemo_request_interval_seconds': Setting(2, limits=(1, 600)),
     'youtube_hourly_start_limit': Setting(0, limits=(0, 5000), family='pacing'),
     'youtube_daily_start_limit': Setting(0, limits=(0, 5000), family='pacing'),
     'postprocess_limit': Setting(8, limits=(1, 8), persist_runtime=True),

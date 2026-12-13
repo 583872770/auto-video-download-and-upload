@@ -114,4 +114,10 @@ export const groups = {
     ),
   ],
 } satisfies Record<string, Field[]>;
-export const allFields = Object.values(groups).flat();
+export const nemoRequestInterval = field(
+  'nemo_request_interval_seconds',
+  '源站请求间隔（秒）',
+  'nemo',
+  '本实例扫描目录和下载文件时，对同一域名共用此间隔。遇到 429 会按源站要求冷却并延长请求间隔。',
+);
+export const allFields = [...Object.values(groups).flat(), nemoRequestInterval];

@@ -17,7 +17,7 @@ URL = re.compile(r'[a-zA-Z][a-zA-Z0-9+.-]*://[^\s<>"\']+')
 SIGNED_QUERY = re.compile(r'\?[^\s<>"\']+')
 HF_TOKEN = re.compile(r'\bhf_[a-zA-Z0-9]{16,}\b')
 QUERY_KEYS = frozenset('fields size sort filters recursive limit expand revision download partnumber uploads'.split())
-REQUEST_HEADERS = ('Range', 'Accept-Encoding', 'Content-Type', 'Content-Length')
+REQUEST_HEADERS = ('Range', 'Accept-Encoding', 'Content-Type', 'Content-Length', 'User-Agent', 'Accept')
 DETAIL_LIMIT = 2200
 
 
@@ -113,7 +113,9 @@ def response_fields(response):
             or headers.get('X-Tos-Request-ID') or headers.get('X-Kss-Request-ID'),
             'Retry-After': headers.get('Retry-After'),
             '响应摘要': headers.get('X-Error-Message') or error.get('message') or error.get('Message') or error.get('error'),
-            'Content-Length': headers.get('Content-Length'), 'Content-Range': headers.get('Content-Range')}
+            'Content-Length': headers.get('Content-Length'), 'Content-Range': headers.get('Content-Range'),
+            'Content-Type': headers.get('Content-Type'), 'Content-Encoding': headers.get('Content-Encoding'),
+            'Server': headers.get('Server')}
 
 
 def request_details(trace, request, response, url, method, headers):
@@ -141,8 +143,9 @@ def request_details(trace, request, response, url, method, headers):
     return fields
 
 
-def record_request(operation, *, response=None, request=None, url=None, method=None, headers=None):
-    write_event(operation, response=response, request=request, url=url, method=method, headers=headers, level='info')
+def record_request(operation, *, response=None, request=None, url=None, method=None, headers=None, diagnostics=None):
+    write_event(operation, response=response, request=request, url=url, method=method, headers=headers,
+                diagnostics=diagnostics, level='info')
 
 
 def observe_session(session, operation):
@@ -159,13 +162,13 @@ def observe_session(session, operation):
 
 
 def record_failure(operation, error=None, *, response=None, url=None, method=None, headers=None, received=None,
-                   include_message=False):
+                   include_message=False, diagnostics=None):
     write_event(operation, error, response=response, url=url, method=method, headers=headers, received=received,
-                include_message=include_message, level='error')
+                include_message=include_message, diagnostics=diagnostics, level='error')
 
 
 def write_event(operation, error=None, *, response=None, request=None, url=None, method=None, headers=None,
-                received=None, include_message=False, level):
+                received=None, include_message=False, diagnostics=None, level):
     trace = current.get()
     if trace is None:
         return
@@ -182,15 +185,15 @@ def write_event(operation, error=None, *, response=None, request=None, url=None,
         details['错误码'] = details['错误码'] or getattr(error, 'code', None)
         details['请求 ID'] = details['请求 ID'] or getattr(error, 'request_id', None)
         details['响应摘要'] = details['响应摘要'] or getattr(error, 'message', None)
-        if not details['HTTP 状态'] and not details['响应摘要']:
-            module = type(error).__module__.split('.')[0]
-            if include_message or module in ('requests', 'urllib3', 'httpx', 'httpcore', 'botocore',
-                                             'huggingface_hub', 'hf_xet', 'oss2', 'tos'):
-                details['异常摘要'] = str(error)
+        module = type(error).__module__.split('.')[0]
+        if include_message or (not details['HTTP 状态'] and not details['响应摘要'] and module in (
+                'requests', 'urllib3', 'httpx', 'httpcore', 'botocore', 'huggingface_hub', 'hf_xet', 'oss2', 'tos')):
+            details['异常摘要'] = str(error)
     if received is not None:
         details['已接收字节'] = received
     fields = request_details(trace, request, response, url, method, headers)
     fields.update({label: trace.text(raw) for label, raw in details.items()})
+    fields.update({label: trace.text(raw) for label, raw in (diagnostics or {}).items()})
     lines = [f'{label}：{value}' for label, value in fields.items() if value]
     status = trace.text(details['HTTP 状态'])
     title = f'{operation}（HTTP {status}）' if status else operation

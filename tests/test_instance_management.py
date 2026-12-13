@@ -30,6 +30,7 @@ class InstanceManagementTests(unittest.TestCase):
                     selected = {**headers, 'X-Instance-ID': target}
                     saved = {'postprocess_limit': 3, 'disk_log_budget_mb': 72,
                              'dataset_file_concurrency': 11, 'nemo_file_concurrency': 7,
+                             'nemo_request_interval_seconds': 12,
                              'download_auto_reduce': False,
                              'youtube_cookie_pool_start_interval': 7, 'download_task_limit': 4}
                     before = {name: app.extensions['fleet'].local_settings()['config'].copy()

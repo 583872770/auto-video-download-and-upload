@@ -6,6 +6,8 @@ import { constraints } from '../../generated/config';
 import { bootstrap } from '../../bootstrap';
 import { useInstances } from '../../stores/instances';
 import { useSettings } from './store';
+import { nemoRequestInterval } from './fields';
+import SettingField from './SettingField.vue';
 import type { DatasetSource } from '../jobs/datasets/model';
 
 interface DatasetCapacity {
@@ -93,6 +95,12 @@ function setLimit(event: Event) {
     </div>
     <p v-if="!manual" class="muted">按当前实例的 CPU 和可用内存自动分配。</p>
     <p class="muted">保存后按新上限领取文件。调低上限时，在途文件继续处理。</p>
+  </section>
+  <section v-if="props.sourceType === 'nemo'" class="card">
+    <h2>源站请求</h2>
+    <div class="fields">
+      <SettingField :field="nemoRequestInterval" />
+    </div>
   </section>
   <section class="card">
     <h2>当前运行</h2>
