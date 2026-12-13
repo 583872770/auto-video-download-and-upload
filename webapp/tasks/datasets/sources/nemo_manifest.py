@@ -58,7 +58,8 @@ def publish(store, settings, job, storage, guard, check_publication):
                     location = ''
                     source = meta['source_url']
                 record = dict(_timestamp=str(meta['downloaded_at']), filename=meta['filename'],
-                              last_modified=meta.get('last_modified', ''), size_byte=str(row['size']),
+                              last_modified=meta.get('last_modified', ''),
+                              size_byte='' if meta.get('size_estimated') else str(row['size']),
                               web_file_path=source, os_file_path=location,
                               status='成功' if row['state'] == 'complete' else '失败')
                 line = (json.dumps(record, ensure_ascii=False) + '\n').encode('utf-8')

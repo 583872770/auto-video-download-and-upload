@@ -31,10 +31,16 @@ def validate_tos(config):
 
 def open_tos(config):
     import tos
+    from webapp.network_proxy import configure_requests, proxy_mapping
+
     region = config['tos_region']
-    return tos.TosClientV2(config['tos_access_key_id'], config['tos_access_key_secret'],
+    client = tos.TosClientV2(config['tos_access_key_id'], config['tos_access_key_secret'],
         f'tos-{region}.volces.com', region, security_token=config.get('tos_security_token') or None,
         enable_crc=True, connection_time=10, socket_timeout=30)
+    if (proxies := proxy_mapping(config)) is not None:
+        configure_requests(client.session, proxies)
+        client.proxies = proxies
+    return client
 
 
 def write_file(client, bucket, key, path, size, *, metadata=None, content_type=None, guard=lambda: None, track=None):

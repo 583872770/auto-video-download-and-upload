@@ -5,6 +5,7 @@ from urllib.parse import quote, urlsplit
 
 import requests
 
+from webapp.network_proxy import current_proxy, source_response
 from webapp.tasks.datasets.errors import TransferError, source_http_error, source_network_error
 from webapp.tasks.datasets.external_log import record_failure, record_request
 from webapp.tasks.datasets.sources.base import DatasetSource
@@ -27,7 +28,7 @@ def source_id(value):
 def source_request(url, token):
     headers = {'Authorization': 'Bearer ' + token} if token else {}
     try:
-        with requests.get(url, headers=headers, timeout=(8, 35), allow_redirects=False) as response:
+        with source_response(requests.get, url, headers=headers, timeout=(8, 35), allow_redirects=False) as response:
             if response.status_code != 200:
                 record_failure('Hugging Face 读取源桶失败', response=response, url=url, method='GET')
                 raise source_http_error('Hugging Face 源桶', response, access_hint='请核对 Token 和读取权限',
@@ -71,7 +72,16 @@ def source_page(job, token):
     return list(items.values()), cursor
 
 
-def download(job, item, token, path, *, received=None):
+def download(job, item, token, path, *, received=None, guard=None):
+    proxy = current_proxy.get()
+    if proxy is not None and item['size']:
+        from webapp.tasks.datasets.sources.xet_worker import download_with_proxy
+
+        return download_with_proxy(job, item, token, path, proxy, received, guard)
+    return download_xet(job, item, token, path, received=received)
+
+
+def download_xet(job, item, token, path, *, received=None):
     from threading import Lock
 
     from hf_xet import XetFileInfo
@@ -126,7 +136,7 @@ def verify_source(store, settings, job, item, token, guard, received=None):
                 'test', task=workspace_task(job['id']),
                 reserve=max(MIB, item['size'])) as lease:
             guard()
-            download(job, item, token, lease.path / 'payload', received=received)
+            download(job, item, token, lease.path / 'payload', received=received, guard=guard)
             guard()
 
 
@@ -151,8 +161,8 @@ class HuggingFaceSource(DatasetSource):
     def local_directory(self, identity):
         return 'huggingface/' + identity
 
-    def download(self, job, item, token, path, guard, received):
-        return download(job, item, token, path, received=received)
+    def download(self, job, item, token, path, guard, received, *, check_size=None):
+        return download(job, item, token, path, received=received, guard=guard)
 
     def test_file(self, store, settings, job, item, token, guard, received):
         verify_source(store, settings, job, item, token, guard, received)

@@ -137,7 +137,7 @@ def ready(session, kind, language=''):
             with session.store.connect() as db:
                 storage_config = ledger.storage_config(db, artifact)
             try:
-                exists = cloud_object_size(storage_config, artifact['object_key']) == artifact['size']
+                exists = cloud_object_size({**session.config, **storage_config}, artifact['object_key']) == artifact['size']
             except Exception:
                 exists = False
             if exists:

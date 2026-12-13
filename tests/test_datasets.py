@@ -160,7 +160,7 @@ class DatasetPageTests(unittest.TestCase):
         payload = b'data'
         checksum = hashlib.md5(payload, usedforsecurity=False).hexdigest()
         runtime = {'disk_min_free_gb': 0, 'disk_resume_free_gb': 0, 'min_free_gb': 0}
-        response = Mock(status_code=200)
+        response = Mock(status_code=200, headers={'Content-Length': str(len(payload))})
         response.raw.stream.return_value = [payload]
         with (patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}),
               patch('webapp.tasks.datasets.sources.nemo_http.requests.get', return_value=nullcontext(response)) as download):
@@ -172,13 +172,15 @@ class DatasetPageTests(unittest.TestCase):
             self.assertEqual(started.status_code, 200, started.json)
             scan, _, owner = claim(self.store, identity, scan=True)
             url = nemo.DIRECTORY + 'biccn/project/file.txt'
-            initial = nemo._item(scan, {'size': len(payload)}, url)
+            initial = nemo._item(scan, {'size': 1024}, url, size_estimated=True)
             save_page(self.store, scan, owner, [initial], json.dumps({'queue': [nemo.DIRECTORY + 'biccn/']}))
+            self.assertEqual(self.client.get(f'/api/jobs/{identity}').json['total_bytes'], 1024)
 
             next_scan, _, next_owner = claim(self.store, identity, scan=True)
             run_one(self.store, lambda: (runtime, self.root), claim(self.store, identity, scan=False))
             job = self.client.get(f'/api/jobs/{identity}').json
             self.assertEqual((job['state'], job['total'], job['completed']), ('scanning', 1, 1))
+            self.assertEqual((job['total_bytes'], job['completed_bytes']), (len(payload), len(payload)))
             self.assertIsNone(claim(self.store, identity, local_manifest=True))
 
             duplicate = nemo._item(next_scan, dict(size=len(payload), md5=checksum,
@@ -243,7 +245,7 @@ class DatasetPageTests(unittest.TestCase):
                         self.assertEqual((saved['state'], saved['completed_bytes'], receipts), ('complete', 4, [4]))
                     else:
                         self.assertEqual((saved['state'], saved['completed_bytes'], receipts), ('failed', 0, []))
-                        self.assertIn('MD5' if len(payload) == len(expected) else '超过清单登记', row['error'])
+                        self.assertIn('MD5' if len(payload) == len(expected) else '超过预期', row['error'])
                     self.assertFalse(any((self.store.directory / 'test-downloads').glob('*/payload')))
                     delivery = target / 'customer' / 'nemoarchive' / 'data.nemoarchive.org'
                     output = delivery / 'collection' / 'subfolder' / filename
@@ -306,10 +308,10 @@ class DatasetPageTests(unittest.TestCase):
             started = start_dataset(self, identity, self.headers)
             self.assertEqual(started.status_code, 200, started.json)
             job = dict(id=identity)
-            directory_item = nemo._item(job, dict(size=4, last_modified='2021-03-19 09:42'), url)
+            directory_item = nemo._item(job, dict(size=1024, last_modified='2021-03-19 09:42'), url, size_estimated=True)
             portal = dict(size=4, md5=md5, gs_path='gs://nemo-public/biccn_unbundled/project/source/' + filename)
             portal_item = nemo._item(job, portal, nemo._source_url(portal))
-            missing = nemo._item(job, dict(size=4, md5=md5), nemo.DIRECTORY + 'biccn/missing.txt')
+            missing = nemo._item(job, dict(size=1024, md5=md5), nemo.DIRECTORY + 'biccn/missing.txt', size_estimated=True)
             ok_response = Mock(status_code=200)
             ok_response.raw.stream.return_value = [expected]
             bad_response = Mock(status_code=200)
@@ -344,7 +346,8 @@ class DatasetPageTests(unittest.TestCase):
                 self.assertEqual(start.status_code, 200, start.json)
                 run_one(self.store, configuration, claim(self.store, identity))
                 run_one(self.store, configuration, claim(self.store, identity))
-                self.assertEqual(self.client.get(f'/api/jobs/{identity}').json['state'], 'complete')
+                done = self.client.get(f'/api/jobs/{identity}').json
+                self.assertEqual((done['state'], done['total_bytes'], done['completed_bytes']), ('complete', 8, 8))
                 self.assertTrue(open_client.call_args.kwargs['overwrite'])
                 self.assertEqual(get.call_count, 3)
         key = 'nemoarchive/data.nemoarchive.org/' + relative
@@ -355,7 +358,7 @@ class DatasetPageTests(unittest.TestCase):
         self.assertEqual(records[0]['os_file_path'], 'ks3://fixture-bucket/' + key)
         self.assertEqual(records[0]['web_file_path'], url)
 
-    def test_nemo_directory_preserves_paths_and_checks_rounded_sizes(self):
+    def test_nemo_directory_preserves_paths_and_uses_rounded_sizes_without_probes(self):
         from webapp.tasks.datasets.sources import nemo_http as nemo
 
         base = nemo.DIRECTORY + 'collection/project/'
@@ -365,34 +368,46 @@ class DatasetPageTests(unittest.TestCase):
           <tr><td><a href="file%20name.txt">file name.txt</a></td>
           <td align="right">2021-03-19 09:42</td><td align="right">1.2K</td></tr>
         </table>''')
-        head = Mock(status_code=200, headers={'Content-Length': '1229'})
         with (patch('webapp.tasks.datasets.sources.nemo_http._request', return_value=listing),
-              patch('webapp.tasks.datasets.sources.nemo_http.requests.head', return_value=nullcontext(head)) as request):
+              patch.object(nemo.requests, 'head') as head, patch.object(nemo.requests, 'get') as get):
             entries, cursor = nemo.directory_page(dict(id='fixture', cursor=json.dumps({'queue': [base]})))
         self.assertEqual(json.loads(cursor), {'queue': [base + 'child/']})
-        self.assertEqual([(row['path'], row['size']) for row in entries], [('collection/project/file name.txt', 1229)])
+        self.assertEqual([(row['path'], row['size']) for row in entries], [('collection/project/file name.txt', 1228)])
         self.assertEqual(json.loads(entries[0]['source_meta'])['last_modified'], '2021-03-19 09:42')
-        request.assert_called_once()
+        self.assertTrue(json.loads(entries[0]['source_meta'])['size_estimated'])
+        head.assert_not_called()
+        get.assert_not_called()
 
-    def test_nemo_rounded_directory_size_recovers_from_head_rate_limit(self):
+    def test_nemo_portal_probe_backs_off_on_head_rate_limit_without_retry_header(self):
         from webapp.tasks.datasets.sources import nemo_http as nemo
 
-        listing = SimpleNamespace(text='<tr><td><a href="file.tgz">file.tgz</a></td><td align="right">1.5K</td></tr>')
         head = Mock(status_code=429, headers={})
-        response = Mock(status_code=206, headers={'Content-Range': 'bytes 0-0/1508'})
-        with (patch.object(nemo, '_request', return_value=listing),
-              patch.object(nemo.requests, 'head', return_value=nullcontext(head)),
-              patch.object(nemo.requests, 'get', return_value=nullcontext(response)) as request):
-            entries, cursor = nemo.directory_page({'id': 'fixture'})
-            self.assertEqual([(item['path'], item['size']) for item in entries], [('file.tgz', 1508)])
-            self.assertIsNone(cursor)
-            self.assertTrue(request.call_args.kwargs['stream'])
-            self.assertEqual(request.call_args.kwargs['headers']['Range'], 'bytes=0-0')
-            response.iter_content.assert_not_called()
-            for invalid in ('bytes 1-1/1508', 'bytes 0-0/*', 'bytes 0-0/0'):
-                response.headers['Content-Range'] = invalid
-                with self.subTest(invalid=invalid), self.assertRaisesRegex(nemo.NemoError, '可核验的文件大小'):
-                    nemo.directory_page({'id': 'fixture'})
+        with (patch.object(nemo.requests, 'head', return_value=nullcontext(head)),
+              patch.object(nemo.requests, 'get') as request,
+              self.assertRaises(nemo.NemoRateLimited) as raised):
+            nemo._probe_size(nemo.DIRECTORY + 'file.tgz', portal=True)
+        self.assertEqual(raised.exception.retry_after, 45)
+        request.assert_not_called()
+
+    def test_nemo_estimated_size_requires_length_or_source_checksum(self):
+        from webapp.tasks.datasets.sources import nemo_http as nemo
+
+        payload = b'data'
+        url = nemo.DIRECTORY + 'file.tgz'
+        target = self.root / 'file.tgz'
+        response = Mock(status_code=200, headers={})
+        response.raw.stream.return_value = [payload]
+        with patch.object(nemo.requests, 'get', return_value=nullcontext(response)):
+            item = nemo._item({'id': 'fixture'}, {'size': 1024}, url, size_estimated=True)
+            with self.assertRaisesRegex(nemo.NemoError, '缺少精确大小和源站 MD5'):
+                nemo.download(item, target, Mock())
+            response.raw.stream.assert_not_called()
+            digest = hashlib.md5(payload, usedforsecurity=False).hexdigest()
+            item = nemo._item({'id': 'fixture'}, {'size': 1024, 'md5': digest}, url, size_estimated=True)
+            budget = Mock()
+            nemo.download(item, target, Mock(), check_size=budget)
+            budget.assert_called_once_with(len(payload))
+            self.assertEqual((item['size'], item['verified_size']), (len(payload), len(payload)))
 
     def test_nemo_scan_respects_retry_after_and_preserves_directory_cursor(self):
         from email.utils import formatdate
@@ -409,18 +424,19 @@ class DatasetPageTests(unittest.TestCase):
             scan, _, owner = claim(self.store, identity)
             cursor = json.dumps({'queue': [nemo.DIRECTORY + 'pending/']})
             save_page(self.store, scan, owner, [], cursor)
-            listing = SimpleNamespace(text='<tr><td><a href="file.tgz">file.tgz</a></td><td align="right">1.5K</td></tr>')
             before = time()
-            head = Mock(status_code=429, headers={'Retry-After': formatdate(before + 180, usegmt=True)})
-            with (patch.object(nemo, '_request', return_value=listing),
-                  patch.object(nemo.requests, 'head', return_value=nullcontext(head)),
-                  patch.object(nemo.requests, 'get') as request):
+            response = Mock(status_code=429, headers={'Retry-After': formatdate(before + 180, usegmt=True)})
+            response.__enter__ = Mock(return_value=response)
+            response.__exit__ = Mock(return_value=False)
+            with (patch.object(nemo.requests, 'get', return_value=response) as request,
+                  patch.object(nemo.requests, 'head') as head):
                 run_one(self.store, lambda: ({}, self.root), claim(self.store, identity))
-                request.assert_not_called()
+                request.assert_called_once()
+                head.assert_not_called()
             saved = self.client.get(f'/api/jobs/{identity}').json
             self.assertEqual(saved['state'], 'scanning')
             self.assertIn('HTTP 429', saved['error'])
-            self.assertIn('探测目录文件大小', saved['error'])
+            self.assertIn('读取目录列表', saved['error'])
             self.assertGreaterEqual(saved['scan_retry_at'], before + 175)
             with self.store.connect() as db:
                 self.assertEqual(db.execute(select(dataset_jobs.c.cursor).where(dataset_jobs.c.id == identity))
@@ -805,7 +821,7 @@ class DatasetPageTests(unittest.TestCase):
         from webapp.tasks.datasets.sources.huggingface import verify_source
 
         workspaces = []
-        def download(job, item, token, path, *, received=None):
+        def download(job, item, token, path, *, received=None, guard=None):
             path.write_bytes(b'data')
             workspaces.append(path.parent)
         with patch('webapp.tasks.datasets.sources.huggingface_ranges.verify_source', side_effect=RangeUnavailable), \
@@ -835,7 +851,7 @@ class DatasetPageTests(unittest.TestCase):
             log_url = f'{endpoint}/objects/{seq}/log'
             activity = FileActivity(claimed[1]['started_at'])
 
-            def download(job, item, token, path, *, received):
+            def download(job, item, token, path, *, received, guard):
                 self.store.progress_cache.publish_dataset_activity('local', {claimed[2]: activity.snapshot()})
                 workbench = self.client.get('/api/workbench/dataset-files', query_string={'job_id': identity}).json['files'][0]
                 detail = self.client.get(log_url).json

@@ -1,6 +1,7 @@
 """保护目标目录，原子发布本地数据集文件并核验已有文件。"""
 import errno
 import hashlib
+import json
 import os
 import shutil
 import tempfile
@@ -65,10 +66,11 @@ def publish_local(store, settings, job, item, storage, token, guard, received, r
     source = dataset_source(job['source_type'])
     verify_digest = source.verify_local_digest
     md5 = item['content_hash'] if verify_digest else ''
+    estimated = verify_digest and json.loads(item['source_meta']).get('size_estimated')
     publication_lock = (lambda: shared_delivery_lock(root)) if job['source_type'] == 'nemo' else nullcontext
     with publication_lock():
         already_saved = target.exists()
-    if already_saved:
+    if already_saved and not estimated:
         # 领取记录已能保护复用中的文件，核验大文件不占用目录锁。
         validate_local(target, item, guard, md5, verify_digest=verify_digest)
         return
@@ -79,7 +81,8 @@ def publish_local(store, settings, job, item, storage, token, guard, received, r
         guard()
         temporary = lease.path / 'payload'
         report('downloading')
-        source_url = source.download(job, item, token, temporary, guard, received)
+        source_url = source.download(job, item, token, temporary, guard, received, check_size=lease.check)
+        md5 = item.get('verified_md5') or md5
         guard()
         report('saving')
         try:

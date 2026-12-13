@@ -4,7 +4,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import copy_context
 
 from sqlalchemy import and_, or_, select
@@ -18,6 +18,8 @@ from webapp.database import dataset_delivery_receipts, dataset_file_runs, settin
 from webapp.database import download_instance_tasks as assignments, dataset_jobs as jobs, dataset_objects as objects
 from webapp.disk_budget import DiskPressure, file_lock, is_disk_full
 from webapp.fleet import database_time
+from webapp.network_proxy import use_proxy
+from webapp.clash import ClashError
 from webapp.tasks.admission import DATASET_ACTIVE_STATES
 from webapp.tasks.datasets.activity import FileActivity, save_file_run
 from webapp.tasks.datasets.external_log import collect, record_failure, secret_values
@@ -187,6 +189,7 @@ def save_page(store, job, owner, entries, cursor):
             raise TransferError(source.legacy_error, retry=False)
         # 对象和分页游标在同一个事务提交。重启后从上次成功提交的页继续。
         fresh = {}
+        size_change = 0
         for start in range(0, len(entries), 1000):
             page = entries[start:start + 1000]
             keys = [entry['path_hash'] for entry in page]
@@ -202,6 +205,7 @@ def save_page(store, job, owner, entries, cursor):
                     if key in fresh:
                         fresh[key] = {**previous, **merged}
                     else:
+                        size_change += merged.get('size', previous['size']) - previous['size']
                         db.execute(objects.update().where(objects.c.job_id == job['id'],
                             objects.c.path_hash == key).values(**merged))
                         existing[key] = {**previous, **merged}
@@ -221,7 +225,7 @@ def save_page(store, job, owner, entries, cursor):
             else:
                 state, finished = ('failed' if saved['failed'] else 'complete'), stamp
         db.execute(jobs.update().where(jobs.c.id == job['id']).values(
-            total=total, total_bytes=saved['total_bytes'] + sum(entry['size'] for entry in fresh.values()),
+            total=total, total_bytes=saved['total_bytes'] + size_change + sum(entry['size'] for entry in fresh.values()),
             state=state, cursor=cursor, scan_owner=None, scan_instance_id=None, scan_until=0, error=None,
             transfer_started_at=started, finished_at=finished))
 
@@ -286,8 +290,9 @@ def settle(store, job, item, owner, error=None, *, space=False, destination_bloc
             return
         stamp = clock(db, store)
         meta = None
+        size_change = 0
         if not stopped:
-            meta, error = dataset_source(saved['source_type']).settlement_metadata(db, item, error)
+            meta, error, size_change = dataset_source(saved['source_type']).settlement_metadata(db, item, error)
             if error is None and placeholder is not None:
                 # 先核对清单最新摘要和租约，再保存空文件。数据库提交中断后可复用空文件重试。
                 try:
@@ -320,6 +325,10 @@ def settle(store, job, item, owner, error=None, *, space=False, destination_bloc
             instance_id=None if stopped else instance,
             available_at=retry_at, attempts=item['attempts'] - int(unspent_attempt), error=message)
         if meta is not None and state in ('complete', 'failed'):
+            if state == 'complete' and meta.get('size_estimated') and 'verified_size' in item:
+                meta.pop('size_estimated')
+                meta['size'] = str(item['size'])
+                values['size'] = item['size']
             meta['downloaded_at'] = int(stamp)
             if source_url:
                 meta['source_url'] = source_url
@@ -358,18 +367,21 @@ def settle(store, job, item, owner, error=None, *, space=False, destination_bloc
                 .values(dataset_state='paused'))
         db.execute(target.values(state=parent, cursor=cursor, busy=saved['busy'] - 1,
             completed=completed, failed=failed,
+            total_bytes=saved['total_bytes'] + (size_change if state == 'complete' else 0),
             completed_bytes=saved['completed_bytes'] + (item['size'] if state == 'complete' else 0),
             paused=int(destination_blocked or saved['paused']),
             finished_at=stamp if parent in ('failed', 'complete') else None,
             error=str(error) if destination_blocked else saved['error']))
 
 
-def run_one(store, settings, claimed, received=None, cancellation=None, activity=None):
+def run_one(store, settings, claimed, received=None, cancellation=None, activity=None, *, clash=None):
     job, item, owner = claimed
     if item is not None and activity is None:
         activity = FileActivity(item['started_at'])
     if item is not None:
-        activity.event(f'第 {item["attempts"]} 次尝试，文件清单大小 {item["size"]:,} 字节。')
+        estimated = json.loads(item['source_meta']).get('size_estimated')
+        size = ('未知' if not item['size'] else f'约 {item["size"]:,} 字节') if estimated else f'{item["size"]:,} 字节'
+        activity.event(f'第 {item["attempts"]} 次尝试，文件清单大小 {size}。')
     error = None
     space = False
     destination_blocked = False
@@ -381,7 +393,7 @@ def run_one(store, settings, claimed, received=None, cancellation=None, activity
         if activity is not None:
             activity.stage(state)
 
-    with heartbeat(store, job, item, owner) as check_lease, collect(activity) as trace:
+    with heartbeat(store, job, item, owner) as check_lease, collect(activity) as trace, ExitStack() as stack:
         def guard():
             check_lease()
             if cancellation is not None and cancellation.is_set():
@@ -396,6 +408,9 @@ def run_one(store, settings, claimed, received=None, cancellation=None, activity
 
         try:
             guard()
+            config, _ = settings()
+            if clash is not None or 'proxy_mode' in config:
+                stack.enter_context(use_proxy(config, clash))
             source = dataset_source(job['source_type'])
             secret = AccountSecrets().decrypt(job)
             if trace is not None:
@@ -443,6 +458,8 @@ def run_one(store, settings, claimed, received=None, cancellation=None, activity
             raise
         except TransferError as failure:
             error = failure
+        except ClashError:
+            error = TransferError('当前实例代理暂不可用，请检查「网络与代理」。', retry_after=45)
         except DiskPressure as failure:
             error = TransferError(str(failure))
             space = True
@@ -490,7 +507,7 @@ def file_capacity_limits(resources, config, source_type):
     return min(maximum, requested), requested
 
 
-def start_worker(store, settings):
+def start_worker(store, settings, clash=None):
     from webapp.throughput import resource_limits
 
     def run():
@@ -521,7 +538,7 @@ def start_worker(store, settings):
                     job, item, owner = work
                     activity = FileActivity(item['started_at']) if item is not None else None
                     future = pool.submit(copy_context().run, run_one, store, settings, work,
-                                         meter.received, cancellation, activity)
+                                         meter.received, cancellation, activity, clash=clash)
                     pending[future] = job['id']
                     if activity is not None:
                         activities[future] = (owner, activity)
@@ -554,7 +571,7 @@ def start_worker(store, settings):
                                 completed_cleanup, cleanup = cleanup, None
                                 completed_cleanup.result()
                             # 已过期但仍在本进程执行的文件退出后，才能回收同任务的本地工作区。
-                            cleanup = pool.submit(clean_next, store, settings, busy_jobs)
+                            cleanup = pool.submit(clean_next, store, settings, busy_jobs, clash=clash)
                             next_cleanup = now + 3
                         selected = selection(store, identity)
                         if selected and selected.selection_state == 'stopping':

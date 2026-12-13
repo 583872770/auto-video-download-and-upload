@@ -54,13 +54,15 @@ def upload_headers(params, *, overwrite=False, **_):
 
 
 def open_ks3(config, *, overwrite=False):
+    from webapp.network_proxy import proxy_mapping
+
     region = config['ks3_region']
     client = Session().create_client('s3', endpoint_url=config['ks3_endpoint'], region_name=region.replace('_', '-'),
         aws_access_key_id=config['ks3_access_key_id'], aws_secret_access_key=config['ks3_access_key_secret'],
         config=Config(signature_version='s3v4', s3={'addressing_style': 'virtual', 'payload_signing_enabled': False},
             request_checksum_calculation='when_required', response_checksum_validation='when_required',
             connect_timeout=8, read_timeout=30, retries={'mode': 'standard', 'total_max_attempts': 3},
-            ignore_configured_endpoint_urls=True))
+            ignore_configured_endpoint_urls=True, proxies=proxy_mapping(config)))
     if '_' in region:
         def sign_with_ks3_region(request, **_):
             request.context.setdefault('signing', {})['region'] = region

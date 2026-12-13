@@ -81,7 +81,7 @@ def live_samples(store, rows):
 
 
 def file_records(*, include_logs=False):
-    fields = ('seq', 'path', 'size', 'state', 'instance_id', 'attempts', 'error', 'owner', 'lease_until', 'available_at')
+    fields = ('seq', 'path', 'size', 'source_meta', 'state', 'instance_id', 'attempts', 'error', 'owner', 'lease_until', 'available_at')
     columns = [*(objects.c[field] for field in fields), dataset_file_runs.c.started_at,
                func.coalesce(dataset_file_runs.c.finished_at, receipts.c.completed_at).label('finished_at')]
     if include_logs:
@@ -136,6 +136,7 @@ def file_history(store, rows, now, *, include_logs=False, samples=None):
         samples = live_samples(store, [row for row in rows if row['state'] == 'running' and row['lease_until'] > now])
     for row in rows:
         public = dict(row)
+        public['size_estimated'] = bool(json.loads(public.pop('source_meta')).get('size_estimated'))
         owner = public.pop('owner')
         lease_until = public.pop('lease_until')
         available_at = public.pop('available_at')
@@ -156,7 +157,7 @@ def active_files(store, instance, job_id):
     with store.connect() as db:
         now = database_time(db, store.db.mysql)
         # 只读选中实例的有效租约。暂停领取后的在途文件仍保留在清单内。
-        rows = db.execute(select(objects.c.seq, objects.c.path, objects.c.size, objects.c.attempts,
+        rows = db.execute(select(objects.c.seq, objects.c.path, objects.c.size, objects.c.source_meta, objects.c.attempts,
             objects.c.owner, objects.c.instance_id, assignments.c.dataset_state).join(assignments,
                 (assignments.c.instance_id == objects.c.instance_id) & (assignments.c.job_id == objects.c.job_id))
             .where(objects.c.instance_id == instance, objects.c.job_id == job_id, objects.c.state == 'running',
@@ -171,6 +172,7 @@ def active_files(store, instance, job_id):
         if row['dataset_state'] == 'stopping':
             state = 'stopping'
         files.append(dict(seq=row['seq'], path=row['path'], size=row['size'], attempts=row['attempts'],
+            size_estimated=bool(json.loads(row['source_meta']).get('size_estimated')),
             state=state, download_bps=sample['download_bps'] if sample else None,
             started_at=sample.get('started_at') if sample else None,
             logs=sample['logs'][-8:] if sample else []))

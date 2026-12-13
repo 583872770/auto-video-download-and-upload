@@ -23,6 +23,7 @@ from webapp.tasks.datasets.destinations.placeholders import checked_path
 from webapp.tasks.datasets.saved_files import entry_action, file_kind, list_directory, saved_root
 from webapp.tasks.datasets.sources.nemo_http import METADATA_FILE
 from webapp.fleet import DOWNLOAD_ROLES, ONLINE_SECONDS
+from webapp.network_proxy import use_proxy
 
 
 def form():
@@ -78,7 +79,8 @@ def register_datasets(app, store, configuration):
         data = form()
         try:
             adapter = source_adapter(data.get('source_type', 'huggingface'))
-            return jsonify(adapter.preview(lambda *args, **kwargs: field(data, *args, **kwargs)))
+            with use_proxy(configuration()[0], app.extensions['clash']):
+                return jsonify(adapter.preview(lambda *args, **kwargs: field(data, *args, **kwargs)))
         except TransferError as error:
             return jsonify(error=str(error)), 502 if error.retry else 400
 

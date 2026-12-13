@@ -115,13 +115,13 @@ export function datasetJobNotice(job: DatasetJob) {
   return `${job.error} 系统最早可于 ${datasetFileTime(job.scan_retry_at)} 继续扫描。`;
 }
 
-export function datasetBytes(bytes: number | null) {
-  if (bytes === null) return '未知';
+export function datasetBytes(bytes: number | null, estimated = false) {
+  if (bytes === null || (estimated && bytes === 0)) return '未知';
   const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
   let unit = 0;
   while (bytes >= 1000 && unit < units.length - 1) {
     bytes /= 1000;
     unit++;
   }
-  return bytes.toLocaleString('zh-CN', { maximumFractionDigits: 2 }) + ' ' + units[unit];
+  return (estimated ? '约 ' : '') + bytes.toLocaleString('zh-CN', { maximumFractionDigits: 2 }) + ' ' + units[unit];
 }

@@ -59,7 +59,7 @@ class DatasetSource:
     def partial_prefix(self, identity):
         return '.frameflow-'
 
-    def download(self, job, item, token, path, guard, received):
+    def download(self, job, item, token, path, guard, received, *, check_size=None):
         """写入执行器分配的暂存文件，传输时检查租约并上报实际接收字节。"""
         raise NotImplementedError
 
@@ -69,7 +69,7 @@ class DatasetSource:
 
         with DiskBudget(store.directory, settings()[0]).lease(
                 'test', task=workspace_task(job['id']), reserve=max(MIB, item['size'])) as lease:
-            return self.download(job, item, token, lease.path / 'payload', guard, received)
+            return self.download(job, item, token, lease.path / 'payload', guard, received, check_size=lease.check)
 
     def publisher(self, mode):
         """使用对应保存器，需要特殊对象键或校验规则的来源可覆盖。"""
@@ -78,7 +78,7 @@ class DatasetSource:
         return DATASET_DESTINATIONS[mode].publish
 
     def settlement_metadata(self, db, item, error):
-        return None, error
+        return None, error, 0
 
     def publish_manifest(self, store, settings, job, storage, guard, check_publication):
         raise NotImplementedError

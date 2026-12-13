@@ -784,6 +784,14 @@ class ClashManager:
                     selected = self.api(self._group_path()).get('now', selected)
                 except ClashError:
                     running = False
+            node_status = []
+            for node in nodes:
+                name = node['name']
+                if not is_notice(name):
+                    measurement = self.delays.get(name) or {}
+                    node_status.append({'name': name, 'type': node['type'],
+                                        'cooling_until': health.get(name, {}).get('until', 0),
+                                        'delay': measurement.get('ms'), 'delay_checked_at': measurement.get('checked_at')})
             return {'installed': self.binary.is_file(), 'running': running,
                     'architecture': 'shared_listeners',
                     'subscription_saved': bool(self.config['subscription_url']),
@@ -797,6 +805,4 @@ class ClashManager:
                     'proxy_url': self.proxy_url, 'testing': dict(self.testing), 'error': self.last_error,
                     'rotation': self.rotation(),
                     'notices': [node['name'] for node in nodes if is_notice(node['name'])],
-                    'nodes': [{'name': node['name'], 'type': node['type'],
-                               'cooling_until': health.get(node['name'], {}).get('until', 0),
-                               'delay': self.delays.get(node['name'])} for node in nodes if not is_notice(node['name'])]}
+                    'nodes': node_status}

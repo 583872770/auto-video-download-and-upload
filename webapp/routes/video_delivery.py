@@ -59,6 +59,7 @@ def register_delivery(app, store):
             return remote_content(store.fleet, row['instance_id'])
         if row['storage'] in CLOUD_MODES:
             from contextlib import ExitStack
+            from webapp.network_proxy import use_proxy
             from webapp.tasks.video.delivery.storage import cloud_client
             with store.connect() as db:
                 config = ledger.storage_config(db, row)
@@ -81,10 +82,11 @@ def register_delivery(app, store):
             mime = content_type(row['path'])
             opened = ExitStack()
             try:
-                client = opened.enter_context(cloud_client(config))
                 if request.method == 'HEAD' or size == 0:
                     opened.close()
                     return Response(status=status, mimetype=mime, headers=headers)
+                with use_proxy(app.extensions['settings_func']()[0], app.extensions['clash']):
+                    client = opened.enter_context(cloud_client(config))
                 if row['storage'] == 'oss':
                     obj = client.get_object(row['object_key'], byte_range=(start, stop - 1))
                 elif row['storage'] == 'ks3':

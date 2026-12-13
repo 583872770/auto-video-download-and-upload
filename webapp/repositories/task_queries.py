@@ -176,6 +176,24 @@ class TaskQueries:
             tasks.c.status.in_(('queued', 'running')), ~held).limit(1)).first() is not None
 
     def download_connection_busy(self):
+        from webapp.database import dataset_jobs, dataset_objects, download_instance_tasks
+        from webapp.fleet import database_time
+
+        # 数据集分片共用实例的 Clash 节点。暂停领取后还要等在途租约结束，才可切换节点。
+        instance = self.fleet.id if self.fleet else 'local'
+        with self.connect() as db:
+            selected = db.execute(select(download_instance_tasks.c.instance_id).where(
+                download_instance_tasks.c.instance_id == instance,
+                download_instance_tasks.c.dataset_state == 'running')).first()
+            if selected:
+                return True
+            stamp = database_time(db, self.db.mysql)
+            files = db.execute(select(dataset_objects.c.seq).where(dataset_objects.c.instance_id == instance,
+                dataset_objects.c.state == 'running', dataset_objects.c.lease_until > stamp).limit(1)).first()
+            scans = db.execute(select(dataset_jobs.c.id).where(dataset_jobs.c.scan_instance_id == instance,
+                dataset_jobs.c.scan_until > stamp).limit(1)).first()
+            if files or scans:
+                return True
         if self.fleet and self.fleet.can_download:
             with self.connect() as db:
                 running = db.execute(select(tasks.c.id).where(tasks.c.instance_id == self.fleet.id,

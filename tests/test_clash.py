@@ -1,6 +1,7 @@
 """Private subscription boundaries and real Mihomo routing with local fixtures."""
 import http.server
 import json
+import os
 from pathlib import Path
 import re
 import select
@@ -15,6 +16,7 @@ from unittest.mock import patch
 from urllib.request import ProxyHandler, build_opener
 
 import yaml
+import requests
 
 from app import create_app
 from webapp.downloader import build_ydl_options
@@ -73,6 +75,46 @@ class ClashTests(unittest.TestCase):
             build_ydl_options({'proxy_mode': 'clash'}, self.root)
         self.assertEqual(build_ydl_options({'proxy_mode': 'direct', 'proxy': 'http://unused'}, self.root)['proxy'], '')
         self.assertEqual(build_ydl_options({'proxy_mode': 'clash', '_resolved_clash_proxy': self.manager.proxy_url}, self.root)['proxy'], self.manager.proxy_url)
+
+    def test_dataset_requests_use_instance_proxy_or_explicit_direct_connection(self):
+        from webapp.network_proxy import fetch_source, use_proxy
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(self.path.encode())
+
+            def log_message(self, *_args):
+                pass
+
+        with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler) as fixture:
+            thread = threading.Thread(target=fixture.serve_forever, daemon=True)
+            thread.start()
+            address = f'http://127.0.0.1:{fixture.server_port}'
+            target = 'http://dataset.invalid/resource'
+            try:
+                with patch.dict(os.environ, HTTP_PROXY='http://127.0.0.1:1', NO_PROXY='*'):
+                    with use_proxy({'proxy_mode': 'manual', 'proxy': address}):
+                        self.assertEqual(fetch_source(requests.get, target, timeout=3).text, target)
+                    with patch.object(self.manager, 'snapshot', return_value={'proxy': address}):
+                        with use_proxy({'proxy_mode': 'clash'}, self.manager):
+                            self.assertEqual(fetch_source(requests.get, target, timeout=3).text, target)
+                with patch.dict(os.environ, HTTP_PROXY='http://127.0.0.1:1', NO_PROXY=''):
+                    with use_proxy({'proxy_mode': 'direct', 'proxy': address}):
+                        self.assertEqual(fetch_source(requests.get, address + '/resource', timeout=3).text, '/resource')
+            finally:
+                fixture.shutdown()
+
+    def test_status_serializes_latency_number_and_measurement_time_separately(self):
+        names = ('measured', 'timeout', 'untested')
+        checked_at = '2026-12-13T12:00:00+00:00'
+        self.manager.delays = {'measured': {'ms': 19, 'checked_at': checked_at},
+                               'timeout': {'ms': None, 'checked_at': checked_at}}
+        with patch.object(self.manager, 'nodes', return_value=[dict(name=name, type='http') for name in names]):
+            rows = self.client.get('/api/clash').json['nodes']
+        self.assertEqual([(row['delay'], row['delay_checked_at']) for row in rows],
+                         [(19, checked_at), (None, checked_at), (None, None)])
 
     def test_subscription_parser_rejects_duplicates_and_runtime_ignores_remote_settings(self):
         node = {'name': 'node', 'type': 'http', 'server': '127.0.0.1', 'port': 1234}

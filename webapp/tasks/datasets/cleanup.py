@@ -200,11 +200,12 @@ def clear_local_partials(store, job, root):
                 path.unlink(missing_ok=True)
 
 
-def clean_next(store, configuration, busy_jobs=lambda: ()):
+def clean_next(store, configuration, busy_jobs=lambda: (), *, clash=None):
     from webapp.account_secrets import AccountSecrets
     from webapp.tasks.datasets.destinations import DATASET_DESTINATIONS, storage_settings
     from webapp.tasks.datasets.transfer import clock, current_instance, transaction
     from webapp.disk_budget import DiskBudget
+    from webapp.network_proxy import use_proxy
 
     busy = busy_jobs()
     with store.connect() as db:
@@ -235,7 +236,8 @@ def clean_next(store, configuration, busy_jobs=lambda: ()):
             abort = DATASET_DESTINATIONS[job['storage_mode']].abort
             if abort is None:
                 raise ValueError('此保存方式没有分片清理方法。')
-            abort(job, storage_settings(job, AccountSecrets().decrypt(job)), item)
+            with use_proxy(configuration()[0], clash):
+                abort(job, storage_settings(job, AccountSecrets().decrypt(job)), item)
         else:
             config, base = configuration()
             if not DiskBudget(store.directory, config).cleanup_dataset(workspace_task(job['id'])):

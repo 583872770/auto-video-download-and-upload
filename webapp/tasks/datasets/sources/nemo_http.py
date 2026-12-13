@@ -3,6 +3,7 @@ import hashlib
 import math
 import time
 from contextvars import ContextVar
+from decimal import Decimal
 from email.utils import parsedate_to_datetime
 from html import unescape
 import json
@@ -13,6 +14,7 @@ from urllib.parse import quote, unquote, urljoin, urlsplit
 import requests
 from urllib3.exceptions import HTTPError as StreamError
 
+from webapp.network_proxy import fetch_source, source_response
 from webapp.tasks.datasets.errors import TransferError, retry_after_seconds, source_http_error, source_network_error
 from webapp.tasks.datasets.external_log import record_failure, record_request
 
@@ -101,7 +103,7 @@ def _request(url, *, guard=None):
     operation = '读取目录列表' if url.startswith(DIRECTORY) else '读取 Portal 清单'
     _wait(url, operation, guard)
     try:
-        response = requests.get(url, timeout=(10, 60))
+        response = fetch_source(requests.get, url, timeout=(10, 60))
     except requests.RequestException as error:
         raise source_network_error('NeMO 源站', error, error_type=NemoError) from error
     if response.status_code == 200:
@@ -135,7 +137,7 @@ def legacy_layout(source_meta):
     return source_meta is not None and 'target_path' in json.loads(source_meta)
 
 
-def _item(job, meta, url):
+def _item(job, meta, url, *, size_estimated=False):
     size = meta.get('size')
     digest = str(meta.get('md5') or '').lower()
     if type(size) is not int or size < 0 or digest and not re.fullmatch(r'[0-9a-f]{32}', digest):
@@ -146,6 +148,8 @@ def _item(job, meta, url):
     meta = {key: _safe(value) for key, value in meta.items()}
     meta.update(source_url=source_urls[-1], portal_candidate=bool(portal_urls),
                 source_urls=source_urls, filename=path.rsplit('/', 1)[-1])
+    if size_estimated:
+        meta['size_estimated'] = True
     return dict(job_id=job['id'], path_hash=hashlib.sha256(path.encode()).hexdigest(),
                 path=path, content_hash=digest, size=size,
                 content_type=meta.get('content_type') or None,
@@ -156,15 +160,22 @@ def merge_sources(previous, entry):
     first = previous['content_hash']
     second = entry['content_hash']
     meta = json.loads(previous['source_meta'])
+    other = json.loads(entry['source_meta'])
     actual = meta.get('verified_md5')
-    if (previous['path'] != entry['path'] or previous['size'] != entry['size']
+    first_exact = not meta.get('size_estimated')
+    second_exact = not other.get('size_estimated')
+    if (previous['path'] != entry['path'] or (first_exact and second_exact and previous['size'] != entry['size'])
             or (second and any(digest and digest != second for digest in (first, actual)))):
         raise NemoError(f"NeMO 两份清单对同一路径的文件大小或校验值不一致：{entry['path']}", retry=False)
-    other = json.loads(entry['source_meta'])
+    size = previous['size']
+    if not first_exact and second_exact:
+        size = entry['size']
+        meta.pop('size_estimated')
+        meta['size'] = str(size)
     meta['source_urls'] = list(dict.fromkeys(meta['source_urls'] + other['source_urls']))
     meta['md5'] = first or second
     meta['last_modified'] = meta.get('last_modified') or other.get('last_modified', '')
-    return dict(content_hash=meta['md5'], source_meta=json.dumps(meta, ensure_ascii=False))
+    return dict(size=size, content_hash=meta['md5'], source_meta=json.dumps(meta, ensure_ascii=False))
 
 
 def portal_page(job, *, guard=None):
@@ -226,6 +237,14 @@ def _decimal_size(value):
     return None
 
 
+def _directory_estimate(value):
+    match = re.fullmatch(r'([0-9]{1,12}(?:\.[0-9]{1,4})?)\s*([KMGTPE])', value, flags=re.I)
+    if not match:
+        return 0
+    amount, unit = match.groups()
+    return min(2**63 - 1, int(Decimal(amount) * 1024 ** ('KMGTPE'.index(unit.upper()) + 1)))
+
+
 def _probe_http_error(response, url, operation, portal):
     if portal and response.status_code in (401, 403, 404, 410):
         return NemoError(f'Portal 文件没有可确认的方案二原始路径（目录站 HTTP {response.status_code}），'
@@ -241,7 +260,7 @@ def _probe_size(url, guard=None, *, portal=False):
         guard()
     try:
         _wait(url, stage, guard)
-        with requests.head(url, timeout=(10, 30), allow_redirects=True,
+        with source_response(requests.head, url, timeout=(10, 30), allow_redirects=True,
                            headers=headers) as response:
             if response.status_code == 200:
                 size = _decimal_size(response.headers.get('Content-Length'))
@@ -251,7 +270,7 @@ def _probe_size(url, guard=None, *, portal=False):
             record_failure(operation + '：HEAD 未取得文件大小', response=response, url=url, method='HEAD', headers=headers)
             if response.status_code in (401, 404, 410):
                 raise _probe_http_error(response, url, stage, portal)
-            if response.status_code in (429, 503) and retry_after_seconds(response):
+            if response.status_code == 429 or (response.status_code == 503 and retry_after_seconds(response)):
                 raise _http_error(response, url, stage)
     except requests.exceptions.SSLError as error:
         record_failure(operation + '失败', error, url=url, method='HEAD', headers=headers)
@@ -259,13 +278,13 @@ def _probe_size(url, guard=None, *, portal=False):
     except requests.RequestException as error:
         record_failure(operation + '失败', error, url=url, method='HEAD', headers=headers)
 
-    # 目录中的 K/M/G 数字是近似值。HEAD 不可用时仅探测首字节，关闭响应而不读正文。
+    # 核对 Portal 映射时，HEAD 不可用才用首字节响应确认目录站文件。
     if guard:
         guard()
     headers = {**headers, 'Range': 'bytes=0-0'}
     try:
         _wait(url, stage, guard)
-        with requests.get(url, timeout=(10, 30), stream=True,
+        with source_response(requests.get, url, timeout=(10, 30), stream=True,
                           headers=headers) as response:
             range_header = response.headers.get('Content-Range', '')
             size = None
@@ -335,9 +354,10 @@ def directory_page(job, *, guard=None):
         size_text = unescape(cells[-1]).strip() if cells else ''
         modified = re.search(r'\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}', row)
         size = _decimal_size(size_text)
-        if size is None:
-            size, _ = _probe_size(url, guard)
-        entries.append(_item(job, {'size': size, 'last_modified': modified.group() if modified else ''}, url))
+        estimated = size is None
+        size = _directory_estimate(size_text) if estimated else size
+        entries.append(_item(job, {'size': size, 'last_modified': modified.group() if modified else ''}, url,
+                             size_estimated=estimated))
     return entries, json.dumps({'queue': queue}) if queue else None
 
 
@@ -358,7 +378,7 @@ def read_range(item, offset, size, guard, received=None):
     end = offset + size - 1
     guard()
     try:
-        with requests.get(url, headers={'Range': f'bytes={offset}-{end}', 'Accept-Encoding': 'identity'},
+        with source_response(requests.get, url, headers={'Range': f'bytes={offset}-{end}', 'Accept-Encoding': 'identity'},
                           stream=True, timeout=(10, 60)) as response:
             if response.status_code != 206:
                 raise NemoError(f'NeMO 文件不支持可靠的 HTTP Range（HTTP {response.status_code}）。')
@@ -373,43 +393,57 @@ def read_range(item, offset, size, guard, received=None):
         raise NemoError('读取 NeMO 文件分段中断。') from error
 
 
-def download(item, path, guard, received=None):
+def download(item, path, guard, received=None, *, check_size=None):
     meta = json.loads(item['source_meta'])
     expected = meta.get('md5')
+    listed_size = None if meta.get('size_estimated') else item['size']
     failures = []
     headers = {'Accept-Encoding': 'identity'}
     for url in meta.get('source_urls') or [meta['source_url']]:
         digest = hashlib.md5(usedforsecurity=False)
-        remaining = item['size']
+        received_bytes = 0
         response = None
         try:
             _wait(url, '下载文件正文', guard)
-            with requests.get(url, headers=headers, stream=True, timeout=(10, 60)) as response:
+            with source_response(requests.get, url, headers=headers, stream=True, timeout=(10, 60)) as response:
                 if response.status_code != 200:
                     record_failure('NeMO 下载源文件失败', response=response, url=url, method='GET', headers=headers, received=0)
                     raise _http_error(response, url, '下载文件正文')
                 record_request('NeMO 下载源文件', response=response, url=url, method='GET', headers=headers)
+                response_size = _decimal_size(response.headers.get('Content-Length'))
+                if listed_size is not None and response_size is not None and response_size != listed_size:
+                    raise NemoError(f'NeMO 源站报告 {response_size:,} 字节，清单登记 {listed_size:,} 字节，'
+                                    '请核对源文件与清单。', retry=False)
+                size = listed_size if listed_size is not None else response_size
+                if size is None and not expected:
+                    raise NemoError('NeMO 下载响应缺少精确大小和源站 MD5，无法核验文件完整性。')
+                if check_size and size is not None:
+                    # 在写入正文前按同一个 GET 返回的大小补足磁盘预留。
+                    check_size(size, force=True)
                 with path.open('wb') as output:
                     for chunk in response.raw.stream(1024 * 1024, decode_content=False):
                         guard()
-                        remaining -= len(chunk)
-                        if remaining < 0:
-                            raise NemoError(f'NeMO 源站返回的内容超过清单登记的 {item["size"]:,} 字节，'
+                        received_bytes += len(chunk)
+                        if size is not None and received_bytes > size:
+                            raise NemoError(f'NeMO 源站返回的内容超过预期的 {size:,} 字节，'
                                             '请核对源文件与清单。', retry=False)
+                        if check_size and size is None:
+                            check_size(received_bytes)
                         output.write(chunk)
                         digest.update(chunk)
                         if received:
                             received(len(chunk))
             actual = digest.hexdigest()
-            if remaining:
-                raise NemoError(f'NeMO 文件传输提前结束，收到 {item["size"] - remaining:,} / {item["size"]:,} 字节。')
+            if size is not None and received_bytes != size:
+                raise NemoError(f'NeMO 文件传输提前结束，收到 {received_bytes:,} / {size:,} 字节。')
             if expected and actual != expected:
                 raise NemoError('NeMO 文件的 MD5 与清单不一致，请核对源文件与清单。', retry=False)
             item['verified_md5'] = actual
+            item['verified_size'] = item['size'] = received_bytes
             return url
         except (requests.RequestException, StreamError) as error:
             record_failure('NeMO 下载源文件失败', error, response=response, url=url, method='GET', headers=headers,
-                           received=item['size'] - remaining)
+                           received=received_bytes)
             failures.append(source_network_error('NeMO 源站', error, error_type=NemoError))
         except NemoError as error:
             failures.append(error)

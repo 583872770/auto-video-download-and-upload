@@ -75,13 +75,18 @@ def archive_key(config, identity):
 
 class OSSStorage:
     def __init__(self, config):
+        from webapp.network_proxy import configure_requests, proxy_mapping
+
         self.config = validate_oss(dict(config))
         self.prefix = '/'.join(filter(None, (self.config['oss_prefix'], config.get('_oss_namespace', ''))))
         import oss2
         access_id, secret, token = credentials(self.config)
         auth = oss2.StsAuth(access_id, secret, token) if token else oss2.Auth(access_id, secret)
+        proxies = proxy_mapping(config)
+        session = oss2.Session()
+        configure_requests(session.session, proxies)
         self.bucket = oss2.Bucket(auth, self.config['oss_endpoint'], self.config['oss_bucket'],
-                                  connect_timeout=30, enable_crc=True)
+                                  connect_timeout=30, enable_crc=True, session=session, proxies=proxies)
 
     def upload_video(self, video, root, report=None, *, include_video=True):
         """Upload only this video's final files, never unrelated files or partials."""

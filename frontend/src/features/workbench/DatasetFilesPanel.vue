@@ -30,6 +30,7 @@ interface ActiveFile {
   seq: number;
   path: string;
   size: number;
+  size_estimated?: boolean;
   attempts: number;
   state: keyof typeof labels;
   download_bps: number | null;
@@ -91,7 +92,7 @@ const { refresh } = usePolling(observing, load, 3000);
           </div>
           <div>
             <dt>文件大小</dt>
-            <dd>{{ datasetBytes(file.size) }}</dd>
+            <dd>{{ datasetBytes(file.size, file.size_estimated) }}</dd>
           </div>
           <div>
             <dt>开始时间</dt>

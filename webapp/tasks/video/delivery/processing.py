@@ -78,6 +78,14 @@ def run(store, task_id, work, report, *, slot=0):
     mode = config.get('storage_mode')
     if mode in CLOUD_MODES:
         config.update({key: value for key, value in payload['config'].items() if key.startswith(mode + '_')})
+        from webapp.clash import ClashManager
+        from webapp.network_proxy import resolve_proxy
+
+        # 交付进程从当前实例配置取出口，持久化处理计划不保存代理地址或凭据。
+        connection = runtime if 'proxy_mode' in runtime else store.effective_download_payload(
+            task_id, {**payload, '_execution_settings': False})['config']
+        manager = ClashManager(store.directory / 'clash') if connection.get('proxy_mode') == 'clash' else None
+        config.update(proxy_mode='manual', proxy=resolve_proxy(connection, manager))
     budget = DiskBudget(store.directory, config)
     lease = budget.adopt(work['disk_lease'], task_id, work['workspace'])
     lease.preserve = True  # Settlement commits before any workspace is deleted.

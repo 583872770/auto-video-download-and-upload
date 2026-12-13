@@ -29,6 +29,7 @@ interface DatasetFile extends DatasetFileStatus {
   seq: number;
   path: string;
   size: number;
+  size_estimated?: boolean;
   attempts: number;
   started_at: number | null;
   finished_at: number | null;
@@ -210,7 +211,7 @@ const rate = computed(() => {
           </dd>
           <dt>{{ job.storage_mode === 'test' ? '已验证' : '已交付' }}</dt>
           <dd>
-            {{ datasetBytes(job.completed_bytes) }} / {{ datasetBytes(job.total_bytes)
+            {{ datasetBytes(job.completed_bytes) }} / {{ datasetBytes(job.total_bytes, job.task_type === 'nemo' && job.completed < job.total)
             }}<template v-if="rate"> · 平均 {{ rate }}</template>
           </dd>
         </dl>
@@ -267,7 +268,7 @@ const rate = computed(() => {
             <tbody>
               <tr v-for="file in files.data.value.items" :key="file.seq">
                 <td class="file-path">{{ file.path }}</td>
-                <td>{{ datasetBytes(file.size) }}</td>
+                <td>{{ datasetBytes(file.size, file.size_estimated) }}</td>
                 <td>{{ file.instance_id ? instanceName(file.instance_id) : '未领取' }}</td>
                 <td>{{ file.attempts }}</td>
                 <td>{{ datasetFileTime(file.started_at) }}</td>

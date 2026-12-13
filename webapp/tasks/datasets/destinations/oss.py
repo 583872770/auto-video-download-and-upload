@@ -1,7 +1,7 @@
 """数据集 OSS 发布、分片上传与回收。"""
 from functools import partial
 
-import requests
+from webapp.network_proxy import source_session
 
 from webapp.tasks.datasets.cleanup import multipart, track_upload, workspace_task
 from webapp.tasks.datasets.errors import TransferError
@@ -100,7 +100,7 @@ def transfer_oss(bucket, key, job, item, token, guard, headers, *, received=None
         return
 
     # 按文件并行，单个 OSS 对象只保留一个分片，源站与目标均复用连接。
-    with requests.Session() as source:
+    with source_session() as source:
         def read(offset, length):
             return bytes(ranges.read_range(url, item, offset, length, guard, get=source.get, received=received))
 

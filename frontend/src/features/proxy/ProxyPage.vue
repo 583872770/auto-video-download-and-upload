@@ -42,7 +42,7 @@ interface Clash {
     updated_at: string;
   }>;
   active_subscription_id: string;
-  nodes: Array<{ name: string; type: string; delay: number | null; cooling_until: number }>;
+  nodes: Array<{ name: string; type: string; delay: number | null; delay_checked_at: string | null; cooling_until: number }>;
   notices: string[];
   testing: { running: boolean; total?: number; done?: number };
   rotation: Rotation;
@@ -79,8 +79,7 @@ const nodes = computed(() => {
   return sort.value === 'delay'
     ? values.sort(
         (a, b) =>
-          (a.delay && a.delay > 0 ? a.delay : Infinity) -
-          (b.delay && b.delay > 0 ? b.delay : Infinity),
+          (a.delay ?? Number.MAX_VALUE) - (b.delay ?? Number.MAX_VALUE),
       )
     : sort.value === 'name'
       ? values.sort((a, b) => a.name.localeCompare(b.name))
@@ -265,8 +264,8 @@ usePolling(
             /></label>
           </div>
           <p class="muted">
-            直连源地址同时用于登录检测和 yt-dlp。:: 由系统选择 IPv6，Docker 需先具备 IPv6
-            网络。已有传输继续使用原连接。
+            连接方式适用于本实例的 YouTube、Hugging Face 和 NeMOArchive 下载及云端交付。
+            直连源地址适用于 YouTube 登录检测和 yt-dlp。:: 表示使用 IPv6。
           </p>
           <button :disabled="!editable || !connectionDirty">保存连接配置</button>
         </fieldset>
@@ -451,7 +450,7 @@ usePolling(
                 </td>
                 <td>{{ node.type }}</td>
                 <td>
-                  {{ node.delay === null ? '未测' : node.delay <= 0 ? '超时' : node.delay + ' ms'
+                  {{ node.delay === null ? (node.delay_checked_at ? '超时' : '未测') : node.delay + ' ms'
                   }}<small v-if="node.cooling_until > Date.now() / 1000" class="cell-note"
                     >冷却到 {{ new Date(node.cooling_until * 1000).toLocaleString('zh-CN') }}</small
                   >

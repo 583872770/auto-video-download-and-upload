@@ -6,6 +6,7 @@ from urllib.parse import quote, urlsplit
 
 import requests
 
+from webapp.network_proxy import source_response, source_session
 from webapp.tasks.datasets.errors import TransferError, source_http_error, source_network_error
 from webapp.tasks.datasets.external_log import record_failure, record_request
 from webapp.tasks.datasets.sources.huggingface import HF
@@ -25,7 +26,7 @@ def resolve(job, item, token):
     url = f'{HF}/buckets/{job["source"]}/resolve/{quote(item["path"], safe="/")}'
     headers = {'Authorization': 'Bearer ' + token} if token else {}
     try:
-        with requests.get(url, headers=headers, stream=True, allow_redirects=False, timeout=(8, 30)) as response:
+        with source_response(requests.get, url, headers=headers, stream=True, allow_redirects=False, timeout=(8, 30)) as response:
             if response.status_code >= 400:
                 record_failure('Hugging Face 查询下载地址失败', response=response, url=url, method='GET')
             else:
@@ -51,7 +52,10 @@ def resolve(job, item, token):
 
 
 def read_range(url, item, offset, size, guard, *, get=None, received=None):
-    get = requests.get if get is None else get
+    if get is None:
+        from functools import partial
+
+        get = partial(source_response, requests.get)
     end = offset + size - 1
     headers = {'Range': f'bytes={offset}-{end}', 'Accept-Encoding': 'identity'}
     response = None
@@ -104,7 +108,7 @@ def verify_source(job, item, token, guard, *, received=None):
 
     def read_lane(first):
         try:
-            with requests.Session() as source:
+            with source_session() as source:
                 for index in range(first, count, RANGES_PER_OBJECT):
                     if stop.is_set():
                         break

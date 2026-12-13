@@ -5,7 +5,7 @@ from contextvars import copy_context
 from functools import partial
 from threading import Event
 
-import requests
+from webapp.network_proxy import source_session
 
 from webapp.tasks.datasets.cleanup import multipart, track_upload, workspace_task
 from webapp.tasks.datasets.errors import TransferError
@@ -138,7 +138,7 @@ def transfer_ranges(client, job, item, token, guard, open_client, *, received=No
     def upload_ranges(first):
         results = []
         try:
-            with closing(open_client()) as part_client, requests.Session() as source:
+            with closing(open_client()) as part_client, source_session() as source:
                 for number in range(first, count + 1, ranges.RANGES_PER_OBJECT):
                     if stop.is_set():
                         break

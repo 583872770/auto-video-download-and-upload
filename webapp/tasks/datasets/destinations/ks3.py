@@ -1,8 +1,9 @@
 """数据集 KS3 保存，NeMOArchive 使用方案二的固定目录和 MD5。"""
-from contextlib import closing
+from contextlib import closing, contextmanager
 from functools import partial
+import json
 
-import requests
+from webapp.network_proxy import source_session
 
 from webapp.disk_budget import DiskBudget
 from webapp.tasks.datasets.cleanup import track_upload, workspace_task
@@ -36,7 +37,7 @@ def publish_to_ks3(store, settings, job, item, storage, token, guard, received, 
                     raise ranges.RangeUnavailable()
                 report('streaming')
                 url = ranges.resolve(job, item, token)
-                with requests.Session() as source:
+                with source_session() as source:
                     def read(offset, length):
                         return bytes(ranges.read_range(url, item, offset, length, guard,
                                      get=source.get, received=received)) if length else b''
@@ -64,22 +65,41 @@ def publish_nemo_to_ks3(store, settings, job, item, storage, token, guard, recei
     metadata = {'frameflow-artifact': item['path_hash']}
     if item['content_hash']:
         metadata['nemo-md5'] = item['content_hash']
+
+    @contextmanager
+    def downloaded():
+        nonlocal source_url
+        with DiskBudget(store.directory, settings()[0]).lease(
+                'downloads', task=workspace_task(job['id']), reserve=max(MIB, item['size'])) as lease:
+            temporary = lease.path / 'payload'
+            report('downloading')
+            source_url = nemo.download(item, temporary, guard, received, check_size=lease.check)
+            yield temporary
+
     with closing(ks3.open_ks3(storage)) as client:
         observe_ks3(client)
-        def write():
-            nonlocal source_url
-            with DiskBudget(store.directory, settings()[0]).lease(
-                    'downloads', task=workspace_task(job['id']), reserve=max(MIB, item['size'])) as lease:
-                temporary = lease.path / 'payload'
-                report('downloading')
-                source_url = nemo.download(item, temporary, guard, received)
-                checksum = {'nemo-md5': item['verified_md5']} if item.get('verified_md5') else {}
-                report('saving')
-                ks3.write_file(client, bucket, key, temporary, item['size'], guard, {**metadata, **checksum}, item.get('content_type'),
+
+        def upload(temporary):
+            report('saving')
+            ks3.write_file(client, bucket, key, temporary, item['size'], guard,
+                           {**metadata, 'nemo-md5': item['verified_md5']}, item.get('content_type'),
                            track=partial(track_upload, store, job))
 
-        result = ks3.checked_publish(client, bucket, key, item['size'], metadata, write,
-                                     on_error=partial(record_failure, '金山云 KS3 上传或校验异常'))
+        def publish(write):
+            return ks3.checked_publish(client, bucket, key, item['size'], metadata, write,
+                                       on_error=partial(record_failure, '金山云 KS3 上传或校验异常'))
+
+        if json.loads(item['source_meta']).get('size_estimated'):
+            # 核验已有对象之前先确定精确大小和实际摘要，避免把目录估算值用于去重。
+            with downloaded() as temporary:
+                metadata['nemo-md5'] = item['verified_md5']
+                result = publish(partial(upload, temporary))
+        else:
+            def write():
+                with downloaded() as temporary:
+                    upload(temporary)
+
+            result = publish(write)
         headers = result.get('ResponseMetadata', {}).get('HTTPHeaders', {})
         item['verified_md5'] = headers.get('x-kss-meta-nemo-md5', result.get('Metadata', {}).get('nemo-md5'))
     return source_url

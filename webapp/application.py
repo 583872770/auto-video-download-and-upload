@@ -123,7 +123,7 @@ def start_background_services(runtime):
     runner.start()
     app.extensions['task_runner'] = runner
     from webapp.tasks.datasets.transfer import start_worker
-    start_worker(store, settings)
+    start_worker(store, settings, clash)
 
 
 def build_application(import_name, config_path=None, state_dir=None, *, start_worker=True,
