@@ -28,6 +28,15 @@ def register_dashboard_routes(context, dashboard):
             return jsonify(error='实时状态暂不可用，等待实例重新上报。'), 503
         return jsonify(value)
 
+    @app.get('/api/workbench/dataset-files')
+    def workbench_dataset_files():
+        from webapp.datasets.activity import active_files
+
+        job_id = request.args.get('job_id', '')
+        if not job_id or len(job_id) > 32:
+            raise ValueError('无效的任务编号。')
+        return jsonify(active_files(context.store, workbench_instance(), job_id))
+
     @app.get('/api/workbench/delivery-speed')
     def workbench_delivery_speed():
         source = request.args.get('source', 'youtube')

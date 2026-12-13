@@ -1,0 +1,156 @@
+"""工作台和文件清单共用的执行阶段日志。"""
+import json
+import threading
+import time
+from collections import deque
+
+from sqlalchemy import func, select
+
+from webapp.database import dataset_file_runs, dataset_objects as objects, download_instance_tasks as assignments
+from webapp.database import dataset_delivery_receipts as receipts
+from webapp.datasets.metrics import DownloadMeter
+from webapp.fleet import database_time
+
+
+MESSAGES = {
+    'preparing': '已领取文件，正在检查源文件和目标位置。',
+    'downloading': '正在从源站下载文件。',
+    'testing': '正在下载并核验文件。',
+    'streaming': '正在读取源文件并分段写入目标位置。',
+    'saving': '源文件读取完成，正在保存到目标位置。',
+    'settling': '正在登记处理结果。',
+    'disk_wait': '空间不足，等待重新领取。',
+    'stopping': '正在停止并释放文件租约。',
+}
+TRANSFER_STAGES = ('downloading', 'testing', 'streaming')
+
+
+class FileActivity:
+    def __init__(self, started_at=None):
+        self.meter = DownloadMeter()
+        self.lock = threading.Lock()
+        self.started_at = time.time() if started_at is None else started_at
+        self.state = 'preparing'
+        self.logs = deque([dict(time=self.started_at, message=MESSAGES[self.state])], maxlen=8)
+
+    def stage(self, state):
+        with self.lock:
+            if state != self.state:
+                self.state = state
+                self.logs.append(dict(time=time.time(), message=MESSAGES[state]))
+
+    def snapshot(self):
+        with self.lock:
+            speed = self.meter.speed() if self.state in TRANSFER_STAGES else 0
+            return dict(state=self.state, started_at=self.started_at, download_bps=speed, logs=list(self.logs))
+
+
+def save_file_run(db, store, item, activity, finished_at, message):
+    # 结算已校验租约。同一事务保存文件结果和原始阶段日志，旧执行者无法覆盖新执行的记录。
+    if activity is None:
+        activity = FileActivity(item['started_at'])
+    logs = [*activity.snapshot()['logs'], dict(time=finished_at, message=message)]
+    db.execute(store.db.upsert(dataset_file_runs, dict(object_seq=item['seq'], started_at=activity.started_at,
+        finished_at=finished_at, logs=json.dumps(logs, ensure_ascii=False)), ['object_seq']))
+
+
+def live_samples(store, rows):
+    # 一页可能包含多个实例，只读取每个实例的一份快照。用租约编号匹配同一次执行。
+    instances = {row['instance_id'] for row in rows if row['instance_id'] and row['owner']}
+    return {owner: sample for instance in instances
+            for owner, sample in store.progress_cache.read_dataset_activity(instance).items()}
+
+
+def file_records(*, include_logs=False):
+    fields = ('seq', 'path', 'size', 'state', 'instance_id', 'attempts', 'error', 'owner', 'lease_until')
+    columns = [*(objects.c[field] for field in fields), dataset_file_runs.c.started_at,
+               func.coalesce(dataset_file_runs.c.finished_at, receipts.c.completed_at).label('finished_at')]
+    if include_logs:
+        columns.append(dataset_file_runs.c.logs)
+    # 旧文件的成功交付时间可由回执提供。分页查询只读取时间，展开单个文件时才取日志文本。
+    source = objects.outerjoin(dataset_file_runs, dataset_file_runs.c.object_seq == objects.c.seq).outerjoin(
+        receipts, receipts.c.object_seq == objects.c.seq)
+    return select(*columns).select_from(source)
+
+
+def file_page(db, store, identity, state, requested_page, now, page_size=50):
+    predicate = (objects.c.job_id == identity) & (objects.c.state == state)
+    total = db.execute(select(func.count()).select_from(objects).where(predicate)).scalar_one()
+    total_pages = (total + page_size - 1) // page_size
+    page = min(requested_page, max(total_pages, 1))
+    offset = (page - 1) * page_size
+    if not total:
+        return dict(items=[], page=page, total_pages=total_pages, total=total)
+
+    if state == 'running':
+        # 当前执行的时间在租约快照里。先给全部执行中的文件排序，再读取本页详情。
+        leases = db.execute(select(objects.c.seq, objects.c.instance_id, objects.c.owner, objects.c.lease_until)
+                            .where(predicate)).mappings().all()
+        active = [row for row in leases if row['lease_until'] > now]
+        samples = live_samples(store, active)
+        starts = {row['seq']: samples.get(row['owner'], {}).get('started_at') for row in active}
+
+        def ordering(row):
+            start = starts.get(row['seq'])
+            return start is not None, start or 0, row['seq']
+
+        leases.sort(key=ordering, reverse=True)
+        page_ids = [row['seq'] for row in leases[offset:offset + page_size]]
+        fetched = db.execute(file_records().where(objects.c.seq.in_(page_ids))).mappings()
+        by_id = {row['seq']: row for row in fetched}
+        rows = [by_id[seq] for seq in page_ids]
+    else:
+        # 先排序文件序号和时间，再展开路径、失败原因和交付回执，缩小排序的数据量。
+        started_at = dataset_file_runs.c.started_at
+        selected = (select(objects.c.seq, started_at).outerjoin(dataset_file_runs,
+            dataset_file_runs.c.object_seq == objects.c.seq).where(predicate)
+            .order_by(started_at.desc(), objects.c.seq.desc()).limit(page_size).offset(offset).subquery())
+        rows = db.execute(file_records().join(selected, selected.c.seq == objects.c.seq)
+                          .order_by(selected.c.started_at.desc(), selected.c.seq.desc())).mappings().all()
+        samples = {}
+    return dict(items=list(file_history(store, rows, now, samples=samples)), page=page,
+                total_pages=total_pages, total=total)
+
+
+def file_history(store, rows, now, *, include_logs=False, samples=None):
+    if samples is None:
+        samples = live_samples(store, [row for row in rows if row['state'] == 'running' and row['lease_until'] > now])
+    for row in rows:
+        public = dict(row)
+        owner = public.pop('owner')
+        lease_until = public.pop('lease_until')
+        saved_logs = public.pop('logs', None)
+        if row['state'] == 'running':
+            # 新一次执行只显示当前租约的时间和日志，避免把上一次记录显示成实时数据。
+            sample = samples.get(owner, {}) if lease_until > now else {}
+            public.update(started_at=sample.get('started_at'), finished_at=None)
+            if include_logs:
+                public.update(logs=sample.get('logs', []), live=lease_until > now)
+        elif include_logs:
+            public.update(logs=json.loads(saved_logs) if saved_logs else [], live=False)
+        yield public
+
+
+def active_files(store, instance, job_id):
+    with store.connect() as db:
+        now = database_time(db, store.db.mysql)
+        # 只读选中实例的有效租约。暂停领取后的在途文件仍保留在清单内。
+        rows = db.execute(select(objects.c.seq, objects.c.path, objects.c.size, objects.c.attempts,
+            objects.c.owner, objects.c.instance_id, assignments.c.dataset_state).join(assignments,
+                (assignments.c.instance_id == objects.c.instance_id) & (assignments.c.job_id == objects.c.job_id))
+            .where(objects.c.instance_id == instance, objects.c.job_id == job_id, objects.c.state == 'running',
+                   objects.c.lease_until > now, assignments.c.task_type.in_(('huggingface', 'nemo')))
+            .order_by(objects.c.seq)).mappings().all()
+    samples = live_samples(store, rows)
+    files = []
+    for row in rows:
+        # 租约编号随重新领取变化，避免把上一轮执行的速度和日志套到新一轮上。
+        sample = samples.get(row['owner'])
+        state = sample['state'] if sample else 'claimed'
+        if row['dataset_state'] == 'stopping':
+            state = 'stopping'
+        files.append(dict(seq=row['seq'], path=row['path'], size=row['size'], attempts=row['attempts'],
+            state=state, download_bps=sample['download_bps'] if sample else None,
+            started_at=sample.get('started_at') if sample else None,
+            logs=sample['logs'] if sample else []))
+    return dict(job_id=job_id, files=files)

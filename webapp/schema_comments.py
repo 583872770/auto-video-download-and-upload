@@ -38,6 +38,7 @@ TABLE_COMMENTS = {
     'dataset_job_profiles': '数据集客户任务资料表',
     'download_instance_tasks': '下载实例选定的任务，每个实例最多一条',
     'dataset_objects': '数据集对象清单、执行租约及交付结果表',
+    'dataset_file_runs': '数据集文件最近一次执行的时间和阶段日志',
     'dataset_cleanup': '数据集实例工作区和未完成分片清理记录表',
     'dataset_delivery_receipts': '数据集正式交付及测试核验回执表',
     'workers': '实例工作进程心跳表',
@@ -123,6 +124,9 @@ COMMON_COLUMN_COMMENTS = {
 # Ambiguous fields get a table-specific explanation where the common label is
 # too broad for an operator reading the schema in DataGrip.
 COLUMN_COMMENTS = {
+    'dataset_file_runs': {'object_seq': '文件清单对象的全局序号',
+                          'started_at': '最近一次执行的领取时间戳', 'finished_at': '该次执行结算时间戳',
+                          'logs': '与下载工作台共用的阶段日志 JSON'},
     'dataset_delivery_receipts': {'object_seq': '成功结算对象的全局序号',
                                   'completed_at': '成功结算时间戳',
                                   'instance_id': '实际执行交付或测试核验的实例'},

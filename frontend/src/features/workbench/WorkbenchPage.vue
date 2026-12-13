@@ -15,6 +15,7 @@ import CapacityPanel from './CapacityPanel.vue';
 import DeliverySpeedPanel from './DeliverySpeedPanel.vue';
 import ProcessPanel from './ProcessPanel.vue';
 import WorkbenchSpeeds from './WorkbenchSpeeds.vue';
+import DatasetFilesPanel from './DatasetFilesPanel.vue';
 import DatasetTaskControls from './DatasetTaskControls.vue';
 import DownloadTaskPicker from './DownloadTaskPicker.vue';
 import { saveTaskSelection } from './taskSelection';
@@ -325,6 +326,12 @@ watch(selectedMatches, (isVideo) => {
       :live="headerStatus.liveData"
       :live-received-at="headerStatus.liveReceivedAt"
       :live-error="headerStatus.liveError"
+    />
+    <DatasetFilesPanel
+      v-if="dataset"
+      :key="'dataset-files:' + instances.epoch + ':' + dataset.id"
+      :job="dataset"
+      :online="!!queue?.online"
     />
     <DeliverySpeedPanel
       v-if="selectedSource"

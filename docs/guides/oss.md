@@ -3,7 +3,7 @@
 ## 任务中心配置
 
 1. 打开任务中心，进入具体任务的“任务设置”。
-2. 在“本任务文件保存”选择“阿里云 OSS”。上传后继续保留本地副本。
+2. 在“文件保存”选择“阿里云 OSS”。上传后继续保留本地副本。
 3. 填写本任务的本地根目录、任务相对子目录和是否按视频 ID 分目录。
 4. 填写 OSS Endpoint、Bucket、对象前缀、AccessKey ID、AccessKey Secret；临时凭据另需 STS Security Token。Endpoint 使用地域地址，如 `https://oss-cn-hangzhou.aliyuncs.com`，不包含 Bucket 名称；支持同地域内网地址。
 5. 保存到当前任务。有在途执行时先暂停并等待结束，才能修改文件保存。

@@ -41,8 +41,8 @@ services:
       VIDEO_WORKER_DB_POOL_SIZE: ${VIDEO_WORKER_DB_POOL_SIZE:-2}
       VIDEO_WORKER_DB_MAX_OVERFLOW: ${VIDEO_WORKER_DB_MAX_OVERFLOW:-0}
     volumes:
-      - app_config:/data/config
-      - app_state:/app/.cache/web
+      - app_config:/data/config # 应用配置和本地 Cookie
+      - app_state:/app/.cache/web # 实例身份和运行状态
       - type: bind
         # Docker 引擎所在 Linux 服务器的绝对路径，避免 Windows 展开相对路径。
         source: ${VIDEO_DOWNLOAD_DIR:-/srv/youtube-videos}

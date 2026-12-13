@@ -6,6 +6,7 @@ from sqlalchemy import select
 from werkzeug.exceptions import Conflict, Forbidden
 
 from webapp.datasets import io
+from webapp.datasets.activity import file_history, file_page, file_records
 from webapp import task_storage
 from webapp.account_secrets import AccountSecrets
 from webapp.config.schema import DATASET_CONCURRENCY_KEYS
@@ -117,15 +118,31 @@ def register_datasets(app, store):
         mode = request.args.get('state', 'failed')
         if mode not in ('running', 'failed', 'complete', 'queued'):
             raise ValueError('无效的对象状态。')
-        after = request.args.get('after', default=0, type=int)
-        fields = ('seq', 'path', 'size', 'state', 'instance_id', 'attempts', 'error')
-        with store.connect() as db:
+        page = max(1, request.args.get('page', default=1, type=int))
+        with store.db.engine.connect() as db:
+            # 运行中的文件会跨状态移动，计数和本页内容需使用同一个数据库快照。
+            if store.db.mysql:
+                db.execution_options(isolation_level='REPEATABLE READ')
+            else:
+                db.exec_driver_sql('BEGIN')
             if not db.execute(select(jobs.c.id).where(jobs.c.id == identity, jobs.c.state != 'deleted')).scalar():
                 abort(404, description='数据集任务不存在。')
-            rows = db.execute(select(*(objects.c[k] for k in fields)).where(
-                objects.c.job_id == identity, objects.c.state == mode, objects.c.seq > after)
-                .order_by(objects.c.seq).limit(51)).mappings().all()
-        return jsonify(items=[dict(row) for row in rows[:50]], next_cursor=rows[49]['seq'] if len(rows) > 50 else None)
+            now = clock(db, store) if mode == 'running' else 0
+            result = file_page(db, store, identity, mode, page, now)
+        return jsonify(result)
+
+    @app.get('/api/jobs/datasets/<identity>/objects/<int:seq>/log')
+    def dataset_file_log(identity, seq):
+        if not 0 < seq <= 2**63 - 1:
+            abort(404, description='文件不存在。')
+        with store.connect() as db:
+            visible = select(jobs.c.id).where(jobs.c.id == identity, jobs.c.state != 'deleted').exists()
+            row = db.execute(file_records(include_logs=True).where(
+                visible, objects.c.job_id == identity, objects.c.seq == seq)).mappings().first()
+            if not row:
+                abort(404, description='文件不存在。')
+            now = clock(db, store) if row['state'] == 'running' else 0
+        return jsonify(next(file_history(store, [row], now, include_logs=True)))
 
     @app.post('/api/jobs/datasets/<identity>/control')
     def dataset_control(identity):
@@ -142,6 +159,9 @@ def register_datasets(app, store):
                 administrator('仅管理员可以删除 Hugging Face 任务。')
                 finished = delete_job(db, store, row, data.get('confirmation'))
                 return jsonify(ok=True, cleanup_pending=not finished), 200 if finished else 202
+            elif action == 'retry_file':
+                from webapp.datasets.control import retry_file
+                retry_file(db, row, data.get('seq'))
             elif action == 'configure':
                 administrator()
                 validate_task_settings(data)

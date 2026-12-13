@@ -19,12 +19,14 @@ class FrontendTests(unittest.TestCase):
         self.setup_admin()
         self.assertEqual(self.app.test_client().get('/settings').location, '/login')
         bundle = dict(script='frontend/main.js', styles=[], preload=[])
-        with patch('webapp.frontend.assets', return_value=bundle):
+        with (patch('webapp.frontend.assets', return_value=bundle),
+              patch.dict('os.environ', {'VIDEO_TASK_STORAGE_ROOT': '/data/videos'})):
             response = self.client.get('/settings')
         self.assertEqual(response.status_code, 200)
         bootstrap = json.loads(re.search(r'id="frontend-bootstrap"[^>]*>(.*?)</script>', response.text, re.S)[1])
         self.assertEqual(bootstrap['role'], 'admin')
-        self.assertEqual(set(bootstrap), {'csrf','fleetEnabled','role'})
+        self.assertEqual(set(bootstrap), {'csrf', 'fleetEnabled', 'role', 'taskStorageRoot'})
+        self.assertEqual(bootstrap['taskStorageRoot'], '/data/videos')
         self.assertNotIn('/static/app.js', response.text)
         self.assertIn('/static/frontend/main.js', response.text)
 

@@ -16,6 +16,7 @@ from webapp.database import download_instance_tasks as assignments, dataset_jobs
 from webapp.disk_budget import DiskBudget, DiskPressure, file_lock, is_disk_full
 from webapp.fleet import database_time
 from webapp.source_admission import DATASET_ACTIVE_STATES
+from webapp.datasets.activity import FileActivity, save_file_run
 from webapp.datasets.destination import DATASET_DESTINATIONS, storage_settings
 from webapp.datasets.cleanup import clean_next, workspace_task
 from webapp.task_storage import CLOUD_MODES
@@ -115,7 +116,7 @@ def claim(store, job_id, *, local_manifest=False, scan=None):
         if item['state'] == 'queued':
             db.execute(jobs.update().where(jobs.c.id == job_id).values(
                 busy=jobs.c.busy + 1, transfer_started_at=job['transfer_started_at'] or stamp))
-        return dict(job), {**item, 'attempts': tries, 'session_id': session['id']}, owner
+        return dict(job), {**item, 'attempts': tries, 'session_id': session['id'], 'started_at': stamp}, owner
 
 
 def lease_where(job, item, owner, stamp):
@@ -247,7 +248,7 @@ def local_manifest_job(store, instance):
 
 
 def settle(store, job, item, owner, error=None, *, space=False, destination_blocked=False, stopped=False,
-           source_url=None):
+           source_url=None, activity=None):
     with transaction(store) as db:
         saved = checked_job(db, store, job, item, owner)
         target = jobs.update().where(jobs.c.id == job['id'])
@@ -311,6 +312,17 @@ def settle(store, job, item, owner, error=None, *, space=False, destination_bloc
             values['source_meta'] = json.dumps(meta, ensure_ascii=False)
         db.execute(objects.update().where(objects.c.seq == item['seq']).values(**values))
         if state == 'complete':
+            outcome = '文件核验完成。' if saved['storage_mode'] == 'test' else '文件交付完成。'
+        elif state == 'failed':
+            outcome = '文件处理失败。'
+        elif stopped:
+            outcome = '已停止，文件已返回待领取队列。'
+        elif destination_blocked:
+            outcome = '目标位置需要处理，文件已返回待领取队列。'
+        else:
+            outcome = '本次执行结束，文件已返回待领取队列。'
+        save_file_run(db, store, item, activity, stamp, outcome)
+        if state == 'complete':
             # 租约已在同一事务内校验。回执跟随成功结算提交，由实际完成的实例记账。
             db.execute(dataset_delivery_receipts.insert().values(object_seq=item['seq'],
                 instance_id=instance, completed_at=stamp, size=item['size']))
@@ -349,13 +361,20 @@ def verify_source(store, settings, job, item, token, guard, received=None):
             guard()
 
 
-def run_one(store, settings, claimed, received=None, cancellation=None):
+def run_one(store, settings, claimed, received=None, cancellation=None, activity=None):
     job, item, owner = claimed
+    if item is not None and activity is None:
+        activity = FileActivity(item['started_at'])
     error = None
     space = False
     destination_blocked = False
     source_url = None
     mode = job['storage_mode']
+
+    def report(state):
+        if activity is not None:
+            activity.stage(state)
+
     with heartbeat(store, job, item, owner) as check_lease:
         def guard():
             check_lease()
@@ -366,6 +385,8 @@ def run_one(store, settings, claimed, received=None, cancellation=None):
             guard()
             if received is not None:
                 received(size)
+            if activity is not None:
+                activity.meter.received(size)
 
         try:
             guard()
@@ -400,6 +421,7 @@ def run_one(store, settings, claimed, received=None, cancellation=None):
             if job['source_type'] == 'nemo':
                 nemo.confirm_portal_path(item, guard)
             if mode == 'test':
+                report('testing')
                 if job['source_type'] == 'nemo':
                     with DiskBudget(store.directory, settings()[0]).lease(
                             'test', task=workspace_task(job['id']), reserve=max(io.MIB, item['size'])) as lease:
@@ -408,15 +430,16 @@ def run_one(store, settings, claimed, received=None, cancellation=None):
                     verify_source(store, settings, job, item, token, guard, on_received)
             elif job['source_type'] == 'nemo' and mode == 'ks3':
                 from webapp.datasets.destination import publish_nemo_to_ks3
-                source_url = publish_nemo_to_ks3(store, settings, job, item, storage, guard, on_received)
+                source_url = publish_nemo_to_ks3(store, settings, job, item, storage, guard, on_received, report)
             else:
                 publish = DATASET_DESTINATIONS[mode]
-                result = publish(store, settings, job, item, storage, token, guard, on_received)
+                result = publish(store, settings, job, item, storage, token, guard, on_received, report)
                 if job['source_type'] == 'nemo':
                     source_url = result
         except TransferStopped:
             # 先退出传输和临时文件上下文，再释放租约，其他实例才可重新领取。
-            settle(store, job, item, owner, stopped=True)
+            report('stopping')
+            settle(store, job, item, owner, stopped=True, activity=activity)
             return
         except LeaseLost:
             raise
@@ -446,10 +469,12 @@ def run_one(store, settings, claimed, received=None, cancellation=None):
                 # SDK 异常可能携带已签名地址，不写入接口、数据库或日志。
                 error = io.TransferError(f'数据集传输失败（{type(failure).__name__}），请检查凭据、网络和运行环境。')
         if error is not None and cancellation is not None and cancellation.is_set():
-            settle(store, job, item, owner, stopped=True)
+            report('stopping')
+            settle(store, job, item, owner, stopped=True, activity=activity)
         else:
+            report('disk_wait' if space else 'settling')
             settle(store, job, item, owner, error, space=space, destination_blocked=destination_blocked,
-                   source_url=source_url)
+                   source_url=source_url, activity=activity)
 
 
 def worker_capacity(resources):
@@ -477,8 +502,10 @@ def start_worker(store, settings):
                 return
             meter = metrics.DownloadMeter()
             next_sample = 0
+            had_activity = False
             with ThreadPoolExecutor(max_workers=MAX_FILE_CONCURRENCY, thread_name_prefix='dataset-transfer') as pool:
                 pending = {}
+                activities = {}
                 pending_lock = threading.Lock()
                 scan_future = None
                 cleanup = None
@@ -489,23 +516,37 @@ def start_worker(store, settings):
                     with pending_lock:
                         return tuple(set(pending.values()))
 
+                def submit(work):
+                    job, item, owner = work
+                    activity = FileActivity(item['started_at']) if item is not None else None
+                    future = pool.submit(run_one, store, settings, work, meter.received, cancellation, activity)
+                    pending[future] = job['id']
+                    if activity is not None:
+                        activities[future] = (owner, activity)
+                    return future
+
                 while True:
                     try:
                         now = time.monotonic()
-                        if now >= next_sample:
-                            # 每个实例只发布一份短期采样。分片回调只更新内存计数。
-                            store.progress_cache.publish_dataset_speed(identity, meter.speed())
-                            next_sample = now + 1.5
                         for future in tuple(pending):
                             if future.done():
                                 with pending_lock:
                                     del pending[future]
+                                activities.pop(future, None)
                                 try:
                                     future.result()
                                 except LeaseLost:
                                     pass
                                 except Exception as error:
                                     LOGGER.warning('数据集文件执行暂不可用（%s）。', type(error).__name__)
+                        if now >= next_sample:
+                            # 每个实例批量上报所有在途文件，分片回调只更新内存计数。
+                            store.progress_cache.publish_dataset_speed(identity, meter.speed())
+                            if activities or had_activity:
+                                store.progress_cache.publish_dataset_activity(identity, {
+                                    owner: activity.snapshot() for owner, activity in activities.values()})
+                            had_activity = bool(activities)
+                            next_sample = now + 1.5
                         if now >= next_cleanup and (cleanup is None or cleanup.done()):
                             if cleanup is not None:
                                 completed_cleanup, cleanup = cleanup, None
@@ -523,8 +564,7 @@ def start_worker(store, settings):
                             work = claim(store, job_id, local_manifest=True) if job_id else None
                             if work:
                                 with pending_lock:
-                                    future = pool.submit(run_one, store, settings, work, meter.received, cancellation)
-                                    pending[future] = job_id
+                                    submit(work)
                         if (selected and (selected.selection_state == 'running' or
                                 selected.selection_state == 'paused' and selected.state == 'finalizing') and not selected.paused
                                 and selected.state in DATASET_ACTIVE_STATES and not cancellation.is_set()):
@@ -534,16 +574,14 @@ def start_worker(store, settings):
                                 with pending_lock:
                                     work = claim(store, selected.id, scan=True)
                                     if work:
-                                        scan_future = pool.submit(run_one, store, settings, work, meter.received, cancellation)
-                                        pending[scan_future] = selected.id
+                                        scan_future = submit(work)
                             used = len(pending) - int(scan_future in pending)
                             for _ in range(capacity - used):
                                 with pending_lock:
                                     work = claim(store, selected.id, scan=False if streaming_scan else None)
                                     if work is None:
                                         break
-                                    future = pool.submit(run_one, store, settings, work, meter.received, cancellation)
-                                    pending[future] = selected.id
+                                    submit(work)
                                 if work[1] is None:
                                     break
                         if pending:

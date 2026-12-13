@@ -56,6 +56,41 @@ def delete_job(db, store, job, confirmation):
     return not job['total'] and finish(db, identity)
 
 
+def requeue_failed(db, job_id, file_seq=None):
+    # 新一轮领取重新计数和分配实例。按任务和失败状态过滤，保护在途文件和已交付记录。
+    failed = objects.update().where(objects.c.job_id == job_id, objects.c.state == 'failed')
+    if file_seq is not None:
+        failed = failed.where(objects.c.seq == file_seq)
+    return db.execute(failed.values(state='queued', attempts=0, instance_id=None, available_at=0,
+                                    owner=None, lease_until=0, error=None)).rowcount
+
+
+def require_current_layout(db, job):
+    # 启动和重试共用目录校验，防止旧组学清单再次按过时的路径交付。
+    if job['source_type'] == 'nemo' and job['total']:
+        from webapp.datasets.nemo import LEGACY_LAYOUT_ERROR
+        from webapp.datasets.transfer import is_legacy_layout
+        if is_legacy_layout(db, job):
+            raise Conflict(LEGACY_LAYOUT_ERROR)
+
+
+def retry_file(db, job, file_seq):
+    if type(file_seq) is not int or not 0 < file_seq <= 2**63 - 1:
+        raise ValueError('无效的文件编号。')
+    # 生成交付清单时需要固定的文件结果，等生成完成后才能重新排队。
+    if job['state'] not in ('scanning', 'transferring', 'failed'):
+        raise Conflict('当前任务状态无法重试文件。')
+    require_current_layout(db, job)
+    # 调用方持有任务行锁，和文件结算采用相同的锁序，避免重复重试时重复扣减失败数。
+    if not job['failed'] or not requeue_failed(db, job['id'], file_seq):
+        raise Conflict('该文件不在当前任务的失败队列中，请刷新文件清单。')
+    # 已结束的失败任务恢复到传输阶段。正在扫描的任务继续使用原游标和租约。
+    # 领取权限沿用下载实例的当前分配和暂停状态，由工作台和实例页面控制。
+    state = 'transferring' if job['state'] == 'failed' else job['state']
+    db.execute(jobs.update().where(jobs.c.id == job['id']).values(
+        state=state, failed=job['failed'] - 1, finished_at=None))
+
+
 def control(db, store, job, instance, action):
     # 调用方先取得来源切换锁，再锁任务行。领取和结算都先锁任务行，切换时不会漏过在途租约。
     identity = job['id']
@@ -77,11 +112,7 @@ def control(db, store, job, instance, action):
     retry = action == 'retry' and state in ('failed', 'transferring') and job['failed']
     if not retry and (action != 'start' or state not in (*DATASET_ACTIVE_STATES, 'draft', 'scan_failed')):
         raise Conflict('当前任务状态无法执行该操作。')
-    if job['source_type'] == 'nemo' and job['total']:
-        from webapp.datasets.nemo import LEGACY_LAYOUT_ERROR
-        from webapp.datasets.transfer import is_legacy_layout
-        if is_legacy_layout(db, job):
-            raise Conflict(LEGACY_LAYOUT_ERROR)
+    require_current_layout(db, job)
     node = None
     if store.fleet:
         node = db.execute(select(instances).where(instances.c.id == instance,
@@ -98,8 +129,7 @@ def control(db, store, job, instance, action):
 
     changes = dict(paused=0, error=None)
     if retry:
-        db.execute(objects.update().where(objects.c.job_id == identity, objects.c.state == 'failed')
-                   .values(state='queued', attempts=0, instance_id=None, available_at=0, error=None))
+        requeue_failed(db, identity)
         changes.update(state='transferring', failed=0, finished_at=None)
     elif state in ('draft', 'scan_failed'):
         changes.update(state='scanning', scan_until=0)

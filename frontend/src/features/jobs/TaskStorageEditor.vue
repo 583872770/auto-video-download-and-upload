@@ -51,13 +51,7 @@ const objectStore = computed(() => (cloud.value === 'ks3' ? 'ks3' : 'tos'));
 </script>
 <template>
   <section class="task-storage-editor">
-    <div class="section-heading">
-      <div>
-        <h3>本任务文件保存</h3>
-        <p class="muted">本任务独立配置；执行实例提供磁盘和网络，保存规则随任务执行。</p>
-      </div>
-      <span class="badge">任务配置</span>
-    </div>
+    <h3>文件保存</h3>
     <div class="storage-mode-options">
       <label
         v-for="[value, help] in availableModes"
@@ -78,14 +72,14 @@ const objectStore = computed(() => (cloud.value === 'ks3' ? 'ks3' : 'tos'));
     </div>
     <div v-if="showLocalPath" class="form-grid">
       <label
-        >素材根目录<input
+        >保存根目录<input
           v-model="storage.path"
           name="task-storage-path"
           required
           :disabled="destinationLocked"
           maxlength="4096"
           placeholder="例如 /data/videos"
-        /><small>此路径位于实际执行实例；相对路径以该实例工作目录为基准。</small></label
+        /><small>以执行实例上的路径为准。相对路径从该实例的配置文件所在目录解析。</small></label
       >
       <label
         >任务子目录<input

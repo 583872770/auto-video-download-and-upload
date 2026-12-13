@@ -13,8 +13,9 @@ from unittest.mock import Mock, patch
 from sqlalchemy import select
 
 from tests import test_fleet, test_mysql, test_scale
-from webapp.database import (batches, dataset_cleanup, dataset_delivery_receipts, dataset_job_profiles,
+from webapp.database import (batches, dataset_cleanup, dataset_delivery_receipts, dataset_file_runs, dataset_job_profiles,
                              dataset_jobs, dataset_objects, settings)
+from webapp.datasets.activity import FileActivity
 from webapp.datasets.cleanup import clean_next, multipart, track_upload, workspace_task
 from webapp.datasets.io import TransferError, source_page
 from webapp.datasets.stream import RangeUnavailable, read_range
@@ -32,6 +33,50 @@ TOS = dict(storage_mode='tos', tos_region='cn-beijing', tos_bucket='customer-buc
 
 class DatasetPageTests(unittest.TestCase):
     setUp = test_scale.ScaleTests.setUp
+
+    def test_retry_file_preserves_nemo_scan_and_rejects_legacy_layout(self):
+        from webapp.datasets.nemo import LEGACY_LAYOUT_ERROR
+
+        endpoint = '/api/jobs/datasets'
+        with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
+            created = self.client.post(endpoint, json=dict(source_type='nemo', customer='Fixture', name='Streaming retry',
+                storage=dict(storage_mode='test')), headers=self.headers)
+            self.assertEqual(created.status_code, 201, created.json)
+            identity = created.json['id']
+            control = f'{endpoint}/{identity}/control'
+            started = self.client.post(control, json={'action': 'start'}, headers=self.headers)
+            self.assertEqual(started.status_code, 200, started.json)
+
+        scan, _, owner = claim(self.store, identity, scan=True)
+        cursor = json.dumps({'queue': ['next-page']})
+        save_page(self.store, scan, owner, [object_row(identity, 1)], cursor)
+        active_scan, _, scan_owner = claim(self.store, identity, scan=True)
+        transfer = claim(self.store, identity, scan=False)
+        settle(self.store, *transfer, TransferError('Fixture failure', retry=False))
+        seq = transfer[1]['seq']
+        request = {'action': 'retry_file', 'seq': seq}
+        with self.store.connect() as db:
+            metadata = db.execute(select(dataset_objects.c.source_meta).where(dataset_objects.c.seq == seq)).scalar_one()
+            db.execute(dataset_objects.update().where(dataset_objects.c.seq == seq)
+                       .values(source_meta=json.dumps({'target_path': 'legacy'})))
+
+        blocked = self.client.post(control, json=request, headers=self.headers)
+        self.assertEqual(blocked.status_code, 409, blocked.json)
+        self.assertIn(LEGACY_LAYOUT_ERROR, str(blocked.json))
+        with self.store.connect() as db:
+            db.execute(dataset_objects.update().where(dataset_objects.c.seq == seq).values(source_meta=metadata))
+
+        retried = self.client.post(control, json=request, headers=self.headers)
+        self.assertEqual(retried.status_code, 200, retried.json)
+        with self.store.connect() as db:
+            saved = db.execute(select(dataset_jobs).where(dataset_jobs.c.id == identity)).mappings().one()
+        self.assertEqual((saved['state'], saved['cursor'], saved['scan_owner'], saved['failed']),
+                         ('scanning', cursor, scan_owner, 0))
+        claimed = claim(self.store, identity, scan=False)
+        self.assertEqual((claimed[1]['seq'], claimed[1]['attempts']), (seq, 1))
+        settle(self.store, *claimed)
+        save_page(self.store, active_scan, scan_owner, [], None)
+        self.assertEqual(self.client.get(f'/api/jobs/{identity}').json['state'], 'complete')
 
     def test_nemo_directory_unavailable_uses_portal_scanner_after_start(self):
         from webapp.datasets.nemo import NemoError
@@ -378,6 +423,9 @@ class DatasetPageTests(unittest.TestCase):
             db.execute(dataset_jobs.update().where(dataset_jobs.c.id == identity).values(state='failed', total=5))
             db.execute(dataset_objects.insert(), [object_row(identity, number) for number in range(5)]
                        + [object_row(another, 0)])
+            sequenced = db.execute(select(dataset_objects.c.seq)).scalars().all()
+            db.execute(dataset_file_runs.insert(), [dict(object_seq=seq, started_at=1, finished_at=2, logs='[]')
+                                                     for seq in sequenced])
 
         response = self.client.post(f'/api/jobs/datasets/{identity}/control', headers=self.headers,
                                     json={'action': 'delete', 'confirmation': data['name']})
@@ -387,8 +435,11 @@ class DatasetPageTests(unittest.TestCase):
 
         def remaining():
             with self.store.connect() as db:
-                return len(db.execute(select(dataset_objects.c.seq).where(
+                objects = len(db.execute(select(dataset_objects.c.seq).where(
                     dataset_objects.c.job_id == identity)).all())
+                runs = len(db.execute(select(dataset_file_runs.c.object_seq)).all())
+                self.assertEqual(runs, objects + 1)
+                return objects
 
         self.assertEqual(remaining(), 5)
         config = lambda: ({}, self.root)
@@ -599,12 +650,45 @@ class DatasetPageTests(unittest.TestCase):
                                               headers=self.headers).status_code, 200)
             item = object_row(identity, 1, 4)
             settings = lambda: ({'disk_min_free_gb': 0, 'disk_resume_free_gb': 0, 'min_free_gb': 0}, self.root)
-            with patch('webapp.datasets.io.source_page', return_value=([item], None)), \
-                 patch('webapp.datasets.destination.download', side_effect=lambda *args, **kwargs: args[-1].write_bytes(b'data')):
+            with patch('webapp.datasets.io.source_page', return_value=([item], None)):
                 run_one(self.store, settings, claim(self.store, identity))
-                run_one(self.store, settings, claim(self.store, identity))
+            claimed = claim(self.store, identity)
+            seq = claimed[1]['seq']
+            log_url = f'{endpoint}/objects/{seq}/log'
+            activity = FileActivity(claimed[1]['started_at'])
+
+            def download(job, item, token, path, *, received):
+                self.store.progress_cache.publish_dataset_activity('local', {claimed[2]: activity.snapshot()})
+                workbench = self.client.get('/api/workbench/dataset-files', query_string={'job_id': identity}).json['files'][0]
+                detail = self.client.get(log_url).json
+                self.assertTrue(detail['live'])
+                self.assertEqual(detail['started_at'], workbench['started_at'])
+                self.assertIsNone(detail['finished_at'])
+                self.assertEqual(detail['logs'], workbench['logs'])
+                path.write_bytes(b'data')
+
+            with patch('webapp.datasets.destination.download', side_effect=download) as source:
+                run_one(self.store, settings, claimed, activity=activity)
+                source.assert_called_once()
             self.assertEqual((target / 'customer' / 'huggingface' / identity / item['path']).read_bytes(), b'data')
             self.assertEqual(self.client.get(f'/api/jobs/{identity}').json['state'], 'complete')
+            sample = activity.snapshot()
+            self.store.progress_cache.publish_dataset_activity('local', {})
+            detail = self.client.get(log_url).json
+            self.assertFalse(detail['live'])
+            self.assertEqual(detail['logs'][:-1], sample['logs'])
+            self.assertIn('正在保存', detail['logs'][-3]['message'])
+            self.assertEqual(detail['logs'][-1]['time'], detail['finished_at'])
+            self.assertGreaterEqual(detail['finished_at'], detail['started_at'])
+            rows = self.client.get(endpoint + '/objects?state=complete').json['items']
+            self.assertEqual((rows[0]['started_at'], rows[0]['finished_at']), (detail['started_at'], detail['finished_at']))
+            self.assertNotIn('logs', rows[0])
+            self.assertEqual(self.client.get(f'/api/jobs/datasets/{"f" * 32}/objects/{seq}/log').status_code, 404)
+            with self.store.connect() as db:
+                db.execute(dataset_file_runs.delete().where(dataset_file_runs.c.object_seq == seq))
+            legacy = self.client.get(log_url).json
+            self.assertEqual((legacy['started_at'], legacy['finished_at'], legacy['logs']),
+                             (None, detail['finished_at'], []))
 
     def test_oss_dataset_streams_verified_bytes_without_staging(self):
         from oss2.exceptions import NoSuchKey
@@ -754,6 +838,173 @@ class DatasetPageTests(unittest.TestCase):
 class DatasetFleetTests(unittest.TestCase):
     setUp = test_fleet.FleetTests.setUp
     setup_fleet = test_fleet.FleetTests.setup_fleet
+
+    def test_file_list_paginates_after_sorting_by_start_time(self):
+        endpoint = '/api/jobs/datasets'
+        with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
+            response = self.client.post(endpoint, json=dict(source='nvidia/fixture', customer='Fixture',
+                name='File pages', storage=dict(storage_mode='test')), headers=self.headers)
+        self.assertEqual(response.status_code, 201, response.json)
+        identity = response.json['id']
+        with self.manager.connect() as db:
+            db.execute(dataset_objects.insert(), [dict(object_row(identity, number), state='failed')
+                                                  for number in range(1, 54)])
+            rows = db.execute(select(dataset_objects.c.seq).where(dataset_objects.c.job_id == identity)
+                              .order_by(dataset_objects.c.seq)).scalars().all()
+            db.execute(dataset_file_runs.insert(), [dict(object_seq=seq, started_at=started_at,
+                finished_at=started_at + 5, logs='[]') for seq, started_at in zip(rows, [2000, *range(1002, 1050), 1051, 1051])])
+
+        def page(number, state='failed'):
+            result = self.client.get(f'{endpoint}/{identity}/objects', query_string={'state': state, 'page': number})
+            self.assertEqual(result.status_code, 200, result.json)
+            return result.json
+
+        first, second = page(1), page(2)
+        expected = [1, 51, 50, *range(49, 1, -1), 53, 52]
+        self.assertEqual([item['seq'] for result in (first, second) for item in result['items']],
+                         [rows[number - 1] for number in expected])
+        self.assertEqual((first['page'], first['total_pages'], first['total'], len(first['items'])), (1, 2, 53, 50))
+        self.assertEqual((second['page'], len(second['items'])), (2, 3))
+        self.assertEqual(page(99), second)
+        self.assertEqual(page(2, 'complete'), dict(items=[], page=1, total_pages=0, total=0))
+
+        # 正在执行时，以当前租约的实时开始时间排序，不使用上一轮失败的时间。
+        with self.manager.connect() as db:
+            for position, owner, expires in [(0, 'first', 4_000_000_000), (1, 'newest', 4_000_000_000),
+                                              (2, 'expired', 0), (3, 'missing', 4_000_000_000)]:
+                db.execute(dataset_objects.update().where(dataset_objects.c.seq == rows[position])
+                           .values(state='running', owner=owner, instance_id='alpha', lease_until=expires))
+        samples = {'first': dict(started_at=100), 'newest': dict(started_at=200), 'expired': dict(started_at=300)}
+        with patch.object(self.manager.progress_cache, 'read_dataset_activity', return_value=samples):
+            running = page(1, 'running')
+        self.assertEqual([(item['seq'], item['started_at']) for item in running['items']],
+                         [(rows[1], 200), (rows[0], 100), (rows[3], None), (rows[2], None)])
+        self.assertEqual(page(2)['page'], 1)
+
+    def test_workbench_lists_every_live_file_for_the_selected_instance_and_lease(self):
+        from tests.test_progress_cache import MemoryRedis
+        from webapp.progress_cache import ProgressCache
+
+        redis = MemoryRedis()
+        producer = ProgressCache(self.a.db.url, client=redis)
+        self.manager.progress_cache = ProgressCache(self.manager.db.url, client=redis)
+        with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
+            created = self.client.post('/api/jobs/datasets', json=dict(source='nvidia/fixture', customer='Fixture',
+                name='File activity', storage=dict(storage_mode='test')), headers=self.headers)
+        self.assertEqual(created.status_code, 201, created.json)
+        job_id = created.json['id']
+
+        def control(action, instance):
+            response = self.client.post(f'/api/jobs/datasets/{job_id}/control', json={'action': action},
+                                        headers={**self.headers, 'X-Instance-ID': instance})
+            self.assertEqual(response.status_code, 200, response.json)
+
+        def files(instance):
+            response = self.client.get('/api/workbench/dataset-files', query_string={'job_id': job_id},
+                                       headers={'X-Instance-ID': instance})
+            self.assertEqual(response.status_code, 200, response.json)
+            return response.json['files']
+
+        control('start', 'alpha')
+        control('start', 'beta')
+        scan, _, owner = claim(self.a, job_id)
+        save_page(self.a, scan, owner, [object_row(job_id, number, 100 * number) for number in (1, 2, 3)], None)
+        first, second, other = claim(self.a, job_id), claim(self.a, job_id), claim(self.b, job_id)
+        activity = FileActivity()
+        activity.stage('downloading')
+        with patch('webapp.datasets.metrics.time.monotonic', return_value=100):
+            activity.meter.received(120_000)
+        with patch('webapp.datasets.metrics.time.monotonic', return_value=101):
+            producer.publish_dataset_activity('alpha', {first[2]: activity.snapshot()})
+
+        control('pause', 'alpha')
+        rows = files('alpha')
+        self.assertEqual([(row['path'], row['size'], row['state'], row['download_bps']) for row in rows],
+                         [('data/1.tar', 100, 'downloading', 30_000), ('data/2.tar', 200, 'claimed', None)])
+        self.assertIn('正在从源站下载', rows[0]['logs'][-1]['message'])
+        self.assertEqual([row['seq'] for row in files('beta')], [other[1]['seq']])
+
+        settle(self.a, *second)
+        with self.manager.connect() as db:
+            db.execute(dataset_objects.update().where(dataset_objects.c.seq == first[1]['seq']).values(lease_until=0))
+        self.assertEqual(files('alpha'), [])
+        control('start', 'alpha')
+        reclaimed = claim(self.a, job_id)
+        self.assertEqual(reclaimed[1]['seq'], first[1]['seq'])
+        self.assertEqual([(row['attempts'], row['download_bps'], row['logs']) for row in files('alpha')], [(2, None, [])])
+
+    def test_retry_file_only_requeues_selected_failure_and_keeps_instance_paused(self):
+        endpoint = '/api/jobs/datasets'
+        alpha = {**self.headers, 'X-Instance-ID': 'alpha'}
+        beta = {**self.headers, 'X-Instance-ID': 'beta'}
+        identities = []
+        with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
+            for name, headers in [('First', alpha), ('Second', beta)]:
+                created = self.client.post(endpoint, json=dict(source='nvidia/fixture', customer='Fixture', name=name,
+                    storage=dict(storage_mode='test')), headers=headers)
+                self.assertEqual(created.status_code, 201, created.json)
+                identity = created.json['id']
+                started = self.client.post(f'{endpoint}/{identity}/control', json={'action': 'start'}, headers=headers)
+                self.assertEqual(started.status_code, 200, started.json)
+                identities.append(identity)
+
+        first, second = identities
+        control = f'{endpoint}/{first}/control'
+        error = TransferError('Fixture failure', retry=False)
+        scan, _, owner = claim(self.b, second)
+        save_page(self.b, scan, owner, [object_row(second, 1)], None)
+        foreign = claim(self.b, second)
+        settle(self.b, *foreign, error)
+
+        scan, _, owner = claim(self.a, first)
+        save_page(self.a, scan, owner, [object_row(first, number) for number in range(1, 4)], None)
+        delivered = claim(self.a, first)
+        settle(self.a, *delivered)
+        failed = claim(self.a, first)
+        settle(self.a, *failed, error)
+        other_failure = claim(self.a, first)
+        paused = self.client.post(control, json={'action': 'pause'}, headers=alpha)
+        self.assertEqual(paused.status_code, 200, paused.json)
+        settle(self.a, *other_failure, error)
+        self.assertEqual(self.client.get(f'/api/jobs/{first}').json['state'], 'failed')
+
+        def retry(seq):
+            return self.client.post(control, json={'action': 'retry_file', 'seq': seq}, headers=beta)
+
+        self.assertEqual(retry(True).status_code, 400)
+        self.assertEqual(retry(foreign[1]['seq']).status_code, 409)
+        self.assertEqual(retry(delivered[1]['seq']).status_code, 409)
+        seq = failed[1]['seq']
+        log_url = f'{endpoint}/{first}/objects/{seq}/log'
+        failure_log = self.client.get(log_url).json
+        self.assertEqual(failure_log['logs'][-1]['message'], '文件处理失败。')
+        response = retry(seq)
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertEqual(self.client.get(log_url).json['logs'], failure_log['logs'])
+        self.assertEqual(retry(seq).status_code, 409)
+        saved = self.client.get(f'/api/jobs/{first}').json
+        self.assertEqual((saved['state'], saved['failed'], saved['completed'], saved['finished_at']),
+                         ('transferring', 1, 1, None))
+        rows = self.client.get(f'{endpoint}/{first}/objects?state=failed').json['items']
+        self.assertEqual([(row['seq'], row['attempts'], row['error']) for row in rows],
+                         [(other_failure[1]['seq'], 1, str(error))])
+        rows = self.client.get(f'{endpoint}/{first}/objects?state=queued').json['items']
+        self.assertEqual([(row['seq'], row['attempts'], row['instance_id'], row['error']) for row in rows],
+                         [(seq, 0, None, None)])
+        self.assertIsNone(claim(self.a, first))
+        self.assertIsNone(claim(self.b, first))
+        resumed = self.client.post(control, json={'action': 'start'}, headers=alpha)
+        self.assertEqual(resumed.status_code, 200, resumed.json)
+        claimed = claim(self.a, first)
+        self.assertEqual((claimed[1]['seq'], claimed[1]['attempts']), (seq, 1))
+        live_log = self.client.get(log_url).json
+        self.assertTrue(live_log['live'])
+        self.assertEqual(live_log['logs'], [])
+        settle(self.a, *claimed)
+        completed_log = self.client.get(log_url).json
+        self.assertEqual(completed_log['started_at'], claimed[1]['started_at'])
+        self.assertEqual(completed_log['logs'][-1]['message'], '文件核验完成。')
+        self.assertEqual(self.client.get(f'/api/jobs/{first}').json['completed'], 2)
 
     def test_nemo_local_manifests_report_files_from_each_instance(self):
         from webapp.datasets import nemo
@@ -1133,9 +1384,13 @@ class DatasetFleetTests(unittest.TestCase):
 
 
 class MySQLNemoScanTests(test_mysql.StandaloneMySQLFixture, unittest.TestCase):
+    test_retry_file_preserves_nemo_scan_and_rejects_legacy_layout = (
+        DatasetPageTests.test_retry_file_preserves_nemo_scan_and_rejects_legacy_layout)
     test_nemo_can_deliver_before_scan_completes_without_finishing_early = (
         DatasetPageTests.test_nemo_can_deliver_before_scan_completes_without_finishing_early)
     test_delete_large_manifest_defers_bounded_cleanup = DatasetPageTests.test_delete_large_manifest_defers_bounded_cleanup
+    test_local_dataset_publishes_into_the_selected_instance_directory = (
+        DatasetPageTests.test_local_dataset_publishes_into_the_selected_instance_directory)
 
 
 class MySQLDatasetFleetTests(test_mysql.MySQLFixture, DatasetFleetTests):

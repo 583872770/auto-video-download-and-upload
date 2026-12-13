@@ -69,10 +69,27 @@ describe('persistent global notifications', () => {
   it('keeps known problems when polling fails instead of replacing them with zero', async () => {
     const store = useNotifications();
     request.mockResolvedValueOnce(page()).mockRejectedValueOnce(new Error('网络读取超时'));
-    await store.refresh();
-    await store.refresh();
+    await expect(store.refresh()).resolves.toBe(true);
+    const receivedAt = store.receivedAt;
+    await expect(store.refresh()).resolves.toBe(false);
+    expect(store.receivedAt).toBe(receivedAt);
     expect(store.globalCounts.action).toBe(4);
     expect(store.error).toBe('网络读取超时');
+  });
+  it('uses the local receipt time even when the server clock is behind', async () => {
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(60_000);
+    try {
+      const store = useNotifications();
+      request.mockResolvedValue(page({ sampled_at: Date.now() / 1000 - 300 }));
+      await store.refresh();
+      expect(store.receivedAt).toBe(60_000);
+
+      clock.mockReturnValue(85_000);
+      await store.refresh();
+      expect(store.receivedAt).toBe(85_000);
+    } finally {
+      clock.mockRestore();
+    }
   });
   it('discards a late response from the previous task filter', async () => {
     let complete!: (value: NoticePage) => void;

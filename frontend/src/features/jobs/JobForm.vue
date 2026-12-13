@@ -10,7 +10,8 @@ import ScopePanel from '../../components/ScopePanel.vue';
 import { defaultDelivery, validateDelivery } from '../delivery/model';
 import { jobEndpoint, type Job } from './contracts';
 const props = defineProps<{ job?: Job; disabled?: boolean }>();
-const storageEditable = bootstrap().role === 'admin';
+const boot = bootstrap();
+const storageEditable = boot.role === 'admin';
 const emit = defineEmits<{ saved: [id: string]; busy: [value: boolean] }>();
 const draft = ref({
   customer: props.job?.customer || '',
@@ -20,7 +21,7 @@ const draft = ref({
   unit: props.job?.unit || 'GB',
   delivery: props.job?.delivery.contract
     ? structuredClone(toRaw(props.job.delivery.contract.spec))
-    : defaultDelivery(),
+    : defaultDelivery(boot.taskStorageRoot),
 });
 const baseline = ref(JSON.stringify(draft.value)),
   error = ref(''),

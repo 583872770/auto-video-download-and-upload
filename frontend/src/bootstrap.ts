@@ -2,6 +2,7 @@ export interface Bootstrap {
   csrf: string;
   fleetEnabled: boolean;
   role: 'admin' | 'operator' | 'viewer';
+  taskStorageRoot: string;
 }
 
 export function bootstrap(): Bootstrap {

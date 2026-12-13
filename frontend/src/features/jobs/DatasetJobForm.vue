@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { reactive, ref } from 'vue';
 import { api } from '../../api';
+import { bootstrap } from '../../bootstrap';
 import { useLeaveGuard } from '../../composables/leaveGuard';
 import TaskStorageEditor from './TaskStorageEditor.vue';
 import { defaultStorage } from '../delivery/model';
@@ -14,7 +15,7 @@ const form = reactive({
   customer: job?.customer || '',
   name: job?.name || '',
   source: job?.source || '',
-  storage: { ...defaultStorage(), ...job?.storage },
+  storage: { ...defaultStorage(bootstrap().taskStorageRoot), ...job?.storage },
   hf_token: '',
 });
 const baseline = ref(JSON.stringify(form));

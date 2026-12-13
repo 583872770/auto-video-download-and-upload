@@ -23,6 +23,7 @@ const notices = useNotifications(),
   instances = useInstances();
 const editable = bootstrap().role !== 'viewer';
 const now = ref(Date.now() / 1000),
+  elapsedClock = ref(performance.now()),
   closeButton = ref<HTMLButtonElement>(),
   drawer = ref<HTMLElement>();
 const states: Array<{ id: NoticeState; label: string }> = [
@@ -38,7 +39,10 @@ const log = ref<{ id: string; video_id?: string; instance_id?: string }>();
 const busy = ref(''),
   feedback = ref(''),
   actionError = ref('');
-const stale = computed(() => !!notices.sampledAt && now.value - notices.sampledAt > 35);
+// 轮询间隔 10 秒，请求最多等 30 秒。给正常刷新留出完整时间。
+const stale = computed(
+  () => notices.receivedAt !== null && elapsedClock.value - notices.receivedAt > 45000,
+);
 const resource = computed(() => notices.resourceAlerts[0]);
 function showResource() {
   notices.state = 'action';
@@ -157,6 +161,7 @@ function outside(event: PointerEvent) {
 onMounted(() => {
   timer = setInterval(() => {
     now.value = Date.now() / 1000;
+    elapsedClock.value = performance.now();
   }, 1000);
   document.addEventListener('keydown', escape);
   document.addEventListener('pointerdown', outside);
@@ -177,7 +182,7 @@ usePolling(
 
 <template>
   <div
-    v-if="notices.error || stale"
+    v-if="notices.error || (stale && !notices.loading)"
     class="global-notice-summary notification-unavailable"
     role="status"
   >

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { reactive, ref } from 'vue';
 import { api } from '../../api';
+import { bootstrap } from '../../bootstrap';
 import { useLeaveGuard } from '../../composables/leaveGuard';
 import TaskStorageEditor from './TaskStorageEditor.vue';
 import { defaultStorage } from '../delivery/model';
@@ -12,7 +13,7 @@ const sourceEditable = !props.job || props.job.state === 'draft';
 const form = reactive({
   customer: props.job?.customer || '',
   name: props.job?.name || '',
-  storage: { ...defaultStorage(), storage_mode: 'ks3', ...props.job?.storage },
+  storage: { ...defaultStorage(bootstrap().taskStorageRoot), storage_mode: 'ks3', ...props.job?.storage },
 });
 const baseline = ref(JSON.stringify(form));
 const busy = ref(false),

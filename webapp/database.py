@@ -298,6 +298,12 @@ Index('ix_dataset_objects_page', dataset_objects.c.job_id, dataset_objects.c.sta
 Index('ix_dataset_objects_lease', dataset_objects.c.job_id, dataset_objects.c.state, dataset_objects.c.lease_until)
 Index('ix_dataset_objects_instance', dataset_objects.c.instance_id, dataset_objects.c.state, dataset_objects.c.lease_until)
 
+dataset_file_runs = Table('dataset_file_runs', metadata,
+    Column('object_seq', BigInteger, primary_key=True, autoincrement=False),
+    Column('started_at', Float, nullable=False),
+    Column('finished_at', Float, nullable=False),
+    Column('logs', Text, nullable=False), schema=dataset_schema)
+
 dataset_cleanup = Table('dataset_cleanup', metadata,
     Column('id', String(32), primary_key=True),
     Column('job_id', String(32), nullable=False),

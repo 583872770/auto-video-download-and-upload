@@ -20,7 +20,7 @@ export const useNotifications = defineStore('notifications', () => {
   const resourceAlerts = shallowRef<Notification[]>([]);
   const loading = ref(false),
     error = ref(''),
-    sampledAt = ref(0);
+    receivedAt = ref<number | null>(null);
   let paginated = false;
   let controller: AbortController | undefined,
     revision = 0;
@@ -52,7 +52,8 @@ export const useNotifications = defineStore('notifications', () => {
       if (ticket !== revision || current.signal.aborted) return;
       globalCounts.value = value.global_counts;
       resourceAlerts.value = value.resource_alerts || [];
-      sampledAt.value = value.sampled_at;
+      // 用浏览器的单调时钟记录成功读取，避免服务器与浏览器的时钟偏差导致误报。
+      receivedAt.value = performance.now();
       if (expanded) {
         counts.value = value.counts;
         if (loadList) {
@@ -63,9 +64,12 @@ export const useNotifications = defineStore('notifications', () => {
         }
       }
       error.value = '';
+      return true;
     } catch (failure) {
-      if (ticket === revision && !current.signal.aborted)
+      if (ticket === revision && !current.signal.aborted) {
         error.value = failure instanceof Error ? failure.message : String(failure);
+        return false;
+      }
     } finally {
       signal?.removeEventListener('abort', abort);
       if (ticket === revision) loading.value = false;
@@ -107,7 +111,7 @@ export const useNotifications = defineStore('notifications', () => {
     nextCursor,
     loading,
     error,
-    sampledAt,
+    receivedAt,
     refresh,
     reload,
     show,

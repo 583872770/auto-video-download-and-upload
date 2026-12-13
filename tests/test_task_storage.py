@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from sqlalchemy import select
 from tests.test_scale import ScaleTests
-from webapp.database import delivery_artifacts, delivery_contracts, delivery_runs, tasks
+from webapp.database import delivery_artifacts, delivery_contracts, delivery_runs, dataset_job_profiles, tasks
 from webapp.delivery.artifacts import current, save_contract, storage_config
 from webapp.task_storage import FIELDS, normalize
 
@@ -32,6 +32,27 @@ class TaskStorageTests(TestCase):
         for key in ('path', 'storage_mode', 'oss_bucket'):
             response = self.client.put('/api/config', json={key: 'invalid'}, headers=self.headers)
             self.assertEqual(response.status_code, 400, response.json)
+
+    def test_container_root_defaults_for_new_tasks_without_reinterpreting_saved_paths(self):
+        previous = self.create('videos')
+        with patch.dict('os.environ', {'VIDEO_TASK_STORAGE_ROOT': '/data/videos',
+                                      'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
+            response = self.client.post('/api/jobs', json={'customer': 'C', 'name': 'Docker video',
+                'urls': 'WMu6pq1yaB0'}, headers=self.headers)
+            self.assertEqual(response.status_code, 201, response.json)
+            video = response.json['id']
+            for source_type in ('huggingface', 'nemo'):
+                response = self.client.post('/api/jobs/datasets', json={'customer': 'C', 'name': source_type,
+                    'source': 'nvidia/fixture', 'source_type': source_type}, headers=self.headers)
+                self.assertEqual(response.status_code, 201, response.json)
+                with self.store.connect() as db:
+                    stored = db.execute(select(dataset_job_profiles.c.storage).where(
+                        dataset_job_profiles.c.job_id == response.json['id'])).scalar_one()
+                self.assertEqual(json.loads(stored)['path'], '/data/videos')
+            with self.store.connect() as db:
+                self.assertEqual(current(db, video)['spec']['storage']['path'], '/data/videos')
+                self.assertEqual(current(db, previous)['spec']['storage']['path'], 'videos')
+            self.assertEqual(normalize({'path': 'custom'})['path'], 'custom')
 
     def test_two_tasks_keep_independent_rules_and_execution_pins_destination(self):
         from webapp.database import download_lists

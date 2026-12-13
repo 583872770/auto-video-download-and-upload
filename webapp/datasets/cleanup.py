@@ -11,7 +11,7 @@ from contextlib import closing, contextmanager
 from sqlalchemy import select
 
 from webapp.database import batches, dataset_cleanup as queue, dataset_job_profiles as profiles
-from webapp.database import dataset_jobs as jobs, dataset_objects as objects, settings
+from webapp.database import dataset_file_runs, dataset_jobs as jobs, dataset_objects as objects, settings
 from webapp.datasets.metrics import session_prefix
 
 
@@ -39,6 +39,7 @@ def finish(db, job_id):
     file_ids = db.execute(select(objects.c.seq).where(objects.c.job_id == job_id)
                           .order_by(objects.c.state, objects.c.seq).limit(PURGE_BATCH_SIZE)).scalars().all()
     if file_ids:
+        db.execute(dataset_file_runs.delete().where(dataset_file_runs.c.object_seq.in_(file_ids)))
         db.execute(objects.delete().where(objects.c.seq.in_(file_ids)))
         if len(file_ids) == PURGE_BATCH_SIZE:
             return False

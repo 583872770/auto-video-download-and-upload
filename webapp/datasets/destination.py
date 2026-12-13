@@ -31,7 +31,7 @@ def local_root(job, storage, base):
     return root / DELIVERY_DIRECTORY if job['source_type'] == 'nemo' else root / 'huggingface' / job['id']
 
 
-def publish_local(store, settings, job, item, storage, token, guard, received=None):
+def publish_local(store, settings, job, item, storage, token, guard, received, report):
     from webapp.datasets import nemo
     from webapp.disk_budget import DiskBudget, DiskPressure
 
@@ -61,11 +61,13 @@ def publish_local(store, settings, job, item, storage, token, guard, received=No
         guard()
         temporary = lease.path / 'payload'
         source_url = None
+        report('downloading')
         if is_nemo:
             source_url = nemo.download(item, temporary, guard, received)
         else:
             download(job, item, token, temporary, received=received)
         guard()
+        report('saving')
         try:
             os.link(temporary, target)
         except FileExistsError:
@@ -122,7 +124,7 @@ def oss_existing(bucket, key, item):
     raise TransferError('OSS 已存在同名对象，内容标识或大小不一致。', retry=False)
 
 
-def publish_oss(bucket, key, job, item, token, guard, store, settings, storage, received=None):
+def publish_oss(bucket, key, job, item, token, guard, store, settings, storage, received, report):
     import oss2
     from webapp.datasets import stream
     track = partial(track_upload, store, job)
@@ -136,6 +138,7 @@ def publish_oss(bucket, key, job, item, token, guard, store, settings, storage, 
         headers['Content-Type'] = item['content_type']
     try:
         try:
+            report('streaming')
             stream.transfer_oss(bucket, key, job, item, token, guard, headers, received=received, track=track)
         except stream.RangeUnavailable:
             from webapp.disk_budget import DiskBudget
@@ -143,8 +146,10 @@ def publish_oss(bucket, key, job, item, token, guard, store, settings, storage, 
             with budget.lease('downloads', task=workspace_task(job['id']), reserve=max(MIB, item['size'])) as lease:
                 temporary = lease.path / 'payload'
                 guard()
+                report('downloading')
                 download(job, item, token, temporary, received=received)
                 guard()
+                report('saving')
                 with temporary.open('rb') as source:
                     size = item['size']
                     if size <= 16 * MIB:
@@ -164,15 +169,15 @@ def publish_oss(bucket, key, job, item, token, guard, store, settings, storage, 
         raise TransferError('上传完成后未找到 OSS 对象。')
 
 
-def publish_to_oss(store, settings, job, item, storage, token, guard, received):
+def publish_to_oss(store, settings, job, item, storage, token, guard, received, report):
     from Utils.oss_storage import OSSStorage
 
     target = OSSStorage({**storage, '_task_storage': True})
     key = '/'.join(filter(None, (target.prefix, item['path'])))
-    publish_oss(target.bucket, key, job, item, token, guard, store, settings, storage, received)
+    publish_oss(target.bucket, key, job, item, token, guard, store, settings, storage, received, report)
 
 
-def publish_to_tos(store, settings, job, item, storage, token, guard, received):
+def publish_to_tos(store, settings, job, item, storage, token, guard, received, report):
     from webapp.datasets import io, stream
     from webapp.datasets.transfer import LeaseLost, TransferStopped
     from webapp.disk_budget import DiskBudget, DiskPressure
@@ -186,6 +191,7 @@ def publish_to_tos(store, settings, job, item, storage, token, guard, received):
             return
         try:
             try:
+                report('streaming')
                 stream.transfer(client, job, item, token, guard, open_client, received=received, track=track)
             except stream.RangeUnavailable:
                 # 源站不支持安全分段时才使用受磁盘预算约束的 Xet 临时文件。
@@ -193,12 +199,14 @@ def publish_to_tos(store, settings, job, item, storage, token, guard, received):
                         'downloads', task=workspace_task(job['id']), reserve=max(MIB, item['size'])) as lease:
                     path = lease.path / 'payload'
                     guard()
+                    report('downloading')
                     io.download(job, item, token, path, received=received)
 
                     def check_upload():
                         guard()
                         lease.check(item['size'])
 
+                    report('saving')
                     io.upload(client, job, item, path, check_upload, track=track)
         except (TransferError, DiskPressure, LeaseLost, TransferStopped):
             raise
@@ -211,7 +219,7 @@ def publish_to_tos(store, settings, job, item, storage, token, guard, received):
                 raise TransferError('上传完成后未找到目标对象。')
 
 
-def publish_to_ks3(store, settings, job, item, storage, token, guard, received):
+def publish_to_ks3(store, settings, job, item, storage, token, guard, received, report):
     import requests
     from webapp import ks3_storage
     from webapp.datasets import stream
@@ -229,6 +237,7 @@ def publish_to_ks3(store, settings, job, item, storage, token, guard, received):
             try:
                 if ks3_storage.part_size(size) > stream.MAX_PART:
                     raise stream.RangeUnavailable()
+                report('streaming')
                 url = stream.resolve(job, item, token)
                 with requests.Session() as source:
                     def read(offset, length):
@@ -241,13 +250,15 @@ def publish_to_ks3(store, settings, job, item, storage, token, guard, received):
                         'downloads', task=workspace_task(job['id']), reserve=max(MIB, size)) as lease:
                     temporary = lease.path / 'payload'
                     guard()
+                    report('downloading')
                     download(job, item, token, temporary, received=received)
+                    report('saving')
                     ks3_storage.write_file(client, bucket, key, temporary, size, guard, metadata, content_type, track=track)
 
         ks3_storage.checked_publish(client, bucket, key, size, metadata, write)
 
 
-def publish_nemo_to_ks3(store, settings, job, item, storage, guard, received):
+def publish_nemo_to_ks3(store, settings, job, item, storage, guard, received, report):
     from webapp.datasets import nemo
     from webapp.disk_budget import DiskBudget
     from webapp.ks3_storage import checked_publish, open_ks3, write_file
@@ -264,8 +275,10 @@ def publish_nemo_to_ks3(store, settings, job, item, storage, guard, received):
             with DiskBudget(store.directory, settings()[0]).lease(
                     'downloads', task=workspace_task(job['id']), reserve=max(MIB, item['size'])) as lease:
                 temporary = lease.path / 'payload'
+                report('downloading')
                 source_url = nemo.download(item, temporary, guard, received)
                 checksum = {'nemo-md5': item['verified_md5']} if item.get('verified_md5') else {}
+                report('saving')
                 write_file(client, bucket, key, temporary, item['size'], guard, {**metadata, **checksum}, item.get('content_type'),
                            track=partial(track_upload, store, job))
 

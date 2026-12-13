@@ -1,8 +1,8 @@
 import { defaultTaskStorage, type TaskStorage } from '../../generated/config';
 import { storageNames } from '../jobs/storageChoices';
 export type { TaskStorage };
-export function defaultStorage(): TaskStorage {
-  return structuredClone(defaultTaskStorage);
+export function defaultStorage(path = defaultTaskStorage.path): TaskStorage {
+  return { ...defaultTaskStorage, path };
 }
 export type OutputKind = 'subtitle' | 'video_only' | 'audio_only' | 'av' | 'thumbnail' | 'metadata';
 export interface DeliverySpec {
@@ -43,10 +43,10 @@ export const deliveryStates: Record<string, string> = {
   missing: '来源缺失',
   waived: '已接受缺失',
 };
-export function defaultDelivery(): DeliverySpec {
+export function defaultDelivery(storageRoot?: string): DeliverySpec {
   return {
     schema_version: 1,
-    storage: defaultStorage(),
+    storage: defaultStorage(storageRoot),
     outputs: ['av'],
     video: { max_height: 1080, container: 'source' },
     audio: { format: 'source' },
@@ -71,7 +71,7 @@ export function validateDelivery(spec: DeliverySpec): string {
     directory.split('/').some((p) => p === '.' || p === '..')
   )
     return '任务子目录必须为相对路径，不能包含 . 或 ..。';
-  if (!spec.storage.path.trim()) return '请填写本任务的素材根目录。';
+  if (!spec.storage.path.trim()) return '请填写本任务的保存根目录。';
   if (!Object.hasOwn(storageNames, spec.storage.storage_mode)) return '请选择有效的文件保存方式。';
   if (!spec.outputs.length || spec.outputs.some((kind) => !(kind in outputLabels)))
     return '请至少选择一种有效交付内容。';

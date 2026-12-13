@@ -23,6 +23,7 @@ class ProgressCache:
         self.counts = Counter()
         self.lock = threading.Lock()
         self.last_warning = float('-inf')
+        self.dataset_activity = {}
 
     def _count(self, name, amount=1):
         with self.lock:
@@ -178,6 +179,28 @@ class ProgressCache:
             return float(value) if value is not None else None
         except (TypeError, ValueError):
             return None
+
+    def publish_dataset_activity(self, identity, files):
+        sample = dict(updated_at=time.time(), files=files)
+        # 独立部署也可以从本进程读取。远程管理端通过 Redis 读取同一份实例快照。
+        with self.lock:
+            self.dataset_activity[identity] = sample
+        if self.enabled:
+            self._call('set', self.live_prefix + 'dataset-files:' + identity,
+                       json.dumps(sample, ensure_ascii=False), ex=10)
+
+    def read_dataset_activity(self, identity):
+        with self.lock:
+            sample = self.dataset_activity.get(identity)
+        if sample is None:
+            raw = self._call('get', self.live_prefix + 'dataset-files:' + identity)
+            try:
+                sample = json.loads(raw) if raw is not None else None
+            except (TypeError, ValueError):
+                return {}
+        if isinstance(sample, dict) and 0 <= time.time() - sample.get('updated_at', 0) < 10:
+            return sample['files']
+        return {}
 
     def discard(self, identities):
         for start in range(0, len(identities), 100):

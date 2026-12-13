@@ -3,6 +3,21 @@ import type { StorageMode } from './storageChoices';
 
 export const datasetEndpoint = '/api/jobs/datasets';
 
+export interface DatasetFileLogEntry {
+  time: number;
+  message: string;
+}
+
+const fileClock = new Intl.DateTimeFormat('zh-CN', {
+  dateStyle: 'short',
+  timeStyle: 'medium',
+  hourCycle: 'h23',
+});
+
+export function datasetFileTime(value: number | null) {
+  return value == null ? '—' : fileClock.format(value * 1000);
+}
+
 export interface DatasetInstance {
   id: string;
   name: string;

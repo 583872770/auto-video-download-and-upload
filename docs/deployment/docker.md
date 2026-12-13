@@ -74,8 +74,9 @@ docker compose -f compose.remote.yaml logs --tail=100 app
 | 两份 `compose.*.yaml` | 容器、端口映射、健康检查和持久卷 |
 | `Dockerfile`、`.dockerignore` | 构建运行镜像；排除本机配置、Cookie、日志和视频 |
 | `docker/config.yaml` | 首次启动复制到配置卷的覆盖项，其他值来自项目配置定义 |
-| 容器 `/data/config/config.yaml` | 当前实例的下载策略，后续由页面维护；重建不覆盖 |
-| 容器 `/app/.cache/web` | 实例身份、部署设置、管理登录密钥等持久状态 |
+| 配置卷 `app_config` → `/data/config` | 应用配置和本地 Cookie |
+| 状态卷 `app_state` → `/app/.cache/web` | 实例身份、部署设置、管理登录密钥等持久状态 |
+| 宿主机下载目录 `VIDEO_DOWNLOAD_DIR` → `/data/videos` | 任务下载和本地交付文件的默认保存根目录 |
 | 根目录 `config.yaml`、`run.ps1` | 本机开发及命令行使用，不挂载进正式 Docker 容器 |
 
 环境模板包含常用设置；OSS 临时凭据可按需在 `.env` 增加 `OSS_ACCESS_KEY_ID`、`OSS_ACCESS_KEY_SECRET`、`OSS_SECURITY_TOKEN`，两套编排均支持。
@@ -90,7 +91,7 @@ MySQL 连接池可用模板中的 `VIDEO_DB_*`、`VIDEO_WORKER_DB_*` 调整，�
 
 默认页面只监听宿主机 `127.0.0.1:5000`。需要局域网或公网访问时，将 `WEB_BIND_IP` 改为 `0.0.0.0` 或服务器内网 IP，设置 `WEB_PORT`、`VIDEO_WEB_HOSTS`；域名 / IP 列表不含协议和端口，并保留 `127.0.0.1` 供健康检查使用。HTTPS 反向代理可设置 `VIDEO_WEB_HTTPS=1`。
 
-`VIDEO_DOWNLOAD_DIR` 必须是 Docker 引擎所在机器的绝对路径，例如 Linux `/srv/youtube-videos`，Windows Docker Desktop `D:/youtube-videos`。页面内的下载目录使用容器路径 `/data/videos`。
+`VIDEO_DOWNLOAD_DIR` 必须是 Docker 引擎所在机器的绝对路径，例如 Linux `/srv/youtube-videos`，Windows Docker Desktop `D:/youtube-videos`。容器中新任务的「保存根目录」默认为 `/data/videos`。如果填写相对路径，应用以执行实例的配置文件所在目录为基准解析，容器内为 `/data/config`。
 
 打开 `/setup`，输入启动日志中的“部署设置访问码”，测试连接并配置实例。MySQL、Redis 连接由启动环境管理；实例设置保存到状态卷的 `deployment.json`，重启后生效。管理账户在 `/login` 初始化，初始设置码位于 `/app/.cache/web/console-bootstrap.key`，可通过 `docker compose -f 所选编排文件 exec app cat /app/.cache/web/console-bootstrap.key` 读取。
 

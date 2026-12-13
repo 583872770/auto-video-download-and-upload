@@ -1,4 +1,5 @@
 """Task-owned storage rules, validated before an execution can pin them."""
+import os
 from pathlib import PurePosixPath, PureWindowsPath
 
 from webapp.config.schema import SETTINGS
@@ -32,8 +33,12 @@ CLOUD_MODES = tuple(CLOUD_VALIDATORS)
 STORAGE_MODES = ('local', *CLOUD_MODES, 'test')
 
 
+def default_root():
+    return os.environ.get('VIDEO_TASK_STORAGE_ROOT') or SETTINGS['path'].default_value()
+
+
 def defaults():
-    return {key: SETTINGS[key].default_value() for key in FIELDS}
+    return {**{key: SETTINGS[key].default_value() for key in FIELDS}, 'path': default_root()}
 
 
 def normalize(value=None, previous=None):
@@ -60,7 +65,7 @@ def normalize(value=None, previous=None):
         raise ValueError('请选择本地保存、阿里云 OSS、火山云 TOS、金山云 KS3 或测试处理。')
     result['path'] = result['path'].strip()
     if not result['path']:
-        raise ValueError('请填写本任务的素材根目录。')
+        raise ValueError('请填写本任务的保存根目录。')
     directory = result['dir'].strip().replace('\\', '/')
     if (PurePosixPath(directory).is_absolute() or PureWindowsPath(directory).drive
             or any(part in ('.', '..') for part in directory.split('/') if part)):
