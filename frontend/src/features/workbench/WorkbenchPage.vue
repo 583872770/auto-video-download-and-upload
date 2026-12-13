@@ -16,7 +16,7 @@ import DeliverySpeedPanel from './DeliverySpeedPanel.vue';
 import ProcessPanel from './ProcessPanel.vue';
 import WorkbenchSpeeds from './WorkbenchSpeeds.vue';
 import DatasetFilesPanel from './DatasetFilesPanel.vue';
-import DatasetTaskControls from './DatasetTaskControls.vue';
+import DatasetTaskSummary from './DatasetTaskSummary.vue';
 import DownloadTaskPicker from './DownloadTaskPicker.vue';
 import { saveTaskSelection } from './taskSelection';
 import type { Capacity } from './contracts';
@@ -58,7 +58,7 @@ const assignedTask = computed(() => {
 });
 const selectedMatches = computed(() => !!job.value && job.value.id === selection.value);
 const selectedSource = computed(() =>
-  dataset.value ? 'huggingface' : selectedMatches.value ? 'youtube' : null,
+  dataset.value?.task_type ?? (selectedMatches.value ? 'youtube' : null),
 );
 const selectionLock = computed(() => queue.value?.selection_lock);
 const pickerDisabled = computed(() =>
@@ -76,25 +76,42 @@ const lockHint = computed(() => {
       return '';
   }
 });
-const alreadyStarted = computed(
-  () =>
-    queue.value?.selected_job_id === selection.value && !queue.value?.paused && !!selection.value,
+const datasetActive = computed(() =>
+  !!dataset.value && ['scanning', 'transferring', 'finalizing'].includes(dataset.value.state),
 );
-const canStart = computed(
-  () =>
-    editable &&
-    !busy.value &&
-    !headerStatus.loading &&
-    !headerStatus.error &&
-    selectedMatches.value &&
-    queue.value?.online &&
-    !job.value?.archived &&
-    !job.value?.deleted &&
+const alreadyStarted = computed(() =>
+  dataset.value
+    ? datasetActive.value && !dataset.value.paused
+    : !!selection.value && queue.value?.selected_job_id === selection.value && !queue.value.paused,
+);
+const canOperate = computed(() =>
+  editable && !busy.value && !headerStatus.error && !headerStatus.loading && queue.value?.online,
+);
+const isAssigned = computed(() => !!selectedTask.value && assignedTask.value?.id === selectedTask.value.id);
+const canStart = computed(() => {
+  if (!canOperate.value || alreadyStarted.value) return false;
+  if (dataset.value) {
+    return isAssigned.value && !dataset.value.stopping &&
+      (datasetActive.value || ['draft', 'scan_failed'].includes(dataset.value.state));
+  }
+  return selectedMatches.value && !job.value?.archived && !job.value?.deleted &&
     !!(job.value?.queued || job.value?.running || job.value?.importing) &&
-    !alreadyStarted.value &&
-    !queue.value?.cleaning_temporary &&
-    !(queue.value?.stop_requested && queue.value.running),
-);
+    !queue.value?.cleaning_temporary && !(queue.value?.stop_requested && queue.value.running);
+});
+const canPause = computed(() => canOperate.value && isAssigned.value && alreadyStarted.value);
+const canStop = computed(() => canOperate.value && isAssigned.value &&
+  (dataset.value
+    ? datasetActive.value && !dataset.value.stopping && (alreadyStarted.value || dataset.value.in_flight)
+    : !queue.value?.cleaning_temporary));
+const canRetry = computed(() => isAssigned.value && !!dataset.value?.failed &&
+  ['scanning', 'transferring', 'failed'].includes(dataset.value.state));
+const startLabel = computed(() => {
+  if (busy.value) return '处理中…';
+  if (alreadyStarted.value) return '已启动';
+  if (dataset.value?.state === 'scan_failed') return '重试生成清单';
+  if (datasetActive.value) return '恢复领取';
+  return '启动';
+});
 const instanceQuery = computed(() =>
   instances.selectedId ? { instance_id: instances.selectedId } : {},
 );
@@ -129,7 +146,7 @@ watch(
   { immediate: true },
 );
 watch(queue, (value) => {
-  if (value && typeof route.query.job === 'string' && route.query.job !== selection.value)
+  if (value && !busy.value && typeof route.query.job === 'string' && route.query.job !== selection.value)
     void clearPreviewLink();
 });
 async function selectTask(id: string | null) {
@@ -139,18 +156,21 @@ async function selectTask(id: string | null) {
   failure.value = message.value = '';
   try {
     await saveTaskSelection(id, queue.value.selected_job_id, scope);
-    await clearPreviewLink();
     message.value = id ? '已为当前实例选择任务。' : '已取消当前实例的任务选择。';
   } catch (error) {
     failure.value = error instanceof Error ? error.message : String(error);
+    return;
   } finally {
     headerStatus.busy = false;
     await headerStatus.invalidate(true);
     localBusy.value = false;
   }
+  // 路由守卫会拦截提交中的导航，恢复页面操作后再清除任务预览参数。
+  await clearPreviewLink();
 }
-async function control(action: 'start' | 'pause' | 'stop') {
-  if (!editable || busy.value || !queue.value || (action === 'start' && !canStart.value)) return;
+async function control(action: 'start' | 'pause' | 'stop' | 'retry') {
+  const allowed = { start: canStart.value, pause: canPause.value, stop: canStop.value, retry: canOperate.value && canRetry.value };
+  if (!allowed[action]) return;
   const scope = instances.scope();
   let started = false;
   localBusy.value = true;
@@ -161,13 +181,14 @@ async function control(action: 'start' | 'pause' | 'stop') {
   try {
     await api.request('/api/jobs/workbench', {
       method: 'POST',
-      body: { action, job_id: selection.value },
+      body: { action, job_id: selectedTask.value?.id },
       scope,
     });
     message.value = {
       start: '已启动所选任务。',
       pause: '当前实例已暂停领取新任务，当前下载和本地待处理内容将继续完成。',
-      stop: '正在停止实例并清理未完成视频的临时文件。',
+      stop: '正在停止当前实例并清理未完成的临时文件。',
+      retry: '失败文件已重新排队。暂停中的实例可点击恢复领取。',
     }[action];
     started = action === 'start';
     stopping.value = false;
@@ -228,13 +249,10 @@ watch(selectedMatches, (isVideo) => {
           }}
         </p>
       </div>
-      <DatasetTaskControls
+      <DatasetTaskSummary
         v-if="dataset"
         :key="dataset.id"
         :job="dataset"
-        :disabled="busy || !editable || !queue?.online"
-        @busy="headerStatus.busy = $event"
-        @changed="headerStatus.invalidate()"
       />
       <template v-else-if="job && selectedMatches">
         <div class="download-preview">
@@ -271,33 +289,6 @@ watch(selectedMatches, (isVideo) => {
                   : '选择任务后点击启动开始处理。')
           }}
         </p>
-        <div class="actions">
-          <button
-            id="download-queue-start"
-            class="primary"
-            :disabled="!canStart"
-            @click="control('start')"
-          >
-            {{ busy ? '处理中…' : alreadyStarted ? '已启动' : '启动' }}</button
-          ><button
-            id="download-job-pause"
-            :disabled="!editable || busy || !queue || queue.paused"
-            @click="control('pause')"
-          >
-            暂停领取</button
-          ><button
-            id="download-job-stop"
-            class="danger"
-            :disabled="!editable || busy || !queue || queue.cleaning_temporary"
-            @click="stopping = true"
-          >
-            立即停止</button
-          ><RouterLink
-            class="text-link"
-            :to="{ path: '/settings', query: instanceQuery, hash: '#youtube' }"
-            >修改当前实例策略 ↗</RouterLink
-          >
-        </div>
         <p id="download-queue-status">
           {{
             queue
@@ -316,6 +307,19 @@ watch(selectedMatches, (isVideo) => {
         </p>
         <p v-if="queue?.error" class="form-error">{{ queue.error }}</p>
       </template>
+      <div v-if="selectedTask" class="actions">
+        <button id="download-queue-start" class="primary" :disabled="!canStart" @click="control('start')">
+          {{ startLabel }}
+        </button>
+        <button id="download-job-pause" :disabled="!canPause" @click="control('pause')">暂停领取</button>
+        <button id="download-job-stop" class="danger" :disabled="!canStop" @click="stopping = true">立即停止</button>
+        <button v-if="canRetry" :disabled="!canOperate" @click="control('retry')">重试失败文件</button>
+        <RouterLink
+          class="text-link"
+          :to="{ path: '/settings', query: instanceQuery, hash: '#' + selectedSource }"
+          >修改当前实例策略 ↗</RouterLink
+        >
+      </div>
     </section>
     <SystemNotice v-if="selectedMatches" />
     <WorkbenchSpeeds

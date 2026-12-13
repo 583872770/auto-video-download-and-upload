@@ -93,8 +93,8 @@ describe('shared header execution state', () => {
     await store.control('start');
     expect(request.mock.calls.filter(([, options]) => options?.method === 'POST')).toEqual(
       ['start', 'pause', 'start'].map((action) => [
-        '/api/jobs/datasets/dataset-a/control',
-        { method: 'POST', scope: expect.objectContaining({ id: 'alpha' }), body: { action } },
+        '/api/jobs/workbench',
+        { method: 'POST', scope: expect.objectContaining({ id: 'alpha' }), body: { action, job_id: dataset.id } },
       ]),
     );
   });

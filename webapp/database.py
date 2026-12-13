@@ -16,7 +16,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.schema import CreateColumn
 from sqlalchemy.sql.expression import ColumnElement
-from webapp.datasets.sources import DATASET_SOURCES
+from webapp.tasks.datasets.sources import DATASET_SOURCES
 from webapp.schema_comments import apply_schema_comments
 
 ROOT = Path(__file__).resolve().parents[1]

@@ -1,10 +1,12 @@
 <script setup lang="ts">
+import ListPagination from '../../components/ListPagination.vue';
+import { useCursorPagination } from '../../composables/cursorPagination';
 import { computed, onUnmounted, ref, watch } from 'vue';
 import { RouterLink } from 'vue-router';
 import { api } from '../../api';
 import { usePolling } from '../../composables/polling';
 import { useResource } from '../../composables/resource';
-import { useJobList } from '../../stores/jobList';
+import { useJobList } from './store';
 import { storeToRefs } from 'pinia';
 import {
   amount,
@@ -14,9 +16,9 @@ import {
   type CustomerTask,
   type Page,
 } from './contracts';
-import { outputLabels } from '../delivery/model';
-import { datasetBytes, datasetStatus } from './datasets';
-import { storageNames } from './storageChoices';
+import { outputLabels } from './video/delivery/model';
+import { datasetBytes, datasetStatus } from './datasets/model';
+import { storageNames } from './storage/modes';
 import { bootstrap } from '../../bootstrap';
 import TaskConfirmation from './TaskConfirmation.vue';
 
@@ -41,9 +43,9 @@ usePolling(
   refresh,
   5000,
 );
+const pagination = useCursorPagination(cursor, history);
 function reset() {
-  cursor.value = null;
-  history.value = [];
+  pagination.reset();
   void refresh();
 }
 let searchTimer: ReturnType<typeof setTimeout> | undefined;
@@ -54,10 +56,7 @@ watch(query, () => {
 onUnmounted(() => clearTimeout(searchTimer));
 watch(lifecycle, reset);
 function page(next: boolean) {
-  if (next && list.data.value?.next_cursor) {
-    history.value.push(cursor.value);
-    cursor.value = list.data.value.next_cursor;
-  } else if (!next) cursor.value = history.value.pop() ?? null;
+  if (!pagination.move(next, list.data.value?.next_cursor)) return;
   void refresh();
 }
 
@@ -189,19 +188,16 @@ function bytesText(task: Task) {
         </tbody>
       </table>
     </div>
-    <div class="pager">
-      <button id="jobs-prev" :disabled="!history.length || list.loading.value" @click="page(false)">
-        上一页
-      </button>
-      <span>第 {{ history.length + 1 }} 页</span>
-      <button
-        id="jobs-next"
-        :disabled="!list.data.value?.next_cursor || list.loading.value"
-        @click="page(true)"
-      >
-        下一页
-      </button>
-    </div>
+    <ListPagination
+      label="任务列表分页"
+      id-prefix="jobs"
+      :previous="history.length > 0"
+      :next="!!list.data.value?.next_cursor"
+      :busy="list.loading.value"
+      @change="page"
+    >
+      第 {{ history.length + 1 }} 页
+    </ListPagination>
     <TaskConfirmation
       v-if="deleting"
       :job="deleting"

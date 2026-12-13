@@ -1,4 +1,4 @@
-import { storageNames } from '../jobs/storageChoices';
+import { storageNames } from '../jobs/storage/modes';
 
 export interface LogEntry {
   time: string;

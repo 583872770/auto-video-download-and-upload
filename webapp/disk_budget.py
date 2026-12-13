@@ -467,7 +467,7 @@ class DiskBudget:
             return
         from sqlalchemy import select
         from webapp.database import tasks, delivery_work
-        from webapp.delivery.space import refine_processing_estimates, processing_peak
+        from webapp.tasks.video.delivery.space import refine_processing_estimates, processing_peak
         with file_lock(self.directory / 'disk-locks' / (lease['id'] + '.lock')) as owned:
             if not owned:
                 return
@@ -646,7 +646,7 @@ class DiskBudget:
         with self.connect(write=False) as db:
             row = db.execute('SELECT * FROM leases WHERE id=? AND task=?', (identity, task)).fetchone()
         if not row or self._safe(row['path']) != self._safe(path):
-            from webapp.delivery.verify import InvalidSourceMedia
+            from webapp.tasks.video.delivery.verify import InvalidSourceMedia
             raise InvalidSourceMedia('待处理文件的空间登记缺失，请重新下载。')
         lease = DiskLease(self, identity, row['category'], self._safe(path), task, 0)
         lease.processing = True
@@ -996,16 +996,16 @@ class DiskBudget:
                                 pending += 1
                                 continue
                         if store and task:
-                            from webapp.delivery.samples import expire_failed
+                            from webapp.tasks.video.delivery.samples import expire_failed
                             expire_failed(store, self, row, task)
                         if store and task and task['status'] not in ('removed', 'cancelled'):
-                            from webapp.delivery.processing import retains_test_workspace
+                            from webapp.tasks.video.delivery.processing import retains_test_workspace
                             if retains_test_workspace(store, row):
                                 self.release_retained(row['id'])
                                 pending += 1
                                 continue
                         if store and task:
-                            from webapp.delivery.samples import capture
+                            from webapp.tasks.video.delivery.samples import capture
                             capture(store, self, row, task, under_pressure=sample_pressure)
                         amount = size_of(path)
                         if path.exists():
@@ -1025,7 +1025,7 @@ class DiskBudget:
                             from webapp.diagnostics import safe_text
                             failure_reasons.append(safe_text(str(error))[:300])
             if store:
-                from webapp.delivery.samples import sweep
+                from webapp.tasks.video.delivery.samples import sweep
                 sweep(store, self)
                 self._clean_imports(store)
                 from webapp.maintenance import prune_disk_logs
@@ -1171,7 +1171,7 @@ class DiskBudget:
     def receipts_recorded(store, task, path):
         from sqlalchemy import select
         from webapp.database import tasks
-        from webapp.delivery.artifacts import recorded_test_output
+        from webapp.tasks.video.delivery.artifacts import recorded_test_output
         receipts = json.loads(path.read_text(encoding='utf-8'))
         if not receipts or not all(item.get('artifact') and item.get('complete') for item in receipts):
             return False
@@ -1203,7 +1203,7 @@ class DiskBudget:
                 task = store.get(task_id, private=True)
                 if not task or not receipts or not all(item.get('artifact') for item in receipts):
                     continue
-                from webapp.delivery.executor import recover_test_outputs
+                from webapp.tasks.video.delivery.executor import recover_test_outputs
                 result = recover_test_outputs(store, task_id, receipts, root)
                 if not result and not self.receipts_recorded(store, task_id, receipt_path):
                     continue
@@ -1291,7 +1291,7 @@ class DiskLease:
         if self.planned == peak:
             return
         if not self.wait_for_budget and peak > min(self.budget.limits[self.category], self.budget.budget_bytes):
-            from webapp.delivery.verify import LocalDeliveryError
+            from webapp.tasks.video.delivery.verify import LocalDeliveryError
             raise LocalDeliveryError('单个视频的预计完成峰值超过本实例临时空间额度，请提高额度或调整任务交付要求。')
         self.check(peak, force=True)
         peak = max(peak, self.measured_bytes)
@@ -1341,7 +1341,7 @@ class DiskLease:
                 with self.budget.connect() as db:
                     row = db.execute('SELECT * FROM leases WHERE id=?', (self.id,)).fetchone()
                     if not row:
-                        from webapp.delivery.verify import InvalidSourceMedia
+                        from webapp.tasks.video.delivery.verify import InvalidSourceMedia
                         raise InvalidSourceMedia('待处理文件的空间登记缺失，请重新下载。')
                     if (alive(json.loads(row['owner'])) or
                             any(alive(child) for child in json.loads(row['children']))):

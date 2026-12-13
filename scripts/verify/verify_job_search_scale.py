@@ -14,7 +14,7 @@ from sqlalchemy.dialects.sqlite import dialect
 from sqlalchemy.schema import CreateIndex
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from webapp.job_videos import candidates
+from webapp.tasks.video.videos import candidates
 from webapp.database import tasks
 
 

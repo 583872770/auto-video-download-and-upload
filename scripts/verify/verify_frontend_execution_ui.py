@@ -77,6 +77,10 @@ def main():
                 page.on('request',lambda request: global_reads.append(request) if request.method=='GET' and ('/api/jobs?' in request.url or '/api/tasks?' in request.url) else None)
                 page.goto(base+'/workbench?job='+jobs[0]+'&instance_id=alpha')
                 expect(page.locator('.instance-picker-container')).to_have_count(0)
+                picker = page.locator('#download-job')
+                expect(picker).to_be_enabled()
+                expect(picker).to_have_value('')
+                picker.select_option(jobs[0])
                 expect(page.locator('#download-job')).to_have_value(jobs[0])
                 expect(page.locator('#download-queue-start')).to_be_enabled()
                 assert not controls, 'Preview started execution'
@@ -172,7 +176,7 @@ def main():
                     expect(page.get_by_role('heading',level=1)).to_be_visible()
                     if path=='workbench':
                         expect(page.locator('#download-job-note')).to_have_text('Fixture / Beta order')
-                        expect(page.get_by_role('heading',name='执行容量与等待原因',exact=True)).to_be_visible()
+                        expect(page.get_by_role('heading',name='进程与任务',exact=True)).to_be_visible()
                     else: expect(page.locator('#execution-records')).to_contain_text('beta')
                     for width in (1440,768,390):
                         page.set_viewport_size({'width':width,'height':1050})

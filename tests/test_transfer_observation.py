@@ -8,7 +8,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from webapp.delivery.executor import DeliveryDownloader
+from webapp.tasks.video.delivery.executor import DeliveryDownloader
 from webapp.downloads import DownloadFailure, DownloadProgress
 from webapp.wait_diagnostics import task_wait
 

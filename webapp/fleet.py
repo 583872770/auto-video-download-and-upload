@@ -340,7 +340,7 @@ class Fleet:
                     for key in ('throughput', 'current_tasks', 'policy'):
                         item.pop(key, None)
             else:
-                from webapp.datasets.catalog import instance_rows
+                from webapp.tasks.datasets.catalog import instance_rows
                 datasets = instance_rows(db, stamp)
                 for item in result:
                     dataset = datasets.get(item['id'])
@@ -351,8 +351,8 @@ class Fleet:
         return {'items': result, 'global_limit': budget, 'role': self.role, 'instance_id': self.id}
 
     def control(self, identity, data):
-        from webapp.datasets.transfer import transaction
-        from webapp.source_admission import lock_selection
+        from webapp.tasks.datasets.transfer import transaction
+        from webapp.tasks.admission import lock_selection
         with transaction(self.store) as db:
             lock_selection(db, self.store)
             row = db.execute(select(instances).where(instances.c.id == identity).with_for_update()).mappings().first()
@@ -376,7 +376,7 @@ class Fleet:
                 action = data['action']
                 if action not in ('resume', 'drain', 'stop'):
                     raise ValueError('不支持的实例操作。')
-                from webapp.datasets.control import control, selected_dataset
+                from webapp.tasks.datasets.control import control, selected_dataset
                 dataset = selected_dataset(db, identity, lock=True)
                 if dataset:
                     control(db, self.store, dataset, identity, {'resume': 'start', 'drain': 'pause', 'stop': 'stop'}[action])
@@ -385,7 +385,7 @@ class Fleet:
                     return
                 values.update(paused=int(action != 'resume'), stop_requested=int(action == 'stop'))
                 if action == 'resume':
-                    from webapp.source_admission import require_dataset_idle
+                    from webapp.tasks.admission import require_dataset_idle
                     require_dataset_idle(db, self.store, [identity])
                     if self.store.pending_stop_cleanup(db, identity):
                         from werkzeug.exceptions import Conflict

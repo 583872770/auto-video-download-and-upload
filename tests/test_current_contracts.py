@@ -2,7 +2,7 @@
 import unittest
 
 from tests import test_scale, test_workbench
-from webapp.delivery.contracts import normalize
+from webapp.tasks.video.delivery.contracts import normalize
 from webapp.service_role import normalize_role
 
 

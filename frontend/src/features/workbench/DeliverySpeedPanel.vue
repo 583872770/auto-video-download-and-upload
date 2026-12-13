@@ -54,7 +54,7 @@ usePolling(ref(true), load, 30000);
   <section class="card">
     <h2>近 24 小时平均交付速度</h2>
     <p class="muted">
-      {{ instances.name }} · {{ taskSources[source] }}。每 10
+      {{ instances.name }} · {{ source === 'youtube' ? taskSources.youtube : '数据集（Hugging Face 与组学数据）' }}。每 10
       分钟合计正式与测试交付，按实际时长计算平均速度（Mbps）。
     </p>
     <p v-if="history.error.value" class="form-error" role="alert">

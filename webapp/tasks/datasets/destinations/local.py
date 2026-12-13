@@ -1,0 +1,94 @@
+"""保护目标目录，原子发布本地数据集文件并核验已有文件。"""
+import errno
+import hashlib
+import os
+import shutil
+import tempfile
+from pathlib import Path, PurePosixPath, PureWindowsPath
+
+from Utils.config import video_directory
+from webapp.disk_budget import DiskBudget, DiskPressure
+from webapp.tasks.datasets.cleanup import workspace_task
+from webapp.tasks.datasets.errors import TransferError
+from webapp.tasks.datasets.sources import dataset_source
+from webapp.tasks.storage.workspace import MIB
+
+
+def local_root(job, storage, base):
+    root = video_directory(storage, base).resolve()
+    return root / dataset_source(job['source_type']).local_directory(job['id'])
+
+
+def publish_local(store, settings, job, item, storage, token, guard, received, report):
+    raw = item['path']
+    parts = raw.split('/')
+    if ('\\' in raw or any(part in ('', '.', '..') or any(ord(c) < 32 for c in part) for part in parts)
+            or PurePosixPath(raw).is_absolute() or PureWindowsPath(raw).drive
+            or os.name == 'nt' and any(PureWindowsPath(part).is_reserved() or ':' in part
+                                      or part.endswith(('.', ' ')) for part in parts)):
+        raise TransferError('源对象路径无法安全保存在当前实例的文件系统。', retry=False)
+    runtime, base = settings()
+    root = local_root(job, storage, base)
+    target = root.joinpath(*parts)
+    if target.resolve() != target:
+        raise TransferError('本地目标路径包含符号链接，请检查任务目录。', retry=False)
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    source = dataset_source(job['source_type'])
+    verify_digest = source.verify_local_digest
+    md5 = item['content_hash'] if verify_digest else ''
+    if target.exists():
+        validate_local(target, item, guard, md5, verify_digest=verify_digest)
+        return
+    # 使用实例共享的临时额度，同盘发布不复制内容。跨盘时在目标磁盘上完成副本后再发布。
+    with DiskBudget(store.directory, runtime).lease(
+            'downloads', task=workspace_task(job['id']), reserve=max(MIB, item['size'])) as lease:
+        lease.check_media_space(target.parent)
+        guard()
+        temporary = lease.path / 'payload'
+        report('downloading')
+        source_url = source.download(job, item, token, temporary, guard, received)
+        guard()
+        report('saving')
+        try:
+            os.link(temporary, target)
+        except FileExistsError:
+            # 旧执行者可能在失去租约前已经发布此清单对象。
+            validate_local(target, item, guard, md5, verify_digest=verify_digest)
+            return source_url
+        except OSError as error:
+            if error.errno != errno.EXDEV and getattr(error, 'winerror', None) != 17:
+                raise
+            retained = max(int(lease.budget.config.get('min_free_gb', 2)) * 2**30, lease.budget.watermarks[0])
+            if shutil.disk_usage(target.parent).free < retained + item['size']:
+                raise DiskPressure('本地目标磁盘空间不足，无法复制文件。') from None
+            prefix = source.partial_prefix(job['id'])
+            with tempfile.NamedTemporaryFile(dir=target.parent, prefix=prefix, suffix='.partial', delete=False) as output:
+                staged = Path(output.name)
+            try:
+                shutil.copyfile(temporary, staged)
+                guard()
+                try:
+                    os.link(staged, target)
+                except FileExistsError:
+                    validate_local(target, item, guard, md5, verify_digest=verify_digest)
+                    return source_url
+            finally:
+                staged.unlink(missing_ok=True)
+        validate_local(target, item)
+        return source_url
+
+
+def validate_local(target, item, guard=None, md5='', *, verify_digest=False):
+    if target.is_symlink() or not target.is_file() or target.stat().st_size != item['size']:
+        raise TransferError('本地目标已有同名文件，大小与清单不一致。', retry=False)
+    if verify_digest:
+        digest = hashlib.md5(usedforsecurity=False)
+        with target.open('rb') as payload:
+            while chunk := payload.read(MIB):
+                guard()
+                digest.update(chunk)
+        actual = digest.hexdigest()
+        if md5 and actual != md5:
+            raise TransferError('本地目标已有同名文件，MD5 与清单不一致。', retry=False)
+        item['verified_md5'] = actual

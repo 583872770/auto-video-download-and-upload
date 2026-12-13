@@ -15,11 +15,12 @@ from sqlalchemy import select
 from tests import test_fleet, test_mysql, test_scale
 from webapp.database import (batches, dataset_cleanup, dataset_delivery_receipts, dataset_file_runs, dataset_job_profiles,
                              dataset_jobs, dataset_objects, settings)
-from webapp.datasets.activity import FileActivity
-from webapp.datasets.cleanup import clean_next, multipart, track_upload, workspace_task
-from webapp.datasets.io import TransferError, source_page
-from webapp.datasets.stream import RangeUnavailable, read_range
-from webapp.datasets.transfer import LeaseLost, claim, file_capacity_limits, run_one, save_page, settle, worker_capacity
+from webapp.tasks.datasets.activity import FileActivity
+from webapp.tasks.datasets.cleanup import clean_next, multipart, track_upload, workspace_task
+from webapp.tasks.datasets.errors import TransferError
+from webapp.tasks.datasets.sources.huggingface import source_page
+from webapp.tasks.datasets.sources.huggingface_ranges import RangeUnavailable, read_range
+from webapp.tasks.datasets.transfer import LeaseLost, claim, file_capacity_limits, run_one, save_page, settle, worker_capacity
 
 
 def object_row(job, number, size=100):
@@ -29,6 +30,21 @@ def object_row(job, number, size=100):
 
 TOS = dict(storage_mode='tos', tos_region='cn-beijing', tos_bucket='customer-bucket',
            tos_prefix='delivery', tos_access_key_id='private-access', tos_access_key_secret='private-secret')
+
+
+def choose_task(test, job, headers, previous=None):
+    return test.client.put('/api/jobs/workbench/selection', headers=headers,
+                           json={'job_id': job, 'expected_job_id': previous})
+
+
+def workbench_action(test, job, action, headers):
+    return test.client.post('/api/jobs/workbench', headers=headers, json={'job_id': job, 'action': action})
+
+
+def start_dataset(test, job, headers, previous=None):
+    selected = choose_task(test, job, headers, previous)
+    test.assertEqual(selected.status_code, 200, selected.json)
+    return workbench_action(test, job, 'start', headers)
 
 
 class DatasetPageTests(unittest.TestCase):
@@ -56,7 +72,7 @@ class DatasetPageTests(unittest.TestCase):
                 self.assertIn('不支持所选保存方式', rejected.json['error'])
 
     def test_retry_file_preserves_nemo_scan_and_rejects_legacy_layout(self):
-        from webapp.datasets.nemo import LEGACY_LAYOUT_ERROR
+        from webapp.tasks.datasets.sources.nemo_http import LEGACY_LAYOUT_ERROR
 
         endpoint = '/api/jobs/datasets'
         with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
@@ -65,7 +81,7 @@ class DatasetPageTests(unittest.TestCase):
             self.assertEqual(created.status_code, 201, created.json)
             identity = created.json['id']
             control = f'{endpoint}/{identity}/control'
-            started = self.client.post(control, json={'action': 'start'}, headers=self.headers)
+            started = start_dataset(self, identity, self.headers)
             self.assertEqual(started.status_code, 200, started.json)
 
         scan, _, owner = claim(self.store, identity, scan=True)
@@ -100,7 +116,7 @@ class DatasetPageTests(unittest.TestCase):
         self.assertEqual(self.client.get(f'/api/jobs/{identity}').json['state'], 'complete')
 
     def test_nemo_directory_unavailable_uses_portal_scanner_after_start(self):
-        from webapp.datasets.nemo import NemoError
+        from webapp.tasks.datasets.sources.nemo_http import NemoError
 
         data = dict(source_type='nemo', customer='Fixture', name='NeMO', storage=dict(
             storage_mode='ks3', ks3_endpoint='ks3-cn-beijing.ksyuncs.com', ks3_region='BEIJING',
@@ -116,28 +132,28 @@ class DatasetPageTests(unittest.TestCase):
             selection = self.client.put('/api/jobs/workbench/selection', headers=self.headers,
                 json={'job_id': identity, 'expected_job_id': None})
             self.assertEqual(selection.status_code, 200, selection.json)
-            started = self.client.post(f'{endpoint}/{identity}/control', headers=self.headers, json={'action': 'start'})
+            started = workbench_action(self, identity, 'start', self.headers)
             self.assertEqual(started.status_code, 200, started.json)
-            with patch('webapp.datasets.nemo.portal_page', return_value=([], None)) as portal, \
-                 patch('webapp.datasets.nemo.directory_page', side_effect=NemoError('offline')) as directory:
+            with patch('webapp.tasks.datasets.sources.nemo_http.portal_page', return_value=([], None)) as portal, \
+                 patch('webapp.tasks.datasets.sources.nemo_http.directory_page', side_effect=NemoError('offline')) as directory:
                 run_one(self.store, lambda: ({}, self.root), claim(self.store, identity))
             portal.assert_called_once()
             directory.assert_called_once()
             self.assertEqual(self.client.get(f'/api/jobs/{identity}').json['state'], 'finalizing')
 
     def test_nemo_directory_scan_keeps_pending_pages_on_source_error(self):
-        from webapp.datasets import nemo
+        from webapp.tasks.datasets.sources import nemo_http as nemo
 
         cursor = json.dumps({'queue': [nemo.DIRECTORY + 'pending/', nemo.DIRECTORY + 'next/']})
         job = dict(id='fixture', cursor=cursor)
-        with (patch('webapp.datasets.nemo.directory_page', side_effect=nemo.NemoError('offline')),
-              patch('webapp.datasets.nemo.portal_page') as portal):
+        with (patch('webapp.tasks.datasets.sources.nemo_http.directory_page', side_effect=nemo.NemoError('offline')),
+              patch('webapp.tasks.datasets.sources.nemo_http.portal_page') as portal):
             with self.assertRaisesRegex(nemo.NemoError, 'offline'):
                 nemo.page(job)
         portal.assert_not_called()
 
     def test_nemo_can_deliver_before_scan_completes_without_finishing_early(self):
-        from webapp.datasets import nemo
+        from webapp.tasks.datasets.sources import nemo_http as nemo
 
         endpoint = '/api/jobs/datasets'
         payload = b'data'
@@ -146,12 +162,12 @@ class DatasetPageTests(unittest.TestCase):
         response = Mock(status_code=200)
         response.raw.stream.return_value = [payload]
         with (patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}),
-              patch('webapp.datasets.nemo.requests.get', return_value=nullcontext(response)) as download):
+              patch('webapp.tasks.datasets.sources.nemo_http.requests.get', return_value=nullcontext(response)) as download):
             created = self.client.post(endpoint, json=dict(source_type='nemo', customer='Fixture', name='Streaming',
                 storage=dict(storage_mode='local', path=str(self.root / 'delivery'))), headers=self.headers)
             self.assertEqual(created.status_code, 201, created.json)
             identity = created.json['id']
-            started = self.client.post(f'{endpoint}/{identity}/control', json={'action': 'start'}, headers=self.headers)
+            started = start_dataset(self, identity, self.headers)
             self.assertEqual(started.status_code, 200, started.json)
             scan, _, owner = claim(self.store, identity, scan=True)
             url = nemo.DIRECTORY + 'biccn/project/file.txt'
@@ -174,8 +190,8 @@ class DatasetPageTests(unittest.TestCase):
             self.assertEqual(download.call_count, 1)
 
     def test_nemo_local_and_test_processing_verify_and_register_files(self):
-        from webapp.datasets import nemo
-        from webapp.datasets.cleanup import clear_local_partials
+        from webapp.tasks.datasets.sources import nemo_http as nemo
+        from webapp.tasks.datasets.cleanup import clear_local_partials
 
         endpoint = '/api/jobs/datasets'
         runtime = {'disk_min_free_gb': 0, 'disk_resume_free_gb': 0, 'min_free_gb': 0}
@@ -183,6 +199,7 @@ class DatasetPageTests(unittest.TestCase):
         expected = b'data'
         digest = hashlib.md5(expected, usedforsecurity=False).hexdigest()
         target = self.root / 'nemo-output'
+        previous = None
         with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
             for mode, payload in [('local', expected), ('test', expected), ('test', b'bad!'), ('test', b'extra')]:
                 with self.subTest(mode=mode, payload=payload):
@@ -195,8 +212,9 @@ class DatasetPageTests(unittest.TestCase):
                     control = f'{endpoint}/{identity}/control'
                     configured = self.client.post(control, json={**data, 'action': 'configure'}, headers=self.headers)
                     self.assertEqual(configured.status_code, 200, configured.json)
-                    started = self.client.post(control, json={'action': 'start'}, headers=self.headers)
+                    started = start_dataset(self, identity, self.headers, previous)
                     self.assertEqual(started.status_code, 200, started.json)
+                    previous = identity
 
                     job = dict(id=identity, source_type='nemo')
                     filename = f'.frameflow-{identity}-abcdefgh.partial'
@@ -204,9 +222,9 @@ class DatasetPageTests(unittest.TestCase):
                                       nemo.DIRECTORY + 'collection/subfolder/' + filename)
                     source = Mock(status_code=200)
                     source.raw.stream.return_value = [payload]
-                    with (patch('webapp.datasets.nemo.directory_page', return_value=([item], None)),
-                          patch('webapp.datasets.nemo.requests.get', return_value=nullcontext(source)) as request,
-                          patch('webapp.ks3_storage.open_ks3') as ks3):
+                    with (patch('webapp.tasks.datasets.sources.nemo_http.directory_page', return_value=([item], None)),
+                          patch('webapp.tasks.datasets.sources.nemo_http.requests.get', return_value=nullcontext(source)) as request,
+                          patch('webapp.tasks.storage.ks3.open_ks3') as ks3):
                         run_one(self.store, configuration, claim(self.store, identity))
                         run_one(self.store, configuration, claim(self.store, identity))
                         if mode == 'local':
@@ -244,7 +262,7 @@ class DatasetPageTests(unittest.TestCase):
                         self.assertFalse((delivery / 'collection' / 'subfolder' / filename).exists())
 
     def test_nemo_ks3_uses_fixed_prefix_and_deduplicates_directory_and_portal(self):
-        from webapp.datasets import nemo
+        from webapp.tasks.datasets.sources import nemo_http as nemo
 
         data = dict(source_type='nemo', customer='Fixture', name='NeMO', storage=dict(
             storage_mode='ks3', ks3_endpoint='ks3-cn-beijing.ksyuncs.com', ks3_region='BEIJING',
@@ -278,8 +296,7 @@ class DatasetPageTests(unittest.TestCase):
             created = self.client.post('/api/jobs/datasets', json=data, headers=self.headers)
             self.assertEqual(created.status_code, 201, created.json)
             identity = created.json['id']
-            started = self.client.post(f'/api/jobs/datasets/{identity}/control', json={'action': 'start'},
-                                       headers=self.headers)
+            started = start_dataset(self, identity, self.headers)
             self.assertEqual(started.status_code, 200, started.json)
             job = dict(id=identity)
             directory_item = nemo._item(job, dict(size=4, last_modified='2021-03-19 09:42'), url)
@@ -290,27 +307,34 @@ class DatasetPageTests(unittest.TestCase):
             ok_response.raw.stream.return_value = [expected]
             bad_response = Mock(status_code=200)
             bad_response.raw.stream.return_value = [b'bad!']
-            with (patch('webapp.datasets.nemo.page', side_effect=[
+            with (patch('webapp.tasks.datasets.sources.nemo_http.page', side_effect=[
                       ([directory_item], '{"queue":["next"]}'), ([portal_item, portal_item, missing], None)]),
-                  patch('webapp.datasets.nemo.requests.get', side_effect=[nullcontext(ok_response), nullcontext(bad_response),
+                  patch('webapp.tasks.datasets.sources.nemo_http.requests.get', side_effect=[nullcontext(ok_response), nullcontext(bad_response),
                                                                         nullcontext(ok_response)]) as get,
-                  patch('webapp.ks3_storage.open_ks3', return_value=Mock()) as open_client,
-                  patch('webapp.ks3_storage.head', side_effect=head),
-                  patch('webapp.ks3_storage.write_file', side_effect=write)):
+                  patch('webapp.tasks.storage.ks3.open_ks3', return_value=Mock()) as open_client,
+                  patch('webapp.tasks.storage.ks3.head', side_effect=head),
+                  patch('webapp.tasks.storage.ks3.write_file', side_effect=write)):
                 for _ in range(5):
                     run_one(self.store, configuration, claim(self.store, identity))
                 self.assertEqual(self.client.get(f'/api/jobs/{identity}').json['state'], 'finalizing')
                 with self.store.connect() as db:
                     db.execute(dataset_jobs.update().where(dataset_jobs.c.id == identity).values(scan_until=0))
-                run_one(self.store, configuration, claim(self.store, identity))
+                manifest_work = claim(self.store, identity)
+                paused = workbench_action(self, identity, 'pause', self.headers)
+                self.assertEqual(paused.status_code, 200, paused.json)
+                run_one(self.store, configuration, manifest_work)
                 self.assertEqual(get.call_count, 2)
                 self.assertEqual(manifest_attempts, [manifest, manifest])
                 saved = self.client.get(f'/api/jobs/{identity}').json
                 self.assertEqual((saved['state'], saved['total'], saved['completed'], saved['failed']), ('failed', 2, 1, 1))
                 records = [json.loads(line) for line in uploaded[manifest][0].splitlines()]
                 self.assertEqual([record['status'] for record in records], ['成功', '失败'])
-                retry = self.client.post(f'/api/jobs/datasets/{identity}/control', json={'action': 'retry'}, headers=self.headers)
+                workbench = '/api/jobs/workbench'
+                retry = self.client.post(workbench, json={'action': 'retry', 'job_id': identity}, headers=self.headers)
                 self.assertEqual(retry.status_code, 200, retry.json)
+                self.assertIsNone(claim(self.store, identity))
+                start = self.client.post(workbench, json={'action': 'start', 'job_id': identity}, headers=self.headers)
+                self.assertEqual(start.status_code, 200, start.json)
                 run_one(self.store, configuration, claim(self.store, identity))
                 run_one(self.store, configuration, claim(self.store, identity))
                 self.assertEqual(self.client.get(f'/api/jobs/{identity}').json['state'], 'complete')
@@ -325,7 +349,7 @@ class DatasetPageTests(unittest.TestCase):
         self.assertEqual(records[0]['web_file_path'], url)
 
     def test_nemo_directory_preserves_paths_and_checks_rounded_sizes(self):
-        from webapp.datasets import nemo
+        from webapp.tasks.datasets.sources import nemo_http as nemo
 
         base = nemo.DIRECTORY + 'collection/project/'
         listing = SimpleNamespace(text='''<table>
@@ -335,8 +359,8 @@ class DatasetPageTests(unittest.TestCase):
           <td align="right">2021-03-19 09:42</td><td align="right">1.2K</td></tr>
         </table>''')
         head = Mock(headers={'Content-Length': '1229'})
-        with (patch('webapp.datasets.nemo._request', return_value=listing),
-              patch('webapp.datasets.nemo.requests.head', return_value=nullcontext(head)) as request):
+        with (patch('webapp.tasks.datasets.sources.nemo_http._request', return_value=listing),
+              patch('webapp.tasks.datasets.sources.nemo_http.requests.head', return_value=nullcontext(head)) as request):
             entries, cursor = nemo.directory_page(dict(id='fixture', cursor=json.dumps({'queue': [base]})))
         self.assertEqual(json.loads(cursor), {'queue': [base + 'child/']})
         self.assertEqual([(row['path'], row['size']) for row in entries], [('collection/project/file name.txt', 1229)])
@@ -347,7 +371,7 @@ class DatasetPageTests(unittest.TestCase):
         from io import BytesIO
         from requests import Response
         from urllib3.response import HTTPResponse
-        from webapp.datasets import nemo
+        from webapp.tasks.datasets.sources import nemo_http as nemo
 
         original = gzip.compress(b'fixture' * 100)
         digest = hashlib.md5(original, usedforsecurity=False).hexdigest()
@@ -358,14 +382,14 @@ class DatasetPageTests(unittest.TestCase):
         response.status_code = 200
         response.raw = HTTPResponse(body=BytesIO(original), preload_content=False,
                                     headers={'Content-Encoding': 'x-gzip', 'Content-Length': str(len(original))})
-        with patch('webapp.datasets.nemo.requests.get', return_value=response) as request:
+        with patch('webapp.tasks.datasets.sources.nemo_http.requests.get', return_value=response) as request:
             self.assertEqual(nemo.download(item, target, Mock()), url)
         self.assertEqual(request.call_args.kwargs['headers'], {'Accept-Encoding': 'identity'})
         self.assertEqual(target.read_bytes(), original)
         self.assertEqual(item['verified_md5'], digest)
 
     def test_nemo_portal_scan_uses_id_cursor_and_counts_unmapped_paths(self):
-        from webapp.datasets import nemo
+        from webapp.tasks.datasets.sources import nemo_http as nemo
 
         job = {'id': 'fixture'}
         known = {'file.file_id': 'nemo:alc-a', 'file.size': 5,
@@ -375,7 +399,7 @@ class DatasetPageTests(unittest.TestCase):
         first.json.return_value = {'data': {'hits': [known, missing], 'pagination': {'total': 3}}}
         second = Mock()
         second.json.return_value = {'data': {'hits': [], 'pagination': {'total': 0}}}
-        with patch('webapp.datasets.nemo._request', side_effect=[first, second]) as request:
+        with patch('webapp.tasks.datasets.sources.nemo_http._request', side_effect=[first, second]) as request:
             entries, cursor = nemo.portal_page(job)
             self.assertEqual([entry['path'] for entry in entries], ['biccn/grant/sample.txt'])
             self.assertEqual(json.loads(cursor)['unmapped'], 1)
@@ -387,16 +411,16 @@ class DatasetPageTests(unittest.TestCase):
             self.assertEqual(json.loads(filters)['content']['value'], 'nemo:alc-b')
 
     def test_nemo_portal_candidate_must_confirm_original_path(self):
-        from webapp.datasets import nemo
+        from webapp.tasks.datasets.sources import nemo_http as nemo
 
         meta = dict(size=4, gs_path='gs://nemo-public/biccn_unbundled/project/source.txt')
         item = nemo._item({'id': 'fixture'}, meta, nemo._source_url(meta))
         head = Mock(status_code=404)
-        with patch('webapp.datasets.nemo.requests.head', return_value=nullcontext(head)):
+        with patch('webapp.tasks.datasets.sources.nemo_http.requests.head', return_value=nullcontext(head)):
             with self.assertRaisesRegex(nemo.NemoError, '没有可确认的方案二原始路径'):
                 nemo.confirm_portal_path(item, Mock())
         head = Mock(status_code=200, headers={'Content-Length': '4', 'Last-Modified': 'Fri, 19 Mar 2021 09:42:00 GMT'})
-        with patch('webapp.datasets.nemo.requests.head', return_value=nullcontext(head)):
+        with patch('webapp.tasks.datasets.sources.nemo_http.requests.head', return_value=nullcontext(head)):
             nemo.confirm_portal_path(item, Mock())
         self.assertFalse(json.loads(item['source_meta'])['portal_candidate'])
         self.assertEqual(json.loads(item['source_meta'])['last_modified'], '2021-03-19 09:42')
@@ -464,7 +488,7 @@ class DatasetPageTests(unittest.TestCase):
 
         self.assertEqual(remaining(), 5)
         config = lambda: ({}, self.root)
-        with patch('webapp.datasets.cleanup.PURGE_BATCH_SIZE', 2):
+        with patch('webapp.tasks.datasets.cleanup.PURGE_BATCH_SIZE', 2):
             for expected in (3, 1, 0):
                 clean_next(self.store, config)
                 self.assertEqual(remaining(), expected)
@@ -492,7 +516,7 @@ class DatasetPageTests(unittest.TestCase):
             self.assertEqual(response.status_code, 202, response.json)
             client = Mock()
             client.abort_multipart_upload.side_effect = OSError
-            with patch('webapp.datasets.io.tos_client', return_value=client):
+            with patch('webapp.tasks.datasets.destinations.tos.tos_client', return_value=client):
                 clean_next(self.store, runtime)
             with self.store.connect() as db:
                 saved = db.execute(select(dataset_cleanup)).mappings().one()
@@ -500,7 +524,7 @@ class DatasetPageTests(unittest.TestCase):
                 self.assertGreater(saved['retry_at'], 0)
                 db.execute(dataset_cleanup.update().values(retry_at=0))
             client.abort_multipart_upload.reset_mock(side_effect=True)
-            with patch('webapp.datasets.io.tos_client', return_value=client):
+            with patch('webapp.tasks.datasets.destinations.tos.tos_client', return_value=client):
                 clean_next(self.store, runtime)
             client.abort_multipart_upload.assert_called_once_with('customer-bucket', 'delivery/pending.tar', 'pending-upload')
         with self.store.connect() as db:
@@ -508,7 +532,7 @@ class DatasetPageTests(unittest.TestCase):
             self.assertIsNone(db.execute(select(dataset_jobs.c.id)).scalar())
 
     def test_catalog_lists_both_types_and_workbench_switch_waits_for_active_files(self):
-        from webapp.jobs import Jobs
+        from webapp.tasks.video.jobs import Jobs
 
         jobs = Jobs(self.store)
         youtube = jobs.create(dict(customer='共同客户', name='视频', urls='npNnbj46_ik'), {}, self.root)['id']
@@ -529,7 +553,7 @@ class DatasetPageTests(unittest.TestCase):
         self.assertIsNone(claim(self.store, dataset))
 
         def action(name):
-            return self.client.post(f'/api/jobs/datasets/{dataset}/control', json={'action': name}, headers=self.headers)
+            return workbench_action(self, dataset, name, self.headers)
 
         def summary(preview):
             return self.client.get('/api/jobs/workbench', query_string={'job_id': preview, 'summary': '1'}).json
@@ -537,7 +561,9 @@ class DatasetPageTests(unittest.TestCase):
         jobs.control(youtube, 'start', {}, {'resume_system': True})
         self.assertEqual(summary(dataset)['selection_lock'], {'job_id': youtube, 'reason': 'active'})
         self.assertEqual(action('start').status_code, 409)
+        self.assertEqual(choose_task(self, dataset, self.headers, youtube).status_code, 409)
         jobs.control(youtube, 'pause', {}, {})
+        self.assertEqual(choose_task(self, dataset, self.headers, youtube).status_code, 200)
         self.assertEqual(action('start').status_code, 200)
         self.assertEqual(summary(youtube)['selection_lock'], {'job_id': dataset, 'reason': 'active'})
         scan, _, owner = claim(self.store, dataset)
@@ -592,7 +618,7 @@ class DatasetPageTests(unittest.TestCase):
         edited_job = self.client.get(f'/api/jobs/{identity}').json
         self.assertEqual((edited_job['customer'], edited_job['name']), ('更新客户', '更新任务'))
         self.assertIsNone(claim(self.store, identity))
-        action = self.client.post(f'{url}/{identity}/control', json={'action': 'start'}, headers=self.headers)
+        action = start_dataset(self, identity, self.headers)
         self.assertEqual(action.status_code, 200, action.json)
         scan, item, owner = claim(self.store, identity)
         self.assertIsNone(item)
@@ -607,7 +633,7 @@ class DatasetPageTests(unittest.TestCase):
 
     def test_pagination_rejects_off_origin_forwarding(self):
         job = {'source': 'nvidia/human-1m-100k-oss', 'cursor': None, 'id': 'test', 'prefix': ''}
-        with patch('webapp.datasets.io.source_request', return_value=([], 'https://other.invalid/tree')):
+        with patch('webapp.tasks.datasets.sources.huggingface.source_request', return_value=([], 'https://other.invalid/tree')):
             with self.assertRaisesRegex(TransferError, '分页'):
                 source_page(job, 'fixture-token')
 
@@ -622,15 +648,15 @@ class DatasetPageTests(unittest.TestCase):
             job = self.client.get(f'/api/jobs/{identity}').json
             self.assertEqual((job['storage_mode'], job['bucket'], job['state']), ('test', '', 'draft'))
             path = f'{url}/{identity}/control'
-            self.assertEqual(self.client.post(path, json={'action': 'start'}, headers=self.headers).status_code, 200)
+            self.assertEqual(start_dataset(self, identity, self.headers).status_code, 200)
             change = self.client.post(path, json={**data, 'action': 'configure', 'storage': TOS}, headers=self.headers)
             self.assertEqual(change.status_code, 409)
-            with patch('webapp.datasets.io.tos_client') as tos, \
-                 patch('webapp.datasets.io.source_page', side_effect=[
+            with patch('webapp.tasks.datasets.destinations.tos.tos_client') as tos, \
+                 patch('webapp.tasks.datasets.sources.huggingface.source_page', side_effect=[
                     ([object_row(identity, 1, 2**20+1)], 'next'),
                     ([object_row(identity, 2, 100)], None),
-                 ]), patch('webapp.datasets.stream.verify_source') as verify, \
-                 patch('webapp.datasets.transfer.DiskBudget') as disk:
+                 ]), patch('webapp.tasks.datasets.sources.huggingface_ranges.verify_source') as verify, \
+                 patch('webapp.disk_budget.DiskBudget') as disk:
                 settings = lambda: ({}, None)
                 run_one(self.store, settings, claim(self.store, identity))
                 run_one(self.store, settings, claim(self.store, identity))
@@ -644,14 +670,14 @@ class DatasetPageTests(unittest.TestCase):
                          ('complete', 2, 2, 2**20 + 101))
 
     def test_test_mode_falls_back_to_test_workspace_and_reclaims_it(self):
-        from webapp.datasets.transfer import verify_source
+        from webapp.tasks.datasets.sources.huggingface import verify_source
 
         workspaces = []
         def download(job, item, token, path, *, received=None):
             path.write_bytes(b'data')
             workspaces.append(path.parent)
-        with patch('webapp.datasets.stream.verify_source', side_effect=RangeUnavailable), \
-             patch('webapp.datasets.io.download', side_effect=download):
+        with patch('webapp.tasks.datasets.sources.huggingface_ranges.verify_source', side_effect=RangeUnavailable), \
+             patch('webapp.tasks.datasets.sources.huggingface.download', side_effect=download):
             verify_source(self.store, lambda: ({'disk_min_free_gb': 0, 'disk_resume_free_gb': 0}, None),
                           {'id': 'a' * 32}, {'size': 4}, '', lambda: None)
         self.assertTrue(workspaces[0].is_relative_to(self.store.directory / 'test-downloads'))
@@ -667,11 +693,10 @@ class DatasetPageTests(unittest.TestCase):
             self.assertEqual(response.status_code, 201, response.json)
             identity = response.json['id']
             endpoint = '/api/jobs/datasets/' + identity
-            self.assertEqual(self.client.post(endpoint + '/control', json={'action': 'start'},
-                                              headers=self.headers).status_code, 200)
+            self.assertEqual(start_dataset(self, identity, self.headers).status_code, 200)
             item = object_row(identity, 1, 4)
             settings = lambda: ({'disk_min_free_gb': 0, 'disk_resume_free_gb': 0, 'min_free_gb': 0}, self.root)
-            with patch('webapp.datasets.io.source_page', return_value=([item], None)):
+            with patch('webapp.tasks.datasets.sources.huggingface.source_page', return_value=([item], None)):
                 run_one(self.store, settings, claim(self.store, identity))
             claimed = claim(self.store, identity)
             seq = claimed[1]['seq']
@@ -688,7 +713,7 @@ class DatasetPageTests(unittest.TestCase):
                 self.assertEqual(detail['logs'], workbench['logs'])
                 path.write_bytes(b'data')
 
-            with patch('webapp.datasets.destination.download', side_effect=download) as source:
+            with patch('webapp.tasks.datasets.sources.huggingface.download', side_effect=download) as source:
                 run_one(self.store, settings, claimed, activity=activity)
                 source.assert_called_once()
             self.assertEqual((target / 'customer' / 'huggingface' / identity / item['path']).read_bytes(), b'data')
@@ -724,18 +749,17 @@ class DatasetPageTests(unittest.TestCase):
             self.assertEqual(response.status_code, 201, response.json)
             identity = response.json['id']
             endpoint = '/api/jobs/datasets/' + identity
-            self.assertEqual(self.client.post(endpoint + '/control', json={'action': 'start'},
-                                              headers=self.headers).status_code, 200)
+            self.assertEqual(start_dataset(self, identity, self.headers).status_code, 200)
             item = dict(object_row(identity, 1, 4), content_type='application/octet-stream')
             bucket = Mock()
             bucket.head_object.side_effect = [NoSuchKey(404, {}, b'', {}), SimpleNamespace(content_length=4,
                 headers={'x-oss-meta-hf-xet-hash': item['content_hash']})]
             settings = lambda: ({}, self.root)
-            with patch('webapp.datasets.io.source_page', return_value=([item], None)), \
-                 patch('webapp.datasets.stream.resolve', return_value='fixture-url'), \
-                 patch('webapp.datasets.stream.read_range', return_value=b'data'), \
-                 patch('Utils.oss_storage.OSSStorage', return_value=SimpleNamespace(bucket=bucket, prefix='incoming')), \
-                 patch('webapp.datasets.destination.download') as download:
+            with patch('webapp.tasks.datasets.sources.huggingface.source_page', return_value=([item], None)), \
+                 patch('webapp.tasks.datasets.sources.huggingface_ranges.resolve', return_value='fixture-url'), \
+                 patch('webapp.tasks.datasets.sources.huggingface_ranges.read_range', return_value=b'data'), \
+                 patch('webapp.tasks.storage.oss.OSSStorage', return_value=SimpleNamespace(bucket=bucket, prefix='incoming')), \
+                 patch('webapp.tasks.datasets.sources.huggingface.download') as download:
                 run_one(self.store, settings, claim(self.store, identity))
                 run_one(self.store, settings, claim(self.store, identity))
                 download.assert_not_called()
@@ -755,18 +779,17 @@ class DatasetPageTests(unittest.TestCase):
                 customer='测试客户', name='KS3 交付', storage=storage), headers=self.headers)
             self.assertEqual(response.status_code, 201, response.json)
             identity = response.json['id']
-            endpoint = '/api/jobs/datasets/' + identity + '/control'
-            self.assertEqual(self.client.post(endpoint, json={'action': 'start'}, headers=self.headers).status_code, 200)
+            self.assertEqual(start_dataset(self, identity, self.headers).status_code, 200)
             item = dict(object_row(identity, 1, 4), content_type='application/octet-stream')
             cloud = Mock()
             cloud.head_object.side_effect = [ClientError({'ResponseMetadata': {'HTTPStatusCode': 404}}, 'HeadObject'),
                 dict(ContentLength=4, ResponseMetadata={'HTTPHeaders': {'x-kss-meta-hf-xet-hash': item['content_hash']}})]
             settings = lambda: ({}, self.root)
-            with patch('webapp.datasets.io.source_page', return_value=([item], None)), \
-                 patch('webapp.datasets.stream.resolve', return_value='fixture-url'), \
-                 patch('webapp.datasets.stream.read_range', return_value=b'data'), \
-                 patch('webapp.ks3_storage.open_ks3', return_value=cloud), \
-                 patch('webapp.datasets.destination.download') as download:
+            with patch('webapp.tasks.datasets.sources.huggingface.source_page', return_value=([item], None)), \
+                 patch('webapp.tasks.datasets.sources.huggingface_ranges.resolve', return_value='fixture-url'), \
+                 patch('webapp.tasks.datasets.sources.huggingface_ranges.read_range', return_value=b'data'), \
+                 patch('webapp.tasks.storage.ks3.open_ks3', return_value=cloud), \
+                 patch('webapp.tasks.datasets.sources.huggingface.download') as download:
                 run_one(self.store, settings, claim(self.store, identity))
                 run_one(self.store, settings, claim(self.store, identity))
                 download.assert_not_called()
@@ -781,7 +804,7 @@ class DatasetPageTests(unittest.TestCase):
             self.assertTrue(saved['storage']['ks3_access_key_secret_configured'])
 
     def test_oss_multipart_aborts_on_incomplete_source_read(self):
-        from webapp.datasets.stream import upload_oss_parts
+        from webapp.tasks.datasets.destinations.oss import upload_oss_parts
 
         bucket = Mock()
         bucket.init_multipart_upload.return_value.upload_id = 'fixture-upload'
@@ -800,7 +823,7 @@ class DatasetPageTests(unittest.TestCase):
         guard = Mock()
         item = {'content_hash': 'fixture', 'size': 7}
         received = Mock()
-        with patch('webapp.datasets.stream.requests.get', return_value=source) as opened:
+        with patch('webapp.tasks.datasets.sources.huggingface_ranges.requests.get', return_value=source) as opened:
             self.assertEqual(read_range('https://test.invalid/object', item, 2, 3, guard, received=received), b'abc')
             self.assertEqual([call.args[0] for call in received.call_args_list], [2, 1])
             self.assertEqual(opened.call_args.kwargs['headers']['Range'], 'bytes=2-4')
@@ -815,7 +838,7 @@ class DatasetPageTests(unittest.TestCase):
                 read_range('https://test.invalid/object', item, 2, 3, guard)
 
     def test_xet_download_reports_network_bytes_and_preserves_content_identity(self):
-        from webapp.datasets.io import download
+        from webapp.tasks.datasets.sources.huggingface import download
 
         path = self.root / 'dataset-tmp'
         entry = object_row('fixture', 1, 4)
@@ -916,8 +939,7 @@ class DatasetFleetTests(unittest.TestCase):
         job_id = created.json['id']
 
         def control(action, instance):
-            response = self.client.post(f'/api/jobs/datasets/{job_id}/control', json={'action': action},
-                                        headers={**self.headers, 'X-Instance-ID': instance})
+            response = workbench_action(self, job_id, action, {**self.headers, 'X-Instance-ID': instance})
             self.assertEqual(response.status_code, 200, response.json)
 
         def files(instance):
@@ -926,16 +948,17 @@ class DatasetFleetTests(unittest.TestCase):
             self.assertEqual(response.status_code, 200, response.json)
             return response.json['files']
 
-        control('start', 'alpha')
-        control('start', 'beta')
+        for instance in ('alpha', 'beta'):
+            response = start_dataset(self, job_id, {**self.headers, 'X-Instance-ID': instance})
+            self.assertEqual(response.status_code, 200, response.json)
         scan, _, owner = claim(self.a, job_id)
         save_page(self.a, scan, owner, [object_row(job_id, number, 100 * number) for number in (1, 2, 3)], None)
         first, second, other = claim(self.a, job_id), claim(self.a, job_id), claim(self.b, job_id)
         activity = FileActivity()
         activity.stage('downloading')
-        with patch('webapp.datasets.metrics.time.monotonic', return_value=100):
+        with patch('webapp.tasks.datasets.metrics.time.monotonic', return_value=100):
             activity.meter.received(120_000)
-        with patch('webapp.datasets.metrics.time.monotonic', return_value=101):
+        with patch('webapp.tasks.datasets.metrics.time.monotonic', return_value=101):
             producer.publish_dataset_activity('alpha', {first[2]: activity.snapshot()})
 
         control('pause', 'alpha')
@@ -965,7 +988,7 @@ class DatasetFleetTests(unittest.TestCase):
                     storage=dict(storage_mode='test')), headers=headers)
                 self.assertEqual(created.status_code, 201, created.json)
                 identity = created.json['id']
-                started = self.client.post(f'{endpoint}/{identity}/control', json={'action': 'start'}, headers=headers)
+                started = start_dataset(self, identity, headers)
                 self.assertEqual(started.status_code, 200, started.json)
                 identities.append(identity)
 
@@ -984,7 +1007,7 @@ class DatasetFleetTests(unittest.TestCase):
         failed = claim(self.a, first)
         settle(self.a, *failed, error)
         other_failure = claim(self.a, first)
-        paused = self.client.post(control, json={'action': 'pause'}, headers=alpha)
+        paused = workbench_action(self, first, 'pause', alpha)
         self.assertEqual(paused.status_code, 200, paused.json)
         settle(self.a, *other_failure, error)
         self.assertEqual(self.client.get(f'/api/jobs/{first}').json['state'], 'failed')
@@ -1014,7 +1037,7 @@ class DatasetFleetTests(unittest.TestCase):
                          [(seq, 0, None, None)])
         self.assertIsNone(claim(self.a, first))
         self.assertIsNone(claim(self.b, first))
-        resumed = self.client.post(control, json={'action': 'start'}, headers=alpha)
+        resumed = workbench_action(self, first, 'start', alpha)
         self.assertEqual(resumed.status_code, 200, resumed.json)
         claimed = claim(self.a, first)
         self.assertEqual((claimed[1]['seq'], claimed[1]['attempts']), (seq, 1))
@@ -1028,8 +1051,8 @@ class DatasetFleetTests(unittest.TestCase):
         self.assertEqual(self.client.get(f'/api/jobs/{first}').json['completed'], 2)
 
     def test_nemo_local_manifests_report_files_from_each_instance(self):
-        from webapp.datasets import nemo
-        from webapp.datasets.transfer import local_manifest_job
+        from webapp.tasks.datasets.sources import nemo_http as nemo
+        from webapp.tasks.datasets.transfer import local_manifest_job
 
         endpoint = '/api/jobs/datasets'
         runtime = {'disk_min_free_gb': 0, 'disk_resume_free_gb': 0, 'min_free_gb': 0}
@@ -1039,8 +1062,7 @@ class DatasetFleetTests(unittest.TestCase):
             self.assertEqual(created.status_code, 201, created.json)
             identity = created.json['id']
             for instance in ('alpha', 'beta'):
-                started = self.client.post(f'{endpoint}/{identity}/control', json={'action': 'start'},
-                    headers={**self.headers, 'X-Instance-ID': instance})
+                started = start_dataset(self, identity, {**self.headers, 'X-Instance-ID': instance})
                 self.assertEqual(started.status_code, 200, started.json)
             scan, _, owner = claim(self.a, identity)
             items = [nemo._item(scan, {'size': 4}, nemo.DIRECTORY + 'collection/' + instance + '.txt')
@@ -1062,7 +1084,7 @@ class DatasetFleetTests(unittest.TestCase):
                                                                          'inflight')), expected)
             response = Mock(status_code=200)
             response.raw.stream.return_value = [b'data']
-            with patch('webapp.datasets.nemo.requests.get', side_effect=lambda *args, **kwargs: nullcontext(response)):
+            with patch('webapp.tasks.datasets.sources.nemo_http.requests.get', side_effect=lambda *args, **kwargs: nullcontext(response)):
                 for instance, store in [('alpha', self.a), ('beta', self.b)]:
                     run_one(store, lambda: (runtime, self.root / instance), work_by_instance[instance])
             for instance, store, state in [('alpha', self.a, 'finalizing'), ('beta', self.b, 'complete')]:
@@ -1075,9 +1097,9 @@ class DatasetFleetTests(unittest.TestCase):
                 self.assertEqual(self.client.get(f'/api/jobs/{identity}').json['state'], state)
 
     def test_delete_waits_for_all_instances_and_preserves_delivery_receipts(self):
-        from webapp.datasets.metrics import session_key
+        from webapp.tasks.datasets.metrics import session_key
         from webapp.disk_budget import DiskBudget
-        from webapp.instance_tasks import selection
+        from webapp.tasks.instance_selection import selection
 
         name = 'Dataset delete'
         storage = dict(storage_mode='local', path='results', dir='customer')
@@ -1090,9 +1112,15 @@ class DatasetFleetTests(unittest.TestCase):
         endpoint = f'/api/jobs/datasets/{identity}/control'
 
         def control(action, instance='alpha'):
+            headers = {**self.headers, 'X-Instance-ID': instance}
+            if action != 'delete':
+                return workbench_action(self, identity, action, headers)
             return self.client.post(endpoint, json={'action': action, 'confirmation': name},
-                                    headers={**self.headers, 'X-Instance-ID': instance})
+                                    headers=headers)
 
+        for instance in ('alpha', 'beta'):
+            chosen = choose_task(self, identity, {**self.headers, 'X-Instance-ID': instance})
+            self.assertEqual(chosen.status_code, 200, chosen.json)
         self.assertEqual(control('start').status_code, 200)
         self.assertEqual(control('delete').status_code, 409)
         scan, _, owner = claim(self.a, identity)
@@ -1143,7 +1171,7 @@ class DatasetFleetTests(unittest.TestCase):
             (workspace / 'payload').write_bytes(b'unfinished')
             lease.preserve = True
         with patch.dict(os.environ, environment):
-            with patch('webapp.datasets.cleanup.clear_local_partials', side_effect=OSError):
+            with patch('webapp.tasks.datasets.cleanup.clear_local_partials', side_effect=OSError):
                 clean_next(self.a, lambda: (runtime, self.root / 'alpha'), lambda: (identity,))
             self.assertTrue(workspace.exists())
             clean_next(self.a, lambda: (runtime, self.root / 'alpha'))
@@ -1166,8 +1194,8 @@ class DatasetFleetTests(unittest.TestCase):
             self.assertGreater(new_object.inserted_primary_key[0], expired[1]['seq'])
 
     def test_saved_selection_is_shared_by_both_views_and_scoped_to_the_instance(self):
-        from webapp.instance_tasks import selection
-        from webapp.jobs import Jobs
+        from webapp.tasks.instance_selection import selection
+        from webapp.tasks.video.jobs import Jobs
 
         video = Jobs(self.manager).create(dict(customer='Fixture', name='Video', urls='npNnbj46_ik'), {}, self.root)['id']
         with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
@@ -1192,12 +1220,12 @@ class DatasetFleetTests(unittest.TestCase):
             self.assertTrue(cards[instance]['paused'])
             summary = self.client.get('/api/jobs/workbench?summary=1', headers={'X-Instance-ID': instance}).json
             self.assertEqual(summary['selected_job_id'], job)
-        endpoint = f'/api/jobs/datasets/{dataset}/control'
         headers = {**self.headers, 'X-Instance-ID': 'alpha'}
-        self.assertEqual(self.client.post(endpoint, json={'action': 'start'}, headers=headers).status_code, 200)
+        self.assertEqual(workbench_action(self, dataset, 'start', headers).status_code, 200)
         scan, _, owner = claim(self.a, dataset)
         self.assertEqual(choose('alpha', video, dataset).status_code, 409)
-        self.assertEqual(self.client.post(endpoint, json={'action': 'pause'}, headers=headers).status_code, 200)
+        self.assertEqual(workbench_action(self, video, 'pause', headers).status_code, 409)
+        self.assertEqual(workbench_action(self, dataset, 'pause', headers).status_code, 200)
         self.assertEqual(choose('alpha', video, dataset).status_code, 409)
         save_page(self.a, scan, owner, [object_row(dataset, 1)], None)
         self.assertEqual(choose('alpha', video, dataset).status_code, 200)
@@ -1212,10 +1240,8 @@ class DatasetFleetTests(unittest.TestCase):
                 customer='Fixture', name='Dataset stop', storage={'storage_mode': 'test'}), headers=self.headers)
         self.assertEqual(created.status_code, 201, created.json)
         job = created.json['id']
-        endpoint = f'/api/jobs/datasets/{job}/control'
         for instance in ('alpha', 'beta'):
-            started = self.client.post(endpoint, json={'action': 'start'},
-                                       headers={**self.headers, 'X-Instance-ID': instance})
+            started = start_dataset(self, job, {**self.headers, 'X-Instance-ID': instance})
             self.assertEqual(started.status_code, 200, started.json)
         scan, _, owner = claim(self.a, job)
         save_page(self.a, scan, owner, [object_row(job, n) for n in range(1, 4)], None)
@@ -1244,8 +1270,8 @@ class DatasetFleetTests(unittest.TestCase):
             self.assertEqual(capacity.json, dict(configured_limit=64, effective_limit=1, inflight=1,
                                                  memory_limited=True))
 
-        paused = self.client.post(endpoint, json={'action': 'pause'},
-                                  headers={**self.headers, 'X-Instance-ID': 'alpha'})
+        headers = {**self.headers, 'X-Instance-ID': 'alpha'}
+        paused = workbench_action(self, job, 'pause', headers)
         self.assertEqual(paused.status_code, 200, paused.json)
         alpha_card = cards()['alpha']
         self.assertEqual((alpha_card['paused'], alpha_card['stop_requested'], alpha_card['transferring']), (True, False, 1))
@@ -1254,11 +1280,11 @@ class DatasetFleetTests(unittest.TestCase):
         beta_next = claim(self.b, job)
         self.assertIsNotNone(beta_next)
 
-        stopped = self.client.put('/api/instances/alpha', json={'action': 'stop'}, headers=self.headers)
+        stopped = workbench_action(self, job, 'stop', headers)
         self.assertEqual(stopped.status_code, 200, stopped.json)
         self.assertTrue(cards()['alpha']['cleaning_temporary'])
         self.assertIsNone(claim(self.a, job))
-        early = self.client.put('/api/instances/alpha', json={'action': 'resume'}, headers=self.headers)
+        early = workbench_action(self, job, 'start', headers)
         self.assertEqual(early.status_code, 409, early.json)
         cancellation = Event()
         cancellation.set()
@@ -1277,7 +1303,7 @@ class DatasetFleetTests(unittest.TestCase):
         self.assertIsNotNone(claim(self.a, job))
 
     def test_header_reports_each_instance_session_and_discards_previous_session_after_resume(self):
-        from webapp.datasets.metrics import read_session
+        from webapp.tasks.datasets.metrics import read_session
         from webapp.fleet import database_time
         from webapp.progress_cache import ProgressCache
         from tests.test_progress_cache import MemoryRedis
@@ -1289,10 +1315,13 @@ class DatasetFleetTests(unittest.TestCase):
                 customer='Fixture', name='Dataset rates', storage={'storage_mode': 'test'}), headers=self.headers)
         self.assertEqual(response.status_code, 201, response.json)
         job = response.json['id']
-        endpoint = f'/api/jobs/datasets/{job}/control'
+
+        for instance in ('alpha', 'beta'):
+            chosen = choose_task(self, job, {**self.headers, 'X-Instance-ID': instance})
+            self.assertEqual(chosen.status_code, 200, chosen.json)
 
         def control(action, instance):
-            result = self.client.post(endpoint, json={'action': action}, headers={**self.headers, 'X-Instance-ID': instance})
+            result = workbench_action(self, job, action, {**self.headers, 'X-Instance-ID': instance})
             self.assertEqual(result.status_code, 200, result.json)
 
         def readings(instance, *, preview=False):
@@ -1334,7 +1363,7 @@ class DatasetFleetTests(unittest.TestCase):
     def test_concurrent_video_and_dataset_starts_share_instance_admission(self):
         from threading import Barrier
         from werkzeug.exceptions import Conflict
-        from webapp.jobs import Jobs
+        from webapp.tasks.video.jobs import Jobs
         from webapp.workbench import Workbench
 
         video = Jobs(self.manager).create(dict(customer='Fixture', name='Video', urls='npNnbj46_ik'),
@@ -1347,6 +1376,9 @@ class DatasetFleetTests(unittest.TestCase):
         dataset = response.json['id']
         self.assertEqual([r['task_type'] for r in self.client.get('/api/jobs/catalog').json['items']],
                          ['huggingface', 'youtube'])
+        headers = {**self.headers, 'X-Instance-ID': 'alpha'}
+        chosen = choose_task(self, dataset, headers)
+        self.assertEqual(chosen.status_code, 200, chosen.json)
         gate = Barrier(2, timeout=10)
 
         def start_video():
@@ -1359,8 +1391,7 @@ class DatasetFleetTests(unittest.TestCase):
 
         def start_dataset():
             gate.wait()
-            return self.client.post(f'/api/jobs/datasets/{dataset}/control',
-                                    json={'action': 'start'}, headers={**self.headers, 'X-Instance-ID': 'alpha'}).status_code
+            return workbench_action(self, dataset, 'start', headers).status_code
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             a, b = pool.submit(start_video), pool.submit(start_dataset)
@@ -1374,8 +1405,7 @@ class DatasetFleetTests(unittest.TestCase):
         self.assertEqual(r.status_code, 201, r.json)
         identity = r.json['id']
         for instance in ('alpha', 'beta'):
-            response = self.client.post(f'/api/jobs/datasets/{identity}/control',
-                json={'action': 'start'}, headers={**self.headers, 'X-Instance-ID': instance})
+            response = start_dataset(self, identity, {**self.headers, 'X-Instance-ID': instance})
             self.assertEqual(response.status_code, 200, response.json)
         scan = claim(self.a, identity)
         save_page(self.a, scan[0], scan[2], [object_row(identity, 1)], 'next-page')

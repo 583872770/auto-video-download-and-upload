@@ -11,7 +11,7 @@ def execute_task(action, payload, report_progress=None, rotation_completed=None,
     if store and payload.get('_processing'):
         from sqlalchemy import select
         from webapp.database import delivery_work
-        from webapp.delivery.processing import run
+        from webapp.tasks.video.delivery.processing import run
         from webapp.downloads import DownloadLeaseLost
         # 复查磁盘后读取最新处理计划。上次可能已经登记了产物，并回收了对应的源文件。
         with store.connect() as db:
@@ -24,7 +24,7 @@ def execute_task(action, payload, report_progress=None, rotation_completed=None,
     if action != 'download':
         return _execute(action, payload, report_progress, rotation_completed, store, worker_slot)
     payload = {**payload, '_task_id': task_id}
-    from Utils.download_storage import DownloadWorkspace
+    from webapp.tasks.storage.workspace import DownloadWorkspace
     from Utils.config import video_directory
     from webapp.disk_budget import DiskBudget, DiskCoordinationBusy, DiskPressure, DISK_FIELDS
     config = dict(payload['config'])

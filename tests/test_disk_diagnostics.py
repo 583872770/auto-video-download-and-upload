@@ -13,7 +13,7 @@ from tests import test_scale
 from webapp.database import notifications, tasks
 from webapp.disk_budget import DiskBudget, DiskPressure, GIB, MIB, resource_blocked
 from webapp.disk_diagnostics import evaluate_alert, host_usage, explain, summary
-from webapp.jobs import Jobs
+from webapp.tasks.video.jobs import Jobs
 
 
 class DiskSamplesTests(unittest.TestCase):

@@ -9,7 +9,7 @@ from werkzeug.exceptions import Conflict
 from tests import test_jobs, test_scale, test_fleet
 from tests.test_mysql import StandaloneMySQLFixture
 from webapp.database import download_lists
-from webapp.jobs import Jobs
+from webapp.tasks.video.jobs import Jobs
 
 
 class RedesignContract:

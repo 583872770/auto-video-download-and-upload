@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue';
-import { useSettings } from '../../stores/settings';
+import { useSettings } from './store';
 import { constraints, type ConsoleConfig } from '../../generated/config';
 import type { Field } from './fields';
 const props = defineProps<{ field: Field; disabled?: boolean }>();

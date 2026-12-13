@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import oss2
 
-from Utils.oss_storage import OSSStorage, OSSUploadError, archive_key, validate_oss
+from webapp.tasks.storage.oss import OSSStorage, OSSUploadError, archive_key, validate_oss
 from tests import test_scale
 
 
@@ -49,7 +49,7 @@ class OSSStorageTests(unittest.TestCase):
 
     def test_size_mismatch_retries_and_never_deletes_source(self):
         with tempfile.TemporaryDirectory() as directory, patch('oss2.Bucket') as factory, \
-             patch('oss2.resumable_upload') as upload, patch('Utils.oss_storage.time.sleep'):
+             patch('oss2.resumable_upload') as upload, patch('webapp.tasks.storage.oss.time.sleep'):
             path = Path(directory) / 'clip.mp4'
             path.write_bytes(b'fixture')
             factory.return_value.head_object.return_value.content_length = 1

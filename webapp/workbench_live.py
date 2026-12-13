@@ -7,7 +7,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import OperationalError
 
 from webapp.database import counters, delivery_work, tasks
-from webapp.instance_tasks import video_selection
+from webapp.tasks.instance_selection import video_selection
 from webapp.diagnostics import safe_text
 from webapp.wait_diagnostics import task_wait
 

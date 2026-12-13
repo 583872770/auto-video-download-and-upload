@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from webapp.delivery.files import move_output
+from webapp.tasks.video.delivery.files import move_output
 
 
 class PublicationTests(unittest.TestCase):
@@ -38,7 +38,7 @@ class PublicationTests(unittest.TestCase):
                 destination.write_bytes(b'incomplete')
                 raise OSError(errno.ENOSPC,'disk full')
             with patch.object(Path,'replace',cross_device), \
-                 patch('webapp.delivery.files.shutil.copyfile',side_effect=interrupted):
+                 patch('webapp.tasks.video.delivery.files.shutil.copyfile',side_effect=interrupted):
                 with self.assertRaises(OSError):
                     move_output(source,target)
             self.assertEqual(target.read_bytes(),b'previous')
@@ -47,7 +47,7 @@ class PublicationTests(unittest.TestCase):
 
     def test_permission_failure_does_not_trigger_copy(self):
         with patch.object(Path,'replace',side_effect=PermissionError(errno.EACCES,'denied')), \
-             patch('webapp.delivery.files.shutil.copyfile') as copy:
+             patch('webapp.tasks.video.delivery.files.shutil.copyfile') as copy:
             with self.assertRaises(PermissionError):
                 move_output(Path('source'),Path('target'))
             copy.assert_not_called()

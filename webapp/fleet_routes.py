@@ -20,7 +20,7 @@ def selected_configuration(fleet, config):
     if not selected_id() or selected_id() == fleet.id:
         return config
     local = rpc(fleet, selected_id(), '/api/config')['config']
-    from Utils.oss_storage import OSS_DEFAULTS, OSS_SECRETS
+    from webapp.tasks.storage.oss import OSS_DEFAULTS, OSS_SECRETS
     return {**config, **{k: local[k] for k in LOCAL_FIELDS | POLICY_FIELDS if k in local},
             **{k: local.get(k, default) for k, default in OSS_DEFAULTS.items()},
             **{k + '_configured': local.get(k + '_configured', False) for k in OSS_SECRETS}}
@@ -109,7 +109,7 @@ def register_fleet(app, fleet):
             return jsonify(error='此接口仅供管理端使用。'), 403
         data = request.get_json() or {}
         if data.get('action') == 'resume':
-            from webapp.datasets.control import selected_dataset
+            from webapp.tasks.datasets.control import selected_dataset
             with fleet.store.connect() as db:
                 dataset = selected_dataset(db, identity)
             if not dataset:
@@ -143,7 +143,7 @@ def check_instance(app, fleet, policy):
     from webapp.environment import require_native_environment
     from webapp.youtube_auth import YouTubeAuth
     from Utils.config import video_directory
-    from Utils.download_storage import DownloadWorkspace
+    from webapp.tasks.storage.workspace import DownloadWorkspace
     local = fleet.local_settings()
     config = dict(local['config'])
     validate_settings(config)

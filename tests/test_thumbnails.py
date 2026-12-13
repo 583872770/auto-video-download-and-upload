@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
-from webapp.delivery.thumbnails import candidates, MissingThumbnails
+from webapp.tasks.video.delivery.thumbnails import candidates, MissingThumbnails
 
 
 class ThumbnailPolicyTests(unittest.TestCase):
@@ -24,7 +24,7 @@ class ThumbnailPolicyTests(unittest.TestCase):
             self.assertTrue(MissingThumbnails(tmp, 'task').contains(url))
             self.assertFalse(MissingThumbnails(tmp, 'other').contains(url))
             self.assertNotIn('token', cache.path.read_text())
-            with patch('webapp.delivery.thumbnails.time.time', return_value=10**12):
+            with patch('webapp.tasks.video.delivery.thumbnails.time.time', return_value=10**12):
                 self.assertFalse(cache.contains(url))
             with patch.object(MissingThumbnails, 'LIMIT', 2):
                 for i in range(4):

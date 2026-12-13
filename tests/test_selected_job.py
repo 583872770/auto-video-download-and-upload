@@ -91,7 +91,7 @@ class SelectedJobTests(unittest.TestCase):
         self.assertTrue(self.store.heartbeat(task['id'], self.store.owner))
 
     def test_concurrent_starts_leave_one_shared_job_scope(self):
-        from webapp.jobs import Jobs
+        from webapp.tasks.video.jobs import Jobs
         identities = [self.create(), self.create('List B')]
         def start(identity):
             Jobs(self.store).control(identity, 'start', {}, {
@@ -132,7 +132,7 @@ class SelectedJobTests(unittest.TestCase):
         identity = self.create()
         self.store.set_downloads_paused(True)
         def change_policy(config):
-            response = self.client.put('/api/config', json={'fragment_concurrency': 8}, headers=self.headers)
+            response = self.client.put('/api/config', json={'fragment_concurrency': 4}, headers=self.headers)
             self.assertEqual(response.status_code, 200, response.json)
         with patch('webapp.environment.require_native_environment', side_effect=change_policy):
             response = self.start(identity)

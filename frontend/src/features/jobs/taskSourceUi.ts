@@ -4,8 +4,8 @@ import type { CustomerTask } from './contracts';
 export type TaskSource = CustomerTask['task_type'];
 
 const datasetUi = {
-  detail: defineAsyncComponent(() => import('./DatasetJobDetail.vue')),
-  form: defineAsyncComponent(() => import('./DatasetJobForm.vue')),
+  detail: defineAsyncComponent(() => import('./datasets/DatasetJobDetail.vue')),
+  form: defineAsyncComponent(() => import('./datasets/DatasetJobForm.vue')),
   adminOnly: true,
   afterCreateTab: '',
   createHint: '创建后进入任务详情确认配置，再从下载工作台选择实例并启动。',
@@ -13,8 +13,8 @@ const datasetUi = {
 
 export const taskSourceUi = {
   youtube: {
-    detail: defineAsyncComponent(() => import('./JobDetail.vue')),
-    form: defineAsyncComponent(() => import('./JobForm.vue')),
+    detail: defineAsyncComponent(() => import('./video/JobDetail.vue')),
+    form: defineAsyncComponent(() => import('./video/JobForm.vue')),
     adminOnly: false,
     afterCreateTab: 'videos',
     createHint: '创建后进入任务详情添加视频，再从下载工作台选择实例并启动。',

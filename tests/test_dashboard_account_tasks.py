@@ -139,7 +139,7 @@ class DashboardAccountTaskTests(unittest.TestCase):
 
     def test_file_sleep_reports_its_actual_deadline_and_clears_unrecognized_durations(self):
         from types import SimpleNamespace
-        from webapp.delivery.executor import DeliveryDownloader
+        from webapp.tasks.video.delivery.executor import DeliveryDownloader
         from yt_dlp.downloader.http import HttpFD
         from webapp.wait_diagnostics import task_wait
         progress = SimpleNamespace(state={}, save=lambda **kwargs: None)

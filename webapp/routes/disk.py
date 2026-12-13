@@ -12,14 +12,14 @@ def local_context():
 
 @bp.get('/failed-tests')
 def failed_tests():
-    from webapp.delivery.retention import list_failed
+    from webapp.tasks.video.delivery.retention import list_failed
     store, config = local_context()
     return jsonify(list_failed(store, config, request.args.get('cursor')))
 
 
 @bp.post('/failed-tests/resolve')
 def resolve_failed_test():
-    from webapp.delivery.retention import resolve
+    from webapp.tasks.video.delivery.retention import resolve
     data = request.get_json() or {}
     if data.get('confirmed') is not True:
         raise ValueError('请先确认对该测试任务的处理方式。')

@@ -38,7 +38,7 @@ if __name__ == '__main__':
         # Routes
         'webapp.clash_routes',
         'webapp.fleet_routes',
-        'webapp.job_file_export',
+        'webapp.routes.video_exports',
 
         # Auth
         'webapp.console_auth',
@@ -57,7 +57,7 @@ if __name__ == '__main__':
     ]
 
     for package_name in ('webapp.routes', 'webapp.services', 'webapp.repositories',
-                         'webapp.worker', 'webapp.adapters', 'webapp.config', 'webapp.runtime'):
+                         'webapp.worker', 'webapp.adapters', 'webapp.config', 'webapp.runtime', 'webapp.tasks'):
         package = importlib.import_module(package_name)
         modules.extend(item.name for item in pkgutil.walk_packages(package.__path__, package_name + '.'))
     modules = list(dict.fromkeys(modules))

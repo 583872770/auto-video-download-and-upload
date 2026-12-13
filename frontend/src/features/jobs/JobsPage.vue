@@ -3,7 +3,7 @@ import { computed, ref } from 'vue';
 import { RouterLink, useRoute, useRouter } from 'vue-router';
 import ScopePanel from '../../components/ScopePanel.vue';
 import AppIcon from '../../components/AppIcon.vue';
-import GlobalVideos from './GlobalVideos.vue';
+import GlobalVideos from './video/GlobalVideos.vue';
 import UnifiedTaskList from './UnifiedTaskList.vue';
 import WorkspaceDialog from '../../components/WorkspaceDialog.vue';
 import SystemNotice from '../../components/SystemNotice.vue';
@@ -14,7 +14,7 @@ import { usePolling } from '../../composables/polling';
 import { useResource } from '../../composables/resource';
 import { formatGB, taskSources, type JobSummary } from './contracts';
 import { taskSourceUi, type TaskSource } from './taskSourceUi';
-import { useJobList } from '../../stores/jobList';
+import { useJobList } from './store';
 
 const router = useRouter();
 const route = useRoute();

@@ -6,7 +6,7 @@ import uuid
 from sqlalchemy import and_, func, or_, select
 
 from webapp.database import counters, download_lists, imports, rotations, settings, tasks, workers, job_profiles, job_imports
-from webapp.instance_tasks import video_selection
+from webapp.tasks.instance_selection import video_selection
 
 
 class QueueControl:
@@ -88,7 +88,7 @@ class QueueControl:
                 db.execute(select(settings.c.key).where(settings.c.key == 'fleet_budget').with_for_update()).first()
             db.execute(settings.update().where(settings.c.key == 'downloads_paused').values(value='true' if paused else 'false'))
             if not paused and not self.fleet:
-                from webapp.source_admission import require_dataset_idle
+                from webapp.tasks.admission import require_dataset_idle
                 require_dataset_idle(db, self, ['local'])
                 from webapp.download_policy import execution_decision
                 execution_decision(self, db, 'local')
@@ -193,7 +193,7 @@ class QueueControl:
             with self.connect() as connection:
                 return self.effective_download_payload(task_id, payload, connection)
         if self.fleet:
-            from webapp.jobs import apply_job_scope
+            from webapp.tasks.video.jobs import apply_job_scope
             return apply_job_scope(self, db, task_id, self.fleet.execution(payload, db))
         current = db.execute(select(settings.c.value).where(settings.c.key == 'download_settings')).scalar_one_or_none()
         if current:
@@ -202,7 +202,7 @@ class QueueControl:
             result.pop('clash', None)
             if value['config'].get('proxy_mode') == 'clash':
                 result['clash'] = {'directory': value['clash_directory']}
-            from webapp.jobs import apply_job_scope
+            from webapp.tasks.video.jobs import apply_job_scope
             return apply_job_scope(self, db, task_id, result)
         return payload
 

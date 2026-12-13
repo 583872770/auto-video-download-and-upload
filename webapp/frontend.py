@@ -30,8 +30,8 @@ def assets(static_folder):
 def render_workspace(app):
     """Share the authenticated Vue shell without exposing runtime configuration."""
     from flask import g, render_template, session
-    from webapp.datasets.sources import source_capabilities
-    from webapp.task_storage import default_root
+    from webapp.tasks.datasets.sources import source_capabilities
+    from webapp.tasks.storage.configuration import default_root
     bundle = assets(app.static_folder)
     return render_template('frontend.html', assets=bundle, bootstrap={
         'csrf': session['csrf'], 'fleetEnabled': app.extensions.get('fleet') is not None,

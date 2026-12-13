@@ -5,7 +5,7 @@ import { useLeaveGuard } from '../../composables/leaveGuard';
 import ScopePanel from '../../components/ScopePanel.vue';
 import WorkspaceDialog from '../../components/WorkspaceDialog.vue';
 import { jobEndpoint, type CustomerTask } from './contracts';
-import { datasetEndpoint } from './datasets';
+import { datasetEndpoint } from './datasets/model';
 const props = defineProps<{
   job: Pick<CustomerTask, 'id' | 'name' | 'customer'> & { task_type?: CustomerTask['task_type'] };
   action: 'clear' | 'delete';

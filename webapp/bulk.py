@@ -72,7 +72,7 @@ def run_import(store, payload, report):
             with connection.begin():
                 db = connection
                 if payload.get('_job_id'):
-                    from webapp.jobs import check_import
+                    from webapp.tasks.video.jobs import check_import
                     check_import(store, db, payload['_job_id'], payload['_job_revision'])
                 current = db.execute(store._locked(select(imports).where(imports.c.id == identity))).mappings().one()
                 if current['finished'] < 0:
@@ -115,7 +115,7 @@ def run_import(store, payload, report):
             try:
                 value = row[column_index].strip()
                 if payload.get('_job_id'):
-                    from webapp.jobs import video_urls
+                    from webapp.tasks.video.jobs import video_urls
                     url = video_urls([value])[0]
                 else:
                     url = urls_from([value])[0]

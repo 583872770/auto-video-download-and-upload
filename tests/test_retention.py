@@ -25,7 +25,7 @@ class FailedTestResolutionTests(unittest.TestCase):
         self.storage={'storage_mode':'test'}
         job=self.create(outputs)
         task=self.store.claim(self.store.owner)
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()):
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()):
             result=execute('download',task['payload'],store=self.store,task_id=task['id'])
         self.store.finish(task['id'],result=result,worker_id=self.store.owner)
         local=self.store.claim(self.store.owner,processing=True)
@@ -65,10 +65,10 @@ class FailedTestResolutionTests(unittest.TestCase):
         local=self.store.claim(self.store.owner,processing=True)
         self.assertEqual(local['attempts'],1)
         self.assertEqual(local['id'],task['id'])
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',side_effect=AssertionError('source request')):
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info',side_effect=AssertionError('source request')):
             result=execute('download',local['payload'],store=self.store,task_id=task['id'],worker_slot=-2)
         self.assertTrue(self.store.finish(task['id'],result=result,worker_id=self.store.owner))
-        from webapp.delivery.processing import cleanup_completed
+        from webapp.tasks.video.delivery.processing import cleanup_completed
         self.assertTrue(cleanup_completed(self.store,result['_processing_workspace']))
         self.assertEqual(self.store.get(task['id'])['status'],'succeeded')
 
@@ -82,7 +82,7 @@ class FailedTestResolutionTests(unittest.TestCase):
         self.assertIsNone(self.store.claim(self.store.owner,processing=True))
         network=self.store.claim(self.store.owner)
         self.assertEqual(network['id'],task['id'])
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()):
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()):
             result=execute('download',network['payload'],store=self.store,task_id=task['id'])
         self.store.finish(task['id'],result=result,worker_id=self.store.owner)
         self.assertEqual(self.client.get('/api/jobs/'+job).json['test_file_count'],before)
@@ -125,7 +125,7 @@ class FailedTestResolutionTests(unittest.TestCase):
 
     def test_deletion_failure_is_retried_by_sweeper_after_plan_retires(self):
         _,_,work,item=self.make_failed()
-        with patch('webapp.delivery.retention.shutil.rmtree',side_effect=PermissionError('busy')):
+        with patch('webapp.tasks.video.delivery.retention.shutil.rmtree',side_effect=PermissionError('busy')):
             response=self.resolve(item,'discard')
         self.assertEqual(response.status_code,200,response.json)
         self.assertFalse(response.json['files_removed'])
@@ -168,8 +168,8 @@ class FailedTestResolutionTests(unittest.TestCase):
         self.assertEqual(self.resolve(fresh,'redownload').status_code,200)
 
     def test_truncated_mp4_is_rejected_even_with_parseable_header(self):
-        from webapp.delivery.verify import inspect, InvalidSourceMedia
+        from webapp.tasks.video.delivery.verify import inspect, InvalidSourceMedia
         from types import SimpleNamespace
-        with patch('webapp.delivery.verify.subprocess.run',return_value=SimpleNamespace(
+        with patch('webapp.tasks.video.delivery.verify.subprocess.run',return_value=SimpleNamespace(
                 returncode=0,stderr='stream 0, offset 0xb4c4: partial file',stdout='{"streams":[]}')):
             with self.assertRaises(InvalidSourceMedia):inspect(self.media/'video.mp4')

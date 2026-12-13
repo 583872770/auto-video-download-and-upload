@@ -1,4 +1,4 @@
-import type { StorageMode } from './features/jobs/storageChoices';
+import type { StorageMode } from './features/jobs/storage/modes';
 import type { ConfigKey } from './generated/config';
 
 export interface DatasetSourceCapabilities {

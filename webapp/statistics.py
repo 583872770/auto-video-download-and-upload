@@ -9,7 +9,7 @@ import uuid
 from sqlalchemy import func, literal, or_, select
 
 from webapp.database import deliveries, download_sessions as sessions, session_tasks, settings, tasks, test_files, test_totals
-from webapp.task_sources import SOURCES
+from webapp.tasks.catalog import SOURCES
 
 
 OUTCOMES = ('running', 'succeeded', 'failed', 'skipped', 'test_succeeded')
@@ -354,7 +354,7 @@ class DownloadStatistics:
                 from webapp.downloads import DownloadLeaseLost
                 raise DownloadLeaseLost('任务租约已失效，无法登记下载文件。')
             if artifact:
-                from webapp.delivery.artifacts import fenced_run
+                from webapp.tasks.video.delivery.artifacts import fenced_run
                 fenced_run(self.store, db, task_id)
             if self.store.fleet and (not task['lease_until'] or task['lease_until'] <= self.store.fleet.clock(db)
                     or self.store.fleet.row(db)['boot_id'] != self.store.fleet.boot_id):
@@ -367,7 +367,7 @@ class DownloadStatistics:
             self._active(db, task.get('instance_id'))
             if db.execute(select(ledger.c.id).where(ledger.c.id == identity)).first():
                 if artifact:
-                    from webapp.delivery.artifacts import receipt
+                    from webapp.tasks.video.delivery.artifacts import receipt
                     receipt(self.store, db, task, artifact, path, size, fresh=False)
                 return False
             completed_at = stamp()
@@ -383,7 +383,7 @@ class DownloadStatistics:
                 db.execute(sessions.update().where(sessions.c.id == session_id).values(
                     file_count=sessions.c.file_count + 1, file_bytes=sessions.c.file_bytes + size))
             if artifact:
-                from webapp.delivery.artifacts import receipt
+                from webapp.tasks.video.delivery.artifacts import receipt
                 receipt(self.store, db, task, artifact, path, size, fresh=True)
             self.store.lists.record_file(db, task, size, test_mode)
             if self.store.fleet:

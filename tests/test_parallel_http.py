@@ -370,7 +370,7 @@ class ParallelHttpTests(unittest.TestCase):
 
     def test_repeated_unreachable_connection_is_terminal_in_task_downloader(self):
         from yt_dlp.networking.exceptions import TransportError
-        from webapp.delivery.executor import DeliveryDownloader
+        from webapp.tasks.video.delivery.executor import DeliveryDownloader
         from webapp.downloads import DownloadFailure, DownloadProgress, RangeRecoveryExhausted
         from webapp.download_policy import failure_evidence
 

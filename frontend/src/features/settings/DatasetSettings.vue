@@ -5,8 +5,8 @@ import { usePolling } from '../../composables/polling';
 import { constraints } from '../../generated/config';
 import { bootstrap } from '../../bootstrap';
 import { useInstances } from '../../stores/instances';
-import { useSettings } from '../../stores/settings';
-import type { DatasetSource } from '../jobs/datasets';
+import { useSettings } from './store';
+import type { DatasetSource } from '../jobs/datasets/model';
 
 interface DatasetCapacity {
   configured_limit: number;

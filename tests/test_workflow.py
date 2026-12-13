@@ -82,7 +82,7 @@ class WorkflowTests(unittest.TestCase):
         identity = JobTests.create(self, name='List One', customer='=Client A',
             urls='npNnbj46_ik\n2Gu7q-KUXCk\nWMu6ANTg8mk')
         from Utils.config import load_config
-        from webapp.jobs import Jobs
+        from webapp.tasks.video.jobs import Jobs
         self.control(identity, 'start')
         queued = {'batch_id': identity}
         first = self.store.claim(self.store.owner)
@@ -125,7 +125,7 @@ class WorkflowTests(unittest.TestCase):
         with self.store.connect() as db:
             db.execute(download_lists.update().where(download_lists.c.id == identity).values(file_bytes=2**53+1))
         other = self.enqueue('2Gu7q-KUXCk')['batch_id']
-        from webapp.jobs import Jobs
+        from webapp.tasks.video.jobs import Jobs
         jobs = Jobs(self.store)
         rows = jobs.page(limit=1)
         self.assertEqual(rows['items'][0]['id'], other)

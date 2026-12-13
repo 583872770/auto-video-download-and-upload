@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 YOUTUBE_PREFIX = 'https://www.youtube.com/watch?v='
 import yaml
-from Utils.oss_storage import validate_oss
+from webapp.tasks.storage.oss import validate_oss
 from webapp.config.schema import DEFAULTS, INTEGER_FIELDS, TEXT_FIELDS
 
 
@@ -53,7 +53,7 @@ def validate_settings(config):
         raise ValueError('yt-dlp 请求等待预设必须为开关值。')
     if type(config.get('download_auto_reduce', DEFAULTS['download_auto_reduce'])) is not bool:
         raise ValueError('自动降低下载进程上限必须为开关值。')
-    from Utils.download_storage import storage_mode
+    from webapp.tasks.storage.workspace import storage_mode
     storage_mode(config)
     if config.get('storage_mode') == 'oss':
         validate_oss(config)

@@ -44,7 +44,7 @@ class ExecutionControlService:
                     selected_job=self.selected_job())
 
     def selected_job(self):
-        from webapp.jobs import Jobs
+        from webapp.tasks.video.jobs import Jobs
         identity = self.store.selected_download_job()
         job = Jobs(self.store).detail(identity) if identity else None
         return job if job and not job['deleted'] else None

@@ -11,7 +11,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from Utils.download_storage import DownloadWorkspace
+from webapp.tasks.storage.workspace import DownloadWorkspace
 from tests import test_scale
 
 

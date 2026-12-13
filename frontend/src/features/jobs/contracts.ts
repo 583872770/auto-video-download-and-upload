@@ -1,5 +1,5 @@
-import type { JobDelivery, SourceDelivery } from '../delivery/model';
-import type { DatasetJob } from './datasets';
+import type { JobDelivery, SourceDelivery } from './video/delivery/model';
+import type { DatasetJob } from './datasets/model';
 export type CustomerTask = (Job & { task_type: 'youtube' }) | DatasetJob;
 export const taskSources = {
   youtube: 'YouTube',

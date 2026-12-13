@@ -9,7 +9,7 @@ import yt_dlp
 
 from webapp.subtitle_tracks import (SubtitleSession, automatic_tracks, select_tracks,
                                    translated, provider_options, original_tracks, caption_plan, empty_caption)
-from webapp.delivery.contracts import normalize
+from webapp.tasks.video.delivery.contracts import normalize
 
 
 ORIGINAL = {'url': 'https://www.youtube.com/api/timedtext?lang=en', 'ext': 'vtt'}

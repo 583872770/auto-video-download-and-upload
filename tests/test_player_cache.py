@@ -92,7 +92,7 @@ class PlayerCacheTests(unittest.TestCase):
             return self.cache.write(url,source,prepared,compat)
 
     def test_finished_downloader_releases_player_code_callbacks_and_session(self):
-        from webapp.delivery.executor import DeliveryDownloader
+        from webapp.tasks.video.delivery.executor import DeliveryDownloader
         session = SimpleNamespace()
         options = build_ydl_options({'_disk_state':str(self.state)}, self.state)
         hook = lambda value: session

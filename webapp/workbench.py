@@ -11,9 +11,9 @@ from werkzeug.exceptions import Conflict
 from webapp.database import download_instance_tasks as assignments
 from webapp.database import dataset_jobs, delivery_work, download_resources, instances, settings, tasks
 from webapp.fleet import DOWNLOAD_ROLES, ONLINE_SECONDS, database_time
-from webapp.jobs import Jobs
-from webapp.instance_tasks import assign, selection, video_selection
-from webapp.source_admission import (DATASET_ACTIVE_STATES, dataset_in_flight, lock_selection,
+from webapp.tasks.video.jobs import Jobs
+from webapp.tasks.instance_selection import assign, selection, video_selection
+from webapp.tasks.admission import (DATASET_ACTIVE_STATES, dataset_in_flight, lock_selection,
                                      require_dataset_idle, require_video_idle, video_postprocessing)
 
 
@@ -198,7 +198,7 @@ class Workbench:
         return None, self.visible_job(preview or selected, compact=compact or summary_only)
 
     def choose(self, instance, job_id, expected_job):
-        from webapp.datasets.transfer import transaction
+        from webapp.tasks.datasets.transfer import transaction
         if job_id is not None and (not isinstance(job_id, str) or not 0 < len(job_id) <= 32):
             raise ValueError('请选择一个有效的下载任务。')
         with transaction(self.store) as db:
@@ -229,6 +229,28 @@ class Workbench:
                 db.execute(instances.update().where(instances.c.id == instance).values(paused=1, stop_requested=0, error=''))
             else:
                 db.execute(settings.update().where(settings.c.key == 'downloads_paused').values(value='true'))
+
+    def control_dataset(self, instance, action, job_id):
+        from webapp.tasks.datasets.control import control
+        from webapp.tasks.datasets.transfer import transaction
+
+        with transaction(self.store) as db:
+            # 在来源切换锁内再确认任务，防止旧页面的操作作用到刚切换的实例任务。
+            lock_selection(db, self.store)
+            current = selection(db, instance)
+            if current and current['task_type'] != 'youtube':
+                if current['job_id'] != job_id:
+                    raise Conflict('实例任务已变更，请刷新后重新操作。')
+                job = db.execute(select(dataset_jobs).where(dataset_jobs.c.id == job_id)
+                                 .with_for_update()).mappings().first()
+                if not job or job['state'] == 'deleted':
+                    raise Conflict('所选任务已删除，请重新选择任务。')
+                control(db, self.store, job, instance, action)
+                return True
+            if isinstance(job_id, str) and db.execute(select(dataset_jobs.c.id).where(
+                    dataset_jobs.c.id == job_id)).scalar():
+                raise Conflict('请先为当前实例选择此任务。')
+            return False
 
     def control(self, identity, action, job_id=None, expected=None):
         if action not in ('start', 'pause', 'stop'):
@@ -309,6 +331,8 @@ def register_workbench(app, store, configuration, preflight):
                 if not isinstance(data, dict):
                     raise ValueError('请提交 JSON 对象。')
                 action = data.get('action')
+                if workbench.control_dataset('local', action, data.get('job_id')):
+                    return jsonify(ok=True)
                 if action == 'start':
                     preflight(config, base)
                     from webapp.fleet import POLICY_FIELDS
@@ -356,6 +380,8 @@ def register_workbench(app, store, configuration, preflight):
             data = request.get_json(silent=True)
             if not isinstance(data, dict):
                 raise ValueError('请提交 JSON 对象。')
+            if workbench.control_dataset(identity, data.get('action'), data.get('job_id')):
+                return jsonify(ok=True)
             expected = None
             if data.get('action') == 'start':
                 with store.connect() as db:
@@ -381,7 +407,7 @@ def register_workbench(app, store, configuration, preflight):
 def attach_dataset(store, value, preview, instance, *, summary_only=False):
     if value['selection_lock']:
         return
-    from webapp.datasets.catalog import catalog_rows
+    from webapp.tasks.datasets.catalog import catalog_rows
     with store.connect() as db:
         now = database_time(db, store.db.mysql)
         selected = db.execute(select(dataset_jobs.c.id, dataset_jobs.c.state, dataset_jobs.c.paused,
@@ -411,7 +437,7 @@ def attach_dataset(store, value, preview, instance, *, summary_only=False):
         if not summary_only:
             return
         value['job'] = None
-        from webapp.datasets.metrics import session_status
+        from webapp.tasks.datasets.metrics import session_status
         session = session_status(db, dataset, instance, now)
         value['dataset_metrics'] = dict(download_bps=(store.progress_cache.read_dataset_speed(instance)
                                                      if selected_here and (active or draining) else None),

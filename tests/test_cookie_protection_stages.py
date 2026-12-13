@@ -199,7 +199,7 @@ class ProtectionStageIntegrationTests(unittest.TestCase):
         for failure in (RuntimeError('Video has been removed by the uploader'), PipelineBusy('Waiting for local resources')):
             pool.outcome(self.scope, failure)
             self.assertEqual(self.view(pool)['pacing'], before)
-        from Utils.oss_storage import OSSUploadError
+        from webapp.tasks.storage.oss import OSSUploadError
         pool.outcome(self.scope, OSSUploadError('OSS upload failed'))
         self.assertEqual(self.view(pool)['pacing'], before)
         pool.outcome(self.scope, YouTubeAccountLimited('Your account has been rate-limited'), admitted_at=self.now)

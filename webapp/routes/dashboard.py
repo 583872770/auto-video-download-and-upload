@@ -1,7 +1,7 @@
 """Dashboard HTTP endpoints."""
 from flask import jsonify, request
 from webapp.helpers import json_result
-from webapp.task_sources import SOURCES
+from webapp.tasks.catalog import SOURCES
 from webapp.workbench_live import QUEUE, live_snapshot, queue_details
 
 
@@ -30,7 +30,7 @@ def register_dashboard_routes(context, dashboard):
 
     @app.get('/api/workbench/dataset-files')
     def workbench_dataset_files():
-        from webapp.datasets.activity import active_files
+        from webapp.tasks.datasets.activity import active_files
 
         job_id = request.args.get('job_id', '')
         if not job_id or len(job_id) > 32:

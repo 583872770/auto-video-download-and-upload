@@ -4,7 +4,7 @@ import { RouterLink } from 'vue-router';
 import { api } from '../../api';
 import { useInstances } from '../../stores/instances';
 import { useResource } from '../../composables/resource';
-import TaskLog from '../../components/TaskLog.vue';
+import TaskLog from '../logs/TaskLog.vue';
 import TransferProgress from '../../components/TransferProgress.vue';
 import {
   stageLabel,

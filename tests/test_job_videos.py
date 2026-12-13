@@ -8,7 +8,7 @@ from sqlalchemy.dialects.mysql import dialect
 
 from tests import test_scale
 from webapp.database import delivery_runs, job_profiles, tasks
-from webapp.job_videos import candidates, search_value
+from webapp.tasks.video.videos import candidates, search_value
 
 
 class SearchInputTests(unittest.TestCase):
@@ -94,7 +94,7 @@ class JobVideoTests(unittest.TestCase):
                 statements.append(statement)
         event.listen(self.store.db.engine, 'before_cursor_execute', capture)
         try:
-            with patch('webapp.jobs.Jobs.detail', side_effect=AssertionError('must not load job detail')), \
+            with patch('webapp.tasks.video.jobs.Jobs.detail', side_effect=AssertionError('must not load job detail')), \
                     patch.object(self.store.progress_cache, 'read', side_effect=AssertionError('must batch cache reads')), \
                     patch.object(self.store.progress_cache, 'read_many', wraps=self.store.progress_cache.read_many) as batch:
                 first = self.search(job).json
@@ -136,7 +136,7 @@ class JobVideoTests(unittest.TestCase):
                 .values(status='failed', finished_at='2026-11-26T10:00:00+08:00'))
             db.execute(tasks.update().where(tasks.c.batch_id == other)
                 .values(status='succeeded', finished_at='2026-11-26T10:00:00+08:00'))
-        with patch('webapp.job_videos.PAGE_SIZE', 2):
+        with patch('webapp.tasks.video.videos.PAGE_SIZE', 2):
             params = {}
             items = []
             for _ in range(4):

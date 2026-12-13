@@ -15,7 +15,7 @@ import {
 } from '../features/notifications/model';
 import { videoStates, type Job, type Page } from '../features/jobs/contracts';
 import AppIcon from './AppIcon.vue';
-import TaskLog from './TaskLog.vue';
+import TaskLog from '../features/logs/TaskLog.vue';
 import DiskDiagnosis from './DiskDiagnosis.vue';
 import { diskBytes } from '../features/disk/model';
 

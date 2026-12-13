@@ -1,7 +1,7 @@
 """ConfigurationService operations independent of route registration."""
 from flask import g, has_request_context
 from webapp.config.settings import DEFAULTS, validate_settings
-from webapp.datasets.sources import dataset_source
+from webapp.tasks.datasets.sources import dataset_source
 
 
 class ConfigurationService:
@@ -18,7 +18,7 @@ class ConfigurationService:
                 # node's base silently describes a different directory.
                 return dict(rpc(self.context.fleet, selected_id(), '/api/config'))
         config, _ = self.context.settings()
-        from webapp.task_storage import FIELDS
+        from webapp.tasks.storage.configuration import FIELDS
         editable = {key: config.get(key, default) for key, default in DEFAULTS.items() if key not in FIELDS}
         from webapp.db_pool_calculator import connection_budget
         return dict(config=editable, database_budget=connection_budget(config),
@@ -34,8 +34,8 @@ class ConfigurationService:
                 return self.context.dependencies.rpc(fleet, target, f'/api/config/dataset-capacity?source_type={source_type}')
         from sqlalchemy import func, select
         from webapp.database import dataset_jobs as jobs, dataset_objects as objects
-        from webapp.datasets.transfer import clock, file_capacity_limits
-        from webapp.source_admission import DATASET_ACTIVE_STATES
+        from webapp.tasks.datasets.transfer import clock, file_capacity_limits
+        from webapp.tasks.admission import DATASET_ACTIVE_STATES
         from webapp.throughput import resource_limits
         store = self.context.store
         with store.connect() as db:
@@ -55,7 +55,7 @@ class ConfigurationService:
             if selected_id() != self.context.fleet.id:
                 return update_configuration(self.context.fleet, data, target=selected_id(),
                                             rpc=self.context.dependencies.rpc)
-        from webapp.task_storage import FIELDS
+        from webapp.tasks.storage.configuration import FIELDS
         if set(data) & FIELDS:
             raise ValueError('文件保存配置归属客户任务，请在任务中心修改。')
         if any(key not in DEFAULTS for key in data):

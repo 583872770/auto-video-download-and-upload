@@ -10,7 +10,7 @@ import type {
   WorkbenchStatus,
 } from '../features/workbench/contracts';
 import { accountState } from '../features/workbench/accountState';
-import { datasetEndpoint, datasetInstanceStatus } from '../features/jobs/datasets';
+import { datasetInstanceStatus } from '../features/jobs/datasets/model';
 
 export interface HeaderStatus extends WorkbenchStatus {
   account_summary?: { sample_time: number | null; accounts: RuntimeAccount[] } | null;
@@ -71,7 +71,7 @@ export const useHeaderStatus = defineStore('headerStatus', () => {
       fresh.value &&
       !busy.value &&
       (dataset.value
-        ? !dataset.value.stopping &&
+        ? dataset.value.selected_here && !dataset.value.stopping &&
           (['draft', 'scan_failed'].includes(dataset.value.state) ||
             (datasetActive.value && !!dataset.value.paused))
         : !!chosen.value &&
@@ -249,14 +249,11 @@ export const useHeaderStatus = defineStore('headerStatus', () => {
     message.value = '';
     clear();
     try {
-      await api.request(
-        datasetJob ? `${datasetEndpoint}/${jobId}/control` : '/api/jobs/workbench',
-        {
-          method: 'POST',
-          scope,
-          body: datasetJob ? { action } : { action, job_id: jobId },
-        },
-      );
+      await api.request('/api/jobs/workbench', {
+        method: 'POST',
+        scope,
+        body: { action, job_id: jobId },
+      });
       if (scope.isCurrent())
         message.value = {
           start: '已启动所选任务。',

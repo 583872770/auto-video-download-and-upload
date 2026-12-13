@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from webapp.delivery.space import (acquisition_peak, output_bytes, source_bytes, unused_inputs,
+from webapp.tasks.video.delivery.space import (acquisition_peak, output_bytes, source_bytes, unused_inputs,
                                   processing_peak, refine_processing_estimates)
 from webapp.disk_budget import DiskBudget, DiskPressure, GIB, MIB
 
@@ -150,7 +150,7 @@ class SpacePlanTests(unittest.TestCase):
                 first.check(force=True)  # Existing promise still finishes.
 
     def test_impossible_single_task_fails_instead_of_waiting_forever(self):
-        from webapp.delivery.verify import LocalDeliveryError
+        from webapp.tasks.video.delivery.verify import LocalDeliveryError
         with tempfile.TemporaryDirectory() as tmp:
             budget = DiskBudget(tmp, dict(disk_budget_gb=1, disk_test_budget_gb=1,
                                          disk_min_free_gb=0, disk_resume_free_gb=0))

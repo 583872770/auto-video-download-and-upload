@@ -4,7 +4,7 @@ import unittest
 from tests import test_job_videos
 from tests.test_mysql import StandaloneMySQLFixture
 from webapp.database import tasks
-from webapp.job_videos import candidates
+from webapp.tasks.video.videos import candidates
 
 
 class MySQLJobVideoTests(StandaloneMySQLFixture, test_job_videos.JobVideoTests):

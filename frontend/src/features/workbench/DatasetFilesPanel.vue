@@ -1,16 +1,17 @@
 <script setup lang="ts">
-import { computed, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { api } from '../../api';
 import { usePolling } from '../../composables/polling';
 import { useResource } from '../../composables/resource';
 import { useInstances } from '../../stores/instances';
-import DatasetFileLog from '../jobs/DatasetFileLog.vue';
+import DatasetFileLog from '../jobs/datasets/DatasetFileLog.vue';
+import DatasetFileLogDialog from '../jobs/datasets/DatasetFileLogDialog.vue';
 import {
   datasetBytes,
   datasetFileTime,
   type DatasetFileLogEntry,
   type DatasetSelection,
-} from '../jobs/datasets';
+} from '../jobs/datasets/model';
 
 const props = defineProps<{ job: DatasetSelection; online: boolean }>();
 const instances = useInstances();
@@ -44,6 +45,7 @@ const observing = computed(
       (!props.job.paused && ['scanning', 'transferring', 'finalizing'].includes(props.job.state))),
 );
 const files = computed(() => activity.data.value?.files ?? []);
+const selected = ref<ActiveFile>();
 
 // 暂停时继续观察已领取的文件，直到收尾结束。切换任务或实例时组件会重新挂载。
 watch(observing, (enabled) => {
@@ -97,6 +99,7 @@ const { refresh } = usePolling(observing, load, 3000);
           </div>
         </dl>
         <DatasetFileLog :entries="file.logs" live />
+        <button type="button" @click="selected = file">查看执行详情</button>
       </li>
     </ul>
     <p v-else class="muted">
@@ -108,6 +111,14 @@ const { refresh } = usePolling(observing, load, 3000);
             : '当前实例没有正在处理的文件。'
       }}
     </p>
+    <DatasetFileLogDialog
+      v-if="selected"
+      :key="selected.seq"
+      :job-id="job.id"
+      :seq="selected.seq"
+      :path="selected.path"
+      @close="selected = undefined"
+    />
   </section>
 </template>
 

@@ -718,7 +718,7 @@ class DiskWebTests(unittest.TestCase):
 
     def _create_test_download_task(self, **disk_settings):
         """Create a test-mode job using the current task-owned storage scope."""
-        from webapp.jobs import Jobs
+        from webapp.tasks.video.jobs import Jobs
         response = self.client.put('/api/config', json={'disk_min_free_gb': 0,
             'disk_resume_free_gb': 0, **disk_settings}, headers=self.headers)
         self.assertEqual(response.status_code, 200, response.json)
@@ -949,7 +949,7 @@ class DiskWebTests(unittest.TestCase):
         with budget.connect() as db:
             db.execute('UPDATE leases SET reserved=? WHERE id=?', (GIB, lease.id))
         self.store.claim(self.store.owner)
-        with patch('webapp.delivery.executor.recover_test_outputs', return_value=None):
+        with patch('webapp.tasks.video.delivery.executor.recover_test_outputs', return_value=None):
             self.assertIsNone(budget.recover_test_result(self.store, task['id']))
         self.assertTrue(output.exists())
         self.assertEqual(budget.snapshot()['used_bytes'], budget.snapshot()['committed_bytes'])

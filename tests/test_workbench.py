@@ -9,7 +9,7 @@ from sqlalchemy import event, select
 
 from tests import test_fleet, test_jobs
 from webapp.database import instances, settings, job_profiles, download_lists, download_sessions
-from webapp.instance_tasks import assign, video_selection
+from webapp.tasks.instance_selection import assign, video_selection
 
 
 class WorkbenchFleetTests(unittest.TestCase):
@@ -598,7 +598,7 @@ class StandaloneWorkbenchTests(unittest.TestCase):
         self.assertFalse(self.store.heartbeat(running['id'], 'running-owner'))
         self.assertFalse(self.store.finish(running['id'], result={}, worker_id='running-owner'))
         self.assertEqual(self.store.get(completed['id'])['status'], 'succeeded')
-        from webapp.jobs import Jobs
+        from webapp.tasks.video.jobs import Jobs
         self.assertEqual(Jobs(self.store).detail(job)['file_bytes_exact'], '100')
         self.assertEqual(delivered.read_bytes(), b'x' * 100)
 

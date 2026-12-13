@@ -106,7 +106,7 @@ class TaskLeases:
                         (tasks.c.seq,) if workbench_download else (tasks.c.available_at, tasks.c.seq))
             if row is None:
                 if processing:
-                    from webapp.delivery.batches import select_work
+                    from webapp.tasks.video.delivery.batches import select_work
                     candidates = db.execute(self._locked(statement.add_columns(
                         delivery_work.c.plan.label('_work_plan'),
                         delivery_work.c.created_at.label('_work_created'))

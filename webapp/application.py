@@ -122,7 +122,7 @@ def start_background_services(runtime):
     runner = TaskRunner(store, lambda: settings()[0], base=config_path.parent)
     runner.start()
     app.extensions['task_runner'] = runner
-    from webapp.datasets.transfer import start_worker
+    from webapp.tasks.datasets.transfer import start_worker
     start_worker(store, settings)
 
 
@@ -178,14 +178,14 @@ def build_application(import_name, config_path=None, state_dir=None, *, start_wo
     from webapp.clash_routes import register_clash
     register_clash(app, context.clash, context.store, context.media_lock, context.settings_lock,
                    context.settings, context.config_path, context.sync_runtime)
-    from webapp.job_file_export import register_job_file_export
+    from webapp.routes.video_exports import register_job_file_export
     register_job_file_export(app, context.store)
-    from webapp.jobs import register_jobs
+    from webapp.routes.jobs import register_jobs
     from webapp.workbench import register_workbench
     register_jobs(app, context.store, context.settings, preflight.job_preflight)
     from webapp.routes.datasets import register_datasets
     register_datasets(app, context.store)
-    from webapp.delivery.routes import register_delivery
+    from webapp.routes.video_delivery import register_delivery
     register_delivery(app, context.store)
     register_workbench(app, context.store, context.settings, preflight.job_preflight)
     from webapp.managed_deployment import register_instance_deployment

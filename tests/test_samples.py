@@ -8,7 +8,7 @@ from unittest.mock import patch
 from sqlalchemy import event, select
 from tests import test_delivery as fixture, test_console_auth
 from webapp.database import test_samples as samples, delivery_artifacts, tasks
-from webapp.delivery import samples as retention
+from webapp.tasks.video.delivery import samples as retention
 from webapp.disk_budget import DiskBudget, file_lock
 
 
@@ -90,7 +90,7 @@ class SampleTests(unittest.TestCase):
         response = self.client.post(f'/api/jobs/{job}/videos/{task["id"]}/resample', json={'confirmed': True}, headers=self.headers)
         self.assertEqual(response.status_code, 202, response.json)
         fresh = self.store.claim(self.store.owner)
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info', return_value=self.info()) as extract:
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info', return_value=self.info()) as extract:
             result = self.run_task(fresh)
             self.assertGreater(extract.call_count, 0)
         self.assertTrue(self.store.finish(fresh['id'], result=result, worker_id=self.store.owner))
@@ -147,16 +147,16 @@ class SampleTests(unittest.TestCase):
         self.storage = {'storage_mode': 'test'}
         job = self.create(['metadata'])
         task = self.store.claim(self.store.owner)
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info', return_value=self.info()):
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info', return_value=self.info()):
             result = self.run_task(task)
         self.assertTrue(self.store.finish(task['id'], result=result, worker_id=self.store.owner))
         work = result['_processing_workspace']
         budget = self.budget()
         budget.config['disk_sample_budget_mb'] = 0
-        from webapp.delivery.processing import cleanup_completed
+        from webapp.tasks.video.delivery.processing import cleanup_completed
         with file_lock(self.store.directory / 'sample-maintenance.lock') as owned:
             self.assertTrue(owned)
-            with patch('webapp.delivery.processing.DiskBudget', return_value=budget):
+            with patch('webapp.tasks.video.delivery.processing.DiskBudget', return_value=budget):
                 self.assertTrue(cleanup_completed(self.store, work))
         self.assertFalse(self.kept(job))
         self.assertGreater(self.client.get('/api/jobs/' + job).json['test_file_bytes'], 0)
@@ -165,7 +165,7 @@ class SampleTests(unittest.TestCase):
         self.storage = {'storage_mode': 'test'}
         job = self.create(['audio_only', 'video_only', 'metadata'])
         task = self.store.claim(self.store.owner)
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info', return_value=self.info()):
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info', return_value=self.info()):
             result = self.run_task(task)
         self.assertTrue(self.store.finish(task['id'], result=result, worker_id=self.store.owner))
         import os
@@ -178,7 +178,7 @@ class SampleTests(unittest.TestCase):
                 if counter == 2:
                     raise OSError('simulated crash')
             return original(source, target)
-        with patch('webapp.delivery.samples.os.replace', side_effect=interrupted):
+        with patch('webapp.tasks.video.delivery.samples.os.replace', side_effect=interrupted):
             with self.assertRaisesRegex(OSError, 'simulated crash'):
                 self.cleanup_result(result)
         self.assertEqual(self.kept(job), [])
@@ -226,7 +226,7 @@ class SampleTests(unittest.TestCase):
         self.storage = {'storage_mode': 'test'}
         job = self.create(['metadata'])
         task, _ = self.execute()
-        from webapp.delivery.observation import incident
+        from webapp.tasks.video.delivery.observation import incident
         from webapp.download_policy import failure_evidence
         evidence = failure_evidence(RuntimeError('HTTP Error 403: Forbidden'), task_id=task['id'], profile_id=self.profile)
         incident(self.store, task, evidence, {'storage_mode': 'test'})

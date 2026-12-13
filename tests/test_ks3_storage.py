@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 from botocore.awsrequest import AWSResponse
 from botocore.exceptions import ClientError
 
-from webapp import ks3_storage
+from webapp.tasks.storage import ks3 as ks3_storage
 
 
 class KS3StorageTests(unittest.TestCase):

@@ -1,5 +1,5 @@
 import type { ConfigKey } from '../../generated/config';
-import type { DatasetSource } from '../jobs/datasets';
+import type { DatasetSource } from '../jobs/datasets/model';
 
 export type Section = 'youtube' | DatasetSource | 'maintenance';
 export interface Field {

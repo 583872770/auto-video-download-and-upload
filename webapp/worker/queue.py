@@ -164,7 +164,7 @@ def drain_queue(directory, slot=0, role='all', *, execute_task, store_factory):
                             print('任务执行完成。', flush=True)
                         committed = lease_guard.settle(store.finish, task['id'], result=result, worker_id=store.owner)
                         if committed and result.get('_processing_workspace'):
-                            from webapp.delivery.processing import cleanup_completed
+                            from webapp.tasks.video.delivery.processing import cleanup_completed
                             try:
                                 cleanup_completed(store, result['_processing_workspace'])
                             except OSError:
@@ -267,7 +267,7 @@ def drain_queue(directory, slot=0, role='all', *, execute_task, store_factory):
                         if processing_task and isinstance(error, Exception):
                             # Local conversion/upload errors never cool YouTube
                             # accounts or discard the acquired source tracks.
-                            from webapp.delivery.verify import LocalDeliveryError
+                            from webapp.tasks.video.delivery.verify import LocalDeliveryError
                             local_error = error if isinstance(error, LocalDeliveryError) else LocalDeliveryError('本地处理失败：' + str(error))
                             last_progress['local_recovery'] = getattr(local_error, 'recovery', 'retry')
                             record_failure(local_error)

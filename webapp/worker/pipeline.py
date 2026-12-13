@@ -69,7 +69,7 @@ def run_download(payload, report_progress=None, rotation_completed=None, store=N
           download_attempts=config.get('download_attempts', 3), proxy_mode=config.get('proxy_mode'))
     started = time.monotonic()
     try:
-        from webapp.delivery.executor import attempt, finish
+        from webapp.tasks.video.delivery.executor import attempt, finish
         attempt(SourceExecution(session), payload['urls'])
         scheduler.outcome(success=True)
         meter.finish(True)

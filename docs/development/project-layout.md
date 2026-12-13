@@ -1,6 +1,6 @@
 # 项目结构与维护边界
 
-更新时间：2026-11-19。命令从项目根目录运行，文档统一从 [文档导航](../README.md) 查阅。
+更新时间：2026-12-13。命令从项目根目录运行，文档统一从 [文档导航](../README.md) 查阅。
 
 ## 开发测试阶段约定
 
@@ -18,31 +18,45 @@
 | `webapp/routes/` | HTTP 路由与 Blueprint |
 | `webapp/services/` | 任务、配置、账号及工作台业务编排 |
 | `webapp/repositories/` | TaskStore 数据访问与工作台快照 |
-| `webapp/worker/` | 执行、工作目录、续租、结算与恢复 |
+| `webapp/worker/` | YouTube 工作进程、续租、结算与恢复 |
 | `webapp/adapters/` | 实例 RPC |
 | `webapp/runtime/` | 后台组件监督 |
 | `webapp/config/` | 参数定义、默认值、校验和保存 |
-| `webapp/delivery/` | 交付要求、产物执行、校验、存储与 API |
-| `Utils/` | 路径、配置、存储及工具函数 |
-| `frontend/` | Vue 3 + TypeScript + Vue Router + Vite + Pinia + Element Plus；设置、任务中心、工作台、日志及交付文件 |
+| `webapp/tasks/` | 跨来源任务目录、实例选择和执行准入 |
+| `webapp/tasks/datasets/` | 数据集共享执行器、清单、传输和回收 |
+| `webapp/tasks/video/` | YouTube 任务、视频清单、重试和产物交付 |
+| `webapp/tasks/storage/` | 保存配置、云存储客户端与下载工作区 |
+| `Utils/` | 项目级路径、配置及通用工具 |
+| `frontend/src/features/` | 按页面归属组织 Vue 组件、数据模型和专用状态 |
 | `templates/frontend.html` | 当前 Vue 页面入口模板，加载构建资源、初始化信息并提供 `#frontend-app` 挂载位置 |
 | `static/` | 静态资源；其中 `static/frontend/` 为 Vue 构建产物 |
 | `docker/` | 镜像启动、浏览器桌面、健康检查与打包验证 |
 | `scripts/verify/` | 可重复执行的验证脚本 |
 | `tests/`、`.github/workflows/` | 自动化测试与 CI |
 
-独立领域模块负责账号池、请求调度、租约和资源保护。数据访问使用 `webapp/store.py`，进程监督使用 `webapp/runtime/supervisor.py`，配置直接引用 `webapp/config/`；不保留 `tasks.py`、`settings.py`、`config_schema.py` 转发层。下载仅支持 yt-dlp，必须经账号池领取账号；单个账号也可组成账号池。
+独立领域模块负责账号池、请求调度、租约和资源保护。数据访问使用 `webapp/store.py`，进程监督使用 `webapp/runtime/supervisor.py`，配置直接引用 `webapp/config/`。YouTube 通过 yt-dlp 下载并经账号池领取账号，单个账号也可组成账号池。
 
 根目录 `app.py` 是有效入口，业务包名为 `webapp`，不再使用根目录 `app/` 包。容器内的 `/app` 是安装路径，与已移除的本地 `app/` 残留目录不同。
 
 ## 下载来源与保存方式
 
-- Hugging Face 和 NeMOArchive 共用数据集任务模板。新增同类任务在 `webapp/datasets/sources.py` 注册来源，提供来源配置、清单分页和经过核验的文件下载；按需覆盖去重合并、扫描与下载并行、文件结算和交付清单。任务目录、工作台和实例分配复用注册信息。
-- 在 `frontend/src/features/jobs/datasetSourceUi.ts` 定义来源字段、预览或自定义字段组件。任务创建和编辑共用表单，支持的保存方式及默认目录由后端提供。任务名称和页面入口在 `frontend/src/features/jobs/contracts.ts` 和 `frontend/src/features/jobs/taskSourceUi.ts` 登记。
+- 新增数据集来源时，在 `webapp/tasks/datasets/sources/` 实现 `DatasetSource` 并登记到 `__init__.py`。提供来源配置、清单分页、下载和本地目录。可以按需覆盖去重合并、并行扫描、结算及交付清单。任务目录、工作台和实例选择复用来源登记。
+- 每种任务提供本地保存和测试处理。数据集来源通过 `cloud_modes` 声明可用的云端方式，并通过 `publisher()` 适配对象键、内容校验和上传策略。NeMOArchive 的 KS3 保存按方案二使用固定路径，其他发布器的 Xet 校验针对 Hugging Face。
+- 新增保存方式时，在 `webapp/tasks/storage/configuration.py` 接入配置校验，通用云操作放到 `webapp/tasks/storage/`。在 `webapp/tasks/datasets/destinations/` 按保存方式注册发布、可选的目标探测和分片回收。YouTube 的产物发布在 `webapp/tasks/video/delivery/` 接入。前端保存选项和编辑器位于 `frontend/src/features/jobs/storage/`。
 - `GET /api/jobs/catalog` 返回任务目录，`GET /api/jobs/<id>` 返回带 `task_type` 的完整任务详情。工作台的 `GET /api/workbench/delivery-speed?source=<来源>` 按来源和实例查询交付速度。
-- 数据集的清单读取、传输、目标发布和计量位于 `webapp/datasets/`。数据集专用的创建、源桶检查、文件清单和控制接口位于 `webapp/routes/datasets.py`。
-- 每个任务类型都提供本地保存和测试处理。数据集来源通过 `cloud_modes` 选择支持的云端目标，必要时覆盖对应发布函数，例如 NeMO 的 KS3 原目录交付。新增保存方式在 `webapp/task_storage.py` 定义配置校验，在 `webapp/datasets/destination.py` 注册发布及分片回收，再接入文件保存编辑器。视频产物由视频交付流程派发。
+- 任务中心、数据集和视频产物的 HTTP 入口分别在 `webapp/routes/jobs.py`、`webapp/routes/datasets.py` 和 `webapp/routes/video_delivery.py`。
 - 来源执行器用共享 MySQL 租约保护认领和幂等结算，按实际执行实例登记回执。工作台按所选实例显示实时下载、当前会话平均产出和近 24 小时平均交付速度。实时速度从 Redis 读取短期采样，产出由成功结算的字节数计算。
+
+## 前端模块归属
+
+- `features/jobs/datasets/` 共用 Hugging Face 和 NeMOArchive 的表单、详情与文件日志。来源字段和提示在 `sourceFields.ts`，任务类型及页面入口在上一级的 `contracts.ts` 和 `taskSourceUi.ts`。
+- `features/jobs/video/` 放 YouTube 专用的任务表单、视频清单和交付要求。`features/jobs/storage/` 放跨任务的文件保存编辑器。
+- 任务列表、实例设置和执行记录的状态分别放在 `features/jobs/`、`features/settings/` 和 `features/logs/`。`stores/` 放跨页面共用的实例、页头与通知状态。
+
+## 文件命名
+
+- Python 文件使用 `snake_case`。目录已经表明领域时，文件名用职责或服务名，例如 `datasets/sources/huggingface.py` 和 `datasets/destinations/local.py`。
+- Vue 组件用 `PascalCase`。模块自有的 TypeScript 状态和数据模型用 `store.ts`、`model.ts` 等职责名，测试放在同目录并使用 `.test.ts` 后缀。
 
 ## 本地目录与清理范围
 

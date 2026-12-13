@@ -13,7 +13,7 @@ import yaml
 
 from webapp.config.schema import (SETTINGS, RUNTIME_FIELDS, PIPELINE_KEY_FIELDS, TEXT_FIELDS,
                                   Setting, default_settings)
-from Utils.oss_storage import OSS_DEFAULTS, OSS_FIELDS, OSS_INTEGER_FIELDS
+from webapp.tasks.storage.oss import OSS_DEFAULTS, OSS_FIELDS, OSS_INTEGER_FIELDS
 from webapp.disk_budget import DISK_DEFAULTS, DISK_FIELDS
 from webapp.config.schema import TASK_FIELDS
 from webapp.fleet import LOCAL_FIELDS, POLICY_FIELDS, RESOURCE_LIMITS
@@ -48,7 +48,7 @@ class ConfigurationContractTests(unittest.TestCase):
 
 
     def test_import_order_has_no_dependency_cycle(self):
-        orders = [('Utils.oss_storage', 'webapp.config.settings', 'webapp.fleet'),
+        orders = [('webapp.tasks.storage.oss', 'webapp.config.settings', 'webapp.fleet'),
                   ('webapp.disk_budget', 'webapp.request_scheduler', 'webapp.config.settings'),
                   ('webapp.throughput', 'webapp.store', 'app')]
         for modules in orders:

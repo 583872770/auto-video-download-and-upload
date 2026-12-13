@@ -80,7 +80,7 @@ class JobTests(unittest.TestCase):
 
     def test_manual_retry_staggers_releases_preserves_history_and_original_cookie(self):
         from webapp.database import tasks, job_events
-        from webapp.jobs import Jobs
+        from webapp.tasks.video.jobs import Jobs
         identity = self.create(urls='npNnbj46_ik\n2Gu7q-KUXCk')
         ids = [value['id'] for value in self.videos(identity)]
         profile = 'a' * 32
@@ -242,7 +242,7 @@ class JobTests(unittest.TestCase):
     def test_creation_retry_is_idempotent_and_test_mode_locks_after_start(self):
         import uuid
         from concurrent.futures import ThreadPoolExecutor
-        from webapp.jobs import Jobs
+        from webapp.tasks.video.jobs import Jobs
         from Utils.config import load_config
         request_id=uuid.uuid4().hex
         config,base=load_config(self.config)

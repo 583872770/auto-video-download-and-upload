@@ -5,16 +5,16 @@ from flask import abort, g, jsonify, request
 from sqlalchemy import select
 from werkzeug.exceptions import Conflict, Forbidden
 
-from webapp.datasets import io
-from webapp.datasets.activity import file_history, file_page, file_records
-from webapp.datasets.sources import DATASET_SOURCES, dataset_source as source_adapter
-from webapp import task_storage
+from webapp.tasks.datasets.errors import TransferError
+from webapp.tasks.datasets.activity import file_history, file_page, file_records
+from webapp.tasks.datasets.sources import DATASET_SOURCES, dataset_source as source_adapter
+from webapp.tasks.storage import configuration as task_storage
 from webapp.account_secrets import AccountSecrets
 from webapp.database import (batches, dataset_job_profiles as profiles, dataset_jobs as jobs,
                              dataset_objects as objects, instances)
 from webapp.statistics import stamp
-from webapp.datasets.transfer import clock, transaction
-from webapp.datasets.destination import storage_settings
+from webapp.tasks.datasets.transfer import clock, transaction
+from webapp.tasks.datasets.destinations import storage_settings
 from webapp.fleet import DOWNLOAD_ROLES, ONLINE_SECONDS
 
 
@@ -72,7 +72,7 @@ def register_datasets(app, store):
         try:
             adapter = source_adapter(data.get('source_type', 'huggingface'))
             return jsonify(adapter.preview(lambda *args, **kwargs: field(data, *args, **kwargs)))
-        except io.TransferError as error:
+        except TransferError as error:
             return jsonify(error=str(error)), 502 if error.retry else 400
 
     @app.post('/api/jobs/datasets')
@@ -141,18 +141,18 @@ def register_datasets(app, store):
         data = form()
         action = data.get('action')
         with transaction(store) as db:
-            from webapp.source_admission import lock_selection
+            from webapp.tasks.admission import lock_selection
             lock_selection(db, store)
             row = db.execute(select(jobs).where(jobs.c.id == identity).with_for_update()).mappings().first()
             if not row or row['state'] == 'deleted':
                 abort(404)
             if action == 'delete':
-                from webapp.datasets.control import delete_job
+                from webapp.tasks.datasets.control import delete_job
                 administrator('仅管理员可以删除 Hugging Face 任务。')
                 finished = delete_job(db, store, row, data.get('confirmation'))
                 return jsonify(ok=True, cleanup_pending=not finished), 200 if finished else 202
             elif action == 'retry_file':
-                from webapp.datasets.control import retry_file
+                from webapp.tasks.datasets.control import retry_file
                 retry_file(db, row, data.get('seq'))
             elif action == 'configure':
                 administrator()
@@ -183,8 +183,6 @@ def register_datasets(app, store):
                     storage=json.dumps(task_storage.public(storage), ensure_ascii=False)), ['job_id']))
                 db.execute(jobs.update().where(jobs.c.id == identity).values(**change))
             else:
-                from webapp.datasets.control import control
-                from webapp.fleet_routes import selected_id
-                control(db, store, row, selected_id() if store.fleet else 'local', action)
+                raise ValueError('不支持的数据集任务操作。')
         return jsonify(ok=True)
 

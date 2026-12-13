@@ -17,7 +17,7 @@ from yt_dlp.networking import Request
 from yt_dlp.networking.exceptions import CertificateVerifyError, HTTPError, IncompleteRead, TransportError
 from yt_dlp.utils import parse_http_range, sanitize_path
 from yt_dlp.utils.networking import HTTPHeaderDict
-from webapp.delivery.space import estimated_source_bytes, positive
+from webapp.tasks.video.delivery.space import estimated_source_bytes, positive
 from webapp.diagnostics import safe_text
 from webapp.downloads import RangeRecoveryExhausted
 from webapp.hls_download import StrictHlsFD, YoutubeHlsFD

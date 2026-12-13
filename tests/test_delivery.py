@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch, MagicMock
 from sqlalchemy import select
 from tests import test_scale
-from webapp.delivery.contracts import normalize, KINDS, variant
+from webapp.tasks.video.delivery.contracts import normalize, KINDS, variant
 from webapp.database import delivery_artifacts, delivery_requirements, delivery_runs
 
 
@@ -84,7 +84,7 @@ class DeliveryTests(unittest.TestCase):
     def execute(self,info=None,report=None):
         task=self.store.claim(self.store.owner, processing=True) or self.store.claim(self.store.owner)
         self.assertIsNotNone(task)
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',return_value=info or self.info()):
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info',return_value=info or self.info()):
             result=self.run_task(task, report=report)
             if result.get('network_pending'):
                 self.assertTrue(self.store.finish(task['id'],result=result,worker_id=self.store.owner))
@@ -100,7 +100,7 @@ class DeliveryTests(unittest.TestCase):
 
     def cleanup_result(self, result):
         if result.get('_processing_workspace'):
-            from webapp.delivery.processing import cleanup_completed
+            from webapp.tasks.video.delivery.processing import cleanup_completed
             deleted = cleanup_completed(self.store, result['_processing_workspace'])
             if result.get('test_mode'):
                 result['files_deleted'] = deleted
@@ -123,7 +123,7 @@ class DeliveryTests(unittest.TestCase):
         self.create(['subtitle'])
         task=self.store.claim(self.store.owner)
         info=self.info();info['subtitles']['en'][0]['url']=self.url+'/limited.vtt'
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',return_value=info):
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info',return_value=info):
             with self.assertRaises(RuntimeError) as caught:
                 self.run_task(task)
         evidence=failure_evidence(caught.exception)
@@ -147,7 +147,7 @@ class DeliveryTests(unittest.TestCase):
         with pool.router.transaction() as (db,stamp):
             pool.router._state(db,pool.accounts[0][2])
             pool.router._save(db,pool.accounts[0][2],{'cooldown_until':stamp+3600})
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info') as extract:
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info') as extract:
             with self.assertRaises(PipelineBusy):
                 self.run_task(task)
         extract.assert_not_called()
@@ -166,7 +166,7 @@ class DeliveryTests(unittest.TestCase):
         from webapp.database import delivery_work
         from webapp.disk_budget import DiskBudget
         job=self.create(['video_only','audio_only','subtitle'])
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()), \
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()), \
              patch('webapp.subtitle_tracks.SubtitleSession.download',return_value=[]):
             self.drain_role('download')
         task=self.client.get('/api/jobs/'+job+'/videos').json['items'][0]
@@ -178,7 +178,7 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual((work['attempts'],work['source_attempts']),(0,1))
         self.assertFalse(json.loads(work['plan'])['source_failure']['retryable'])
         self.hits.clear()
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',side_effect=AssertionError('source requested')), \
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info',side_effect=AssertionError('source requested')), \
              patch('webapp.youtube_auth.YouTubeAuth.require',side_effect=AssertionError('account acquired')):
             self.drain_role('processing')
         done=self.store.get(task['id'])
@@ -208,7 +208,7 @@ class DeliveryTests(unittest.TestCase):
         job=self.create(['video_only','audio_only','subtitle'])
         info=self.info();info['subtitles']['en'][0]['url']=self.url+'/limited.vtt'
         before=time.time()
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',return_value=info):
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info',return_value=info):
             self.drain_role('download')
         task=self.client.get('/api/jobs/'+job+'/videos').json['items'][0]
         self.drain_role('processing')
@@ -237,15 +237,15 @@ class DeliveryTests(unittest.TestCase):
 
     def test_partial_delivery_keeps_source_retry_limit_across_local_retry(self):
         from webapp.database import tasks, delivery_work
-        from webapp.delivery.verify import LocalDeliveryError
+        from webapp.tasks.video.delivery.verify import LocalDeliveryError
         job=self.create(['video_only','audio_only','subtitle'])
         with self.store.connect() as db:
             db.execute(tasks.update().where(tasks.c.batch_id==job).values(attempts=2,max_attempts=3))
         info=self.info();info['subtitles']['en'][0]['url']=self.url+'/limited.vtt'
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',return_value=info):
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info',return_value=info):
             self.drain_role('download')
         task=self.client.get('/api/jobs/'+job+'/videos').json['items'][0]
-        with patch('webapp.delivery.executor.publish',side_effect=LocalDeliveryError('temporary local failure')):
+        with patch('webapp.tasks.video.delivery.executor.publish',side_effect=LocalDeliveryError('temporary local failure')):
             self.drain_role('processing')
         with self.store.connect() as db:
             work=dict(db.execute(select(delivery_work)).mappings().one())
@@ -262,7 +262,7 @@ class DeliveryTests(unittest.TestCase):
     def test_explicit_redelivery_clears_deferred_failure_and_preserves_acquired_files(self):
         from webapp.database import delivery_work
         job=self.create(['video_only','audio_only','subtitle'])
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()), \
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()), \
              patch('webapp.subtitle_tracks.SubtitleSession.download',return_value=[]):
             self.drain_role('download')
         task=self.client.get('/api/jobs/'+job+'/videos').json['items'][0]
@@ -283,7 +283,7 @@ class DeliveryTests(unittest.TestCase):
         from webapp.disk_budget import DiskBudget
         self.storage={'storage_mode':'test'}
         job=self.create(['video_only','audio_only','subtitle'])
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()), \
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()), \
              patch('webapp.subtitle_tracks.SubtitleSession.download',return_value=[]):
             self.drain_role('download')
         self.drain_role('processing')
@@ -304,7 +304,7 @@ class DeliveryTests(unittest.TestCase):
         self.storage={'storage_mode':'test'}
         job=self.create(['audio_only'])
         task=self.store.claim(self.store.owner)
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()):
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()):
             result=self.run_task(task)
         work=result['_processing_workspace']
         # All outputs are durable, but the final local attempt fails before it
@@ -328,7 +328,7 @@ class DeliveryTests(unittest.TestCase):
         self.storage={'storage_mode':'test'}
         job=self.create(['metadata','audio_only'])
         task=self.store.claim(self.store.owner)
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()):
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()):
             result=execute('download',task['payload'],store=self.store,task_id=task['id'])
         self.store.finish(task['id'],result=result,worker_id=self.store.owner)
         local=self.store.claim(self.store.owner,processing=True)
@@ -353,7 +353,7 @@ class DeliveryTests(unittest.TestCase):
         self.storage={'storage_mode':'test'}
         self.create(['audio_only'])
         task=self.store.claim(self.store.owner)
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()):
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()):
             result=self.run_task(task)
         self.store.release(task['id'],self.store.owner,'retry settlement',delay=0)
         budget=DiskBudget(self.store.directory,self.store.runtime())
@@ -370,9 +370,9 @@ class DeliveryTests(unittest.TestCase):
         info=self.info();info['subtitles']['fr']=[{'url':self.url+'/en.vtt','ext':'vtt'}]
         task=self.store.claim(self.store.owner)
         updates=[]
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',return_value=info) as extract, \
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info',return_value=info) as extract, \
              patch('webapp.cookie_pool.CookiePool.outcome', autospec=True) as start, \
-             patch('webapp.delivery.executor.ParallelYoutubeDL.process_ie_result', side_effect=AssertionError('video reprocessed')):
+             patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.process_ie_result', side_effect=AssertionError('video reprocessed')):
             result=self.run_task(task, report=updates.append)
             self.store.finish(task['id'],result=result,worker_id=self.store.owner)
         self.assertEqual(extract.call_count,1)
@@ -389,7 +389,7 @@ class DeliveryTests(unittest.TestCase):
                          {('en','manual'),('fr','manual')})
 
     def test_caption_files_keep_the_same_start_delays_and_one_connection_pool(self):
-        from webapp.delivery.executor import DeliveryDownloader
+        from webapp.tasks.video.delivery.executor import DeliveryDownloader
         self.create(['subtitle'], {'subtitles': {'format': 'vtt'}})
         info = self.info()
         info['subtitles']['ja'] = [{'url': self.url+'/en.vtt', 'ext': 'vtt'}]
@@ -411,7 +411,7 @@ class DeliveryTests(unittest.TestCase):
             return info
         with patch.object(self.server.RequestHandlerClass.func, 'do_GET', get), \
              patch.object(DeliveryDownloader, '__init__', init), \
-             patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info', extract), \
+             patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info', extract), \
              patch('yt_dlp.downloader.common.time.sleep', side_effect=delays.append), \
              patch('webapp.parallel_http.random.uniform', return_value=15):
             task = self.store.claim(self.store.owner)
@@ -431,7 +431,7 @@ class DeliveryTests(unittest.TestCase):
         self.storage = {'storage_mode': 'test'}
         self.create(['subtitle'], {'subtitles': {'format': 'vtt'}})
         task = self.store.claim(self.store.owner)
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info', return_value=self.info()):
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info', return_value=self.info()):
             result = execute('download', task['payload'], store=self.store, task_id=task['id'])
         self.assertTrue(result['processing_pending'])
         self.store.finish(task['id'], result=result, worker_id=self.store.owner)
@@ -543,7 +543,7 @@ class DeliveryTests(unittest.TestCase):
         info=self.info(False)
         info['automatic_captions']={'fr':[{'url':self.url+'/en.vtt','ext':'vtt'}]}
         with patch('webapp.subtitle_tracks.translated',return_value=True), \
-             patch('webapp.delivery.executor.translated',return_value=True):
+             patch('webapp.tasks.video.delivery.executor.translated',return_value=True):
             self.execute(info)
         files=self.client.get('/api/delivery/artifacts?kind=subtitle').json['items']
         self.assertEqual([(row['language'],row['subtitle_source']) for row in files],[('fr','translated')])
@@ -551,12 +551,12 @@ class DeliveryTests(unittest.TestCase):
     def test_subtitle_source_survives_verified_file_retry(self):
         from web_worker import execute
         job=self.create(['subtitle']);task=self.store.claim(self.store.owner)
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()), \
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()), \
              patch.object(self.store.statistics,'record_file',side_effect=RuntimeError('interrupted before receipt')):
             with self.assertRaises(RuntimeError):
                 self.run_task(task)
         self.retry_failed(job,task);self.hits.clear()
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info') as extract:
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info') as extract:
             self.execute();extract.assert_not_called()
         files=self.client.get('/api/delivery/artifacts?kind=subtitle').json['items']
         self.assertEqual([(row['language'],row['subtitle_source']) for row in files],[('en','manual')])
@@ -592,22 +592,22 @@ class DeliveryTests(unittest.TestCase):
             downloader._load_cookies('caption_session=from_metadata',autoscope=self.url)
             return self.info()
         with patch.object(self.server.RequestHandlerClass.func,'do_GET',download), \
-             patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',extract):
+             patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info',extract):
             result=self.run_task(task)
             self.store.finish(task['id'],result=result,worker_id=self.store.owner)
         self.assertEqual(cookies,['caption_session=from_metadata'])
 
     def test_original_tracks_use_one_probe_each_and_never_ffmpeg_or_file_copy(self):
-        from webapp.delivery.verify import inspect
+        from webapp.tasks.video.delivery.verify import inspect
         self.create(['video_only','audio_only','subtitle','thumbnail','metadata'],
                     {'video':{'container':'mp4'}, 'subtitles':{'languages':['en'],'format':'vtt'}})
         commands=[];run=subprocess.run;copy=shutil.copyfile
         def track(command, *args, **kwargs):
             commands.append(Path(command[0]).stem)
             return run(command, *args, **kwargs)
-        with patch('webapp.delivery.verify.subprocess.run', side_effect=track), \
-             patch('webapp.delivery.processing.inspect', wraps=inspect) as probe, \
-             patch('webapp.delivery.files.shutil.copyfile', side_effect=lambda source,target: (_ for _ in ()).throw(AssertionError('full-file media copy')) if Path(source).suffix != '.txt' else copy(source,target)):
+        with patch('webapp.tasks.video.delivery.verify.subprocess.run', side_effect=track), \
+             patch('webapp.tasks.video.delivery.processing.inspect', wraps=inspect) as probe, \
+             patch('webapp.tasks.video.delivery.files.shutil.copyfile', side_effect=lambda source,target: (_ for _ in ()).throw(AssertionError('full-file media copy')) if Path(source).suffix != '.txt' else copy(source,target)):
             _, result=self.execute()
         self.assertEqual(result['file_count'],5)
         self.assertEqual(probe.call_count,2)
@@ -625,7 +625,7 @@ class DeliveryTests(unittest.TestCase):
         self.store.set_runtime({**self.store.runtime(),'postprocess_limit':1})
         first_job=self.create(['audio_only']);second_job=self.create(['audio_only'])
         first=self.store.claim(self.store.owner)
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()):
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()):
             result=execute('download',first['payload'],store=self.store,task_id=first['id'])
         self.assertTrue(result['processing_pending'])
         self.assertTrue(self.store.finish(first['id'],result=result,worker_id=self.store.owner))
@@ -641,12 +641,12 @@ class DeliveryTests(unittest.TestCase):
             activity=db.execute(select(session_tasks).where(session_tasks.c.task_id==first['id'])).mappings().one()
         self.assertEqual(activity['status'],'running')
         self.assertIsNone(activity['finished_at'])
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()):
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()):
             result=execute('download',second['payload'],store=self.store,task_id=second['id'])
         self.store.finish(second['id'],result=result,worker_id=self.store.owner)
         self.assertIsNone(self.store.claim(self.store.owner,processing=True),'local pool limit must be authoritative')
         with patch('webapp.youtube_auth.YouTubeAuth.require',side_effect=AssertionError('account acquired')), \
-             patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',side_effect=AssertionError('network requested')):
+             patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info',side_effect=AssertionError('network requested')):
             result=execute('download',local['payload'],store=self.store,task_id=local['id'],worker_slot=-2)
         self.store.finish(local['id'],result=result,worker_id=self.store.owner)
         self.cleanup_result(result)
@@ -657,10 +657,10 @@ class DeliveryTests(unittest.TestCase):
         self.assertIsNone(self.store.claim(self.store.owner),'network workers cannot consume processing plans')
 
     def test_atomic_move_crash_resumes_without_source_requests_or_duplicate_receipts(self):
-        from webapp.delivery import artifacts
+        from webapp.tasks.video.delivery import artifacts
         from webapp.database import delivery_work
         job=self.create(['audio_only']);task=self.store.claim(self.store.owner)
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()), \
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()), \
              patch.object(artifacts,'pending',side_effect=RuntimeError('crash after move')):
             with self.assertRaisesRegex(RuntimeError,'crash after move'):
                 self.run_task(task)
@@ -670,7 +670,7 @@ class DeliveryTests(unittest.TestCase):
         self.assertTrue(Path(pending['destination']).is_file())
         self.assertFalse(Path(pending['inputs'][0]).exists())
         self.retry_failed(job,task);self.hits.clear()
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',side_effect=AssertionError('re-download')):
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info',side_effect=AssertionError('re-download')):
             _, result=self.execute()
         self.assertEqual(self.hits,[])
         self.assertEqual((result['file_count'],result['delivery_status']),(1,'complete'))
@@ -682,7 +682,7 @@ class DeliveryTests(unittest.TestCase):
         from webapp.disk_budget import DiskBudget
         self.storage={'storage_mode':'test'}
         job=self.create(['video_only','audio_only']);task=self.store.claim(self.store.owner)
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()):
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()):
             result=execute('download',task['payload'],store=self.store,task_id=task['id'])
         self.store.finish(task['id'],result=result,worker_id=self.store.owner)
         with self.store.connect() as db:
@@ -692,7 +692,7 @@ class DeliveryTests(unittest.TestCase):
         self.assertTrue(Path(work['workspace']).exists(),'queued local sources must be protected from cleanup')
         local=self.store.claim(self.store.owner,processing=True)
         result=execute('download',local['payload'],store=self.store,task_id=task['id'],worker_slot=-2)
-        self.assertFalse(__import__('webapp.delivery.processing',fromlist=['cleanup_completed']).cleanup_completed(self.store,work))
+        self.assertFalse(__import__('webapp.tasks.video.delivery.processing',fromlist=['cleanup_completed']).cleanup_completed(self.store,work))
         with self.store.connect() as db:
             db.execute(tasks.update().where(tasks.c.id==task['id']).values(lease_until=0))
         self.store.recover()
@@ -713,7 +713,7 @@ class DeliveryTests(unittest.TestCase):
         pending=[]
         for _ in range(2):
             self.create(['audio_only']);task=self.store.claim(self.store.owner)
-            with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()):
+            with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()):
                 result=execute('download',task['payload'],store=self.store,task_id=task['id'])
             self.store.finish(task['id'],result=result,worker_id=self.store.owner)
             pending.append(task['id'])
@@ -732,7 +732,7 @@ class DeliveryTests(unittest.TestCase):
         self.hits.clear()
         with patch('webapp.worker.idle.PROCESSING_IDLE_SECONDS',0), \
              patch.object(self.store, 'finish', side_effect=settle), \
-             patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',side_effect=AssertionError('source requested')):
+             patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info',side_effect=AssertionError('source requested')):
             drain_queue(self.store.directory,slot=-2,role='processing',execute_task=processing,
                         store_factory=lambda *args:self.store)
         self.assertEqual(set(calls),set(pending))
@@ -752,7 +752,7 @@ class DeliveryTests(unittest.TestCase):
 
         self.create(['audio_only'])
         task = self.store.claim(self.store.owner)
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info', return_value=self.info()):
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info', return_value=self.info()):
             result = execute('download', task['payload'], store=self.store, task_id=task['id'])
         self.store.finish(task['id'], result=result, worker_id=self.store.owner)
         observations = []
@@ -771,7 +771,7 @@ class DeliveryTests(unittest.TestCase):
             return dict(file_count=0)
 
         self.hits.clear()
-        with patch('webapp.delivery.processing.run', side_effect=process), \
+        with patch('webapp.tasks.video.delivery.processing.run', side_effect=process), \
              patch('webapp.worker.disk_wait.DISK_RECHECK_SECONDS', 0):
             self.drain_role('processing')
         self.assertEqual(len(observations), 2)
@@ -786,7 +786,7 @@ class DeliveryTests(unittest.TestCase):
         pending = []
         for _ in range(2):
             self.create(['audio_only']); task = self.store.claim(self.store.owner)
-            with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info', return_value=self.info()):
+            with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info', return_value=self.info()):
                 result = execute('download', task['payload'], store=self.store, task_id=task['id'])
             pending.append((task, result))
         # Acquisition has persisted its work but has not settled its source lease.
@@ -807,7 +807,7 @@ class DeliveryTests(unittest.TestCase):
         from webapp.database import delivery_work
         self.storage={'storage_mode':'test'}
         self.create(['video_only','audio_only']);task=self.store.claim(self.store.owner)
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()):
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()):
             result=execute('download',task['payload'],store=self.store,task_id=task['id'])
         self.store.finish(task['id'],result=result,worker_id=self.store.owner)
         acquisition_seconds=dict(self.store.get(task['id'])['progress']['stage_seconds'])
@@ -836,7 +836,7 @@ class DeliveryTests(unittest.TestCase):
             # independent source worker. Its already-running processing child is
             # not an acquisition descendant. Isolate that controller-only watcher;
             # the real processing subprocess retains its own unpatched monitor.
-            with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()), \
+            with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()), \
                  patch('webapp.disk_budget.DiskLease.track_children'):
                 result=execute('download',second['payload'],store=self.store,task_id=second['id'])
             self.store.finish(second['id'],result=result,worker_id=self.store.owner)
@@ -884,7 +884,7 @@ class DeliveryTests(unittest.TestCase):
         def track(command,*args,**kwargs):
             commands.append(Path(command[0]).stem)
             return run(command,*args,**kwargs)
-        with patch('webapp.delivery.verify.subprocess.run',side_effect=track):
+        with patch('webapp.tasks.video.delivery.verify.subprocess.run',side_effect=track):
             _,result=self.execute(info)
         self.assertEqual(result['file_count'],1)
         self.assertNotIn('ffmpeg',commands)
@@ -927,8 +927,8 @@ class DeliveryTests(unittest.TestCase):
             return reserve(executor)
         updates = []
         find_tool = shutil.which
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info', return_value=info) as extract, \
-             patch('webapp.delivery.executor.shutil.which', side_effect=lambda name: None if name in ('ffmpeg', 'ffprobe') else find_tool(name)), \
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info', return_value=info) as extract, \
+             patch('webapp.tasks.video.delivery.executor.shutil.which', side_effect=lambda name: None if name in ('ffmpeg', 'ffprobe') else find_tool(name)), \
              patch.object(SourceExecution, 'transmitting', transmitting), \
              patch('webapp.cookie_pool.CookiePool.outcome', autospec=True) as start:
             result = self.run_task(task, report=updates.append)
@@ -973,7 +973,7 @@ class DeliveryTests(unittest.TestCase):
         task = self.store.claim(self.store.owner)
         info['thumbnails'][-1]['url'] = self.url + '/limited.vtt'
         self.hits.clear()
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info', return_value=info):
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info', return_value=info):
             with self.assertRaises(RuntimeError) as caught:
                 self.run_task(task)
         self.assertEqual(failure_evidence(caught.exception).http_status, 429)
@@ -991,12 +991,12 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(self.hits, ['/cover.webp'])
 
     def test_missing_cover_candidates_are_not_requested_again_on_task_retry(self):
-        from webapp.delivery.thumbnails import MissingThumbnails
+        from webapp.tasks.video.delivery.thumbnails import MissingThumbnails
         self.create(['thumbnail'])
         task = self.store.claim(self.store.owner)
         info = self.info();info['thumbnails'].append({'url': self.url + '/absent.jpg'})
         MissingThumbnails(self.store.directory, task['id']).record(self.url + '/absent.jpg')
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info', return_value=info):
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info', return_value=info):
             result = self.run_task(task)
         self.store.finish(task['id'], result=result, worker_id=self.store.owner)
         self.cleanup_result(result)
@@ -1026,11 +1026,11 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(self.hits, [])
         self.assertEqual(self.client.get('/api/jobs/' + job + '/artifacts').json['items'][0]['kind'], 'metadata')
         from web_worker import execute
-        from webapp.delivery.verify import LocalDeliveryError
+        from webapp.tasks.video.delivery.verify import LocalDeliveryError
         job = self.create(['thumbnail'])
         info = self.info();info['thumbnails'] = [{'url': self.url + '/en.vtt'}]
         task = self.store.claim(self.store.owner)
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info', return_value=info):
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info', return_value=info):
             with self.assertRaises(LocalDeliveryError):
                 self.run_task(task)
         self.assertEqual(self.client.get('/api/jobs/' + job + '/artifacts').json['items'], [])
@@ -1058,8 +1058,8 @@ class DeliveryTests(unittest.TestCase):
         self.storage = {'storage_mode': 'test'}
         job = self.create(['audio_only', 'subtitle'], {'subtitles': {
             'scope': 'selected', 'original_languages': ['en', 'fr'], 'format': 'srt'}})
-        from webapp.delivery.verify import convert_subtitles
-        with patch('webapp.delivery.verify.convert_subtitles', wraps=convert_subtitles) as convert:
+        from webapp.tasks.video.delivery.verify import convert_subtitles
+        with patch('webapp.tasks.video.delivery.verify.convert_subtitles', wraps=convert_subtitles) as convert:
             _, result = self.execute(info)
         self.assertEqual((result['delivery_status'], result['file_count']), ('review', 2))
         convert.assert_called_once()
@@ -1069,7 +1069,7 @@ class DeliveryTests(unittest.TestCase):
 
     def test_embedded_cover_is_excluded_from_verification_and_conversion(self):
         from PIL import Image
-        from webapp.delivery.verify import convert, inspect, InvalidSourceMedia, LocalDeliveryError, media_output, verify
+        from webapp.tasks.video.delivery.verify import convert, inspect, InvalidSourceMedia, LocalDeliveryError, media_output, verify
 
         cover = self.media / 'cover.jpg'
         Image.new('RGB', (96, 64), 'blue').save(cover)
@@ -1108,7 +1108,7 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(len(result['items']), 2)
 
     def test_old_oss_preview_uses_original_bucket_after_latest_repair(self):
-        from webapp.delivery.artifacts import save_contract
+        from webapp.tasks.video.delivery.artifacts import save_contract
         job = self.create(['audio_only']);task,_ = self.execute()
         with self.store.connect() as db:
             row = db.execute(select(delivery_artifacts).where(delivery_artifacts.c.job_id == job)).mappings().one()
@@ -1116,7 +1116,7 @@ class DeliveryTests(unittest.TestCase):
             save_contract(db, job, {'storage': {'oss_bucket': 'new-bucket'}})
         response = self.client.post('/api/jobs/' + job + '/redeliver',json={'ids':[task['id']], 'use_latest':True},headers=self.headers)
         self.assertEqual(response.status_code,202,response.json)
-        with patch('Utils.oss_storage.OSSStorage') as storage:
+        with patch('webapp.tasks.storage.oss.OSSStorage') as storage:
             response = self.client.head('/api/delivery/files/' + row['id'])
             self.assertEqual(response.status_code,200)
             self.assertEqual(storage.call_args.args[0]['oss_bucket'], '')
@@ -1138,7 +1138,7 @@ class DeliveryTests(unittest.TestCase):
 
     def test_test_retry_reuses_registered_outputs_after_workspace_deletion(self):
         from web_worker import execute
-        from webapp.delivery import executor
+        from webapp.tasks.video.delivery import executor
         from webapp.disk_budget import DiskPressure, DiskBudget
         self.storage={'storage_mode':'test'}
         job=self.create(['metadata','thumbnail','video_only','audio_only','subtitle'])
@@ -1148,7 +1148,7 @@ class DeliveryTests(unittest.TestCase):
             if kind=='audio_only':
                 raise DiskPressure('interrupt before audio delivery')
             return publish(session, source, kind, *args, **kwargs)
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()), \
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()), \
              patch.object(executor,'publish',side_effect=interrupt):
             with self.assertRaises(DiskPressure):
                 self.run_task(task)
@@ -1166,11 +1166,11 @@ class DeliveryTests(unittest.TestCase):
     def test_partial_crash_recovery_registers_once_and_removes_queued_workspace(self):
         from web_worker import execute
         from webapp.disk_budget import DiskBudget
-        from webapp.delivery.verify import LocalDeliveryError
+        from webapp.tasks.video.delivery.verify import LocalDeliveryError
         self.storage={'storage_mode':'test'}
         job=self.create(['metadata','audio_only'])
         task=self.store.claim(self.store.owner)
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()), \
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()), \
              patch.object(self.store.statistics,'record_file',side_effect=LocalDeliveryError('crash before registration')):
             with self.assertRaises(LocalDeliveryError):
                 self.run_task(task)
@@ -1189,8 +1189,8 @@ class DeliveryTests(unittest.TestCase):
 
     def test_last_crash_receipt_reports_all_previously_completed_outputs(self):
         from web_worker import execute
-        from webapp.delivery import executor
-        from webapp.delivery.verify import LocalDeliveryError
+        from webapp.tasks.video.delivery import executor
+        from webapp.tasks.video.delivery.verify import LocalDeliveryError
         from webapp.disk_budget import DiskBudget
         self.storage={'storage_mode':'test'}
         job=self.create(['metadata','audio_only']);task=self.store.claim(self.store.owner)
@@ -1199,7 +1199,7 @@ class DeliveryTests(unittest.TestCase):
             if kwargs.get('artifact',{}).get('kind')=='audio_only':
                 raise LocalDeliveryError('last output pending registration')
             return record(*args,**kwargs)
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()), \
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()), \
              patch.object(self.store.statistics,'record_file',side_effect=interrupted):
             with self.assertRaises(LocalDeliveryError):
                 self.run_task(task)
@@ -1221,11 +1221,11 @@ class DeliveryTests(unittest.TestCase):
     def test_superseded_test_receipt_cleans_queued_and_completed_workspaces(self):
         from web_worker import execute
         from webapp.disk_budget import DiskBudget
-        from webapp.delivery.executor import recover_test_outputs
-        from webapp.delivery.verify import LocalDeliveryError
+        from webapp.tasks.video.delivery.executor import recover_test_outputs
+        from webapp.tasks.video.delivery.verify import LocalDeliveryError
         self.storage={'storage_mode':'test'}
         job=self.create(['metadata','audio_only']);task=self.store.claim(self.store.owner)
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()), \
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()), \
              patch.object(self.store.statistics,'record_file',side_effect=LocalDeliveryError('crash')):
             with self.assertRaises(LocalDeliveryError):
                 self.run_task(task)
@@ -1268,7 +1268,7 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(self.hits.count('/video.mp4'),0)
 
     def test_explicit_mp3_mp4_and_mkv_are_verified(self):
-        from webapp.delivery.verify import inspect
+        from webapp.tasks.video.delivery.verify import inspect
         self.create(['audio_only','video_only','av'],{'audio':{'format':'mp3'},'video':{'container':'mp4'},'av':{'container':'mp4'}})
         _,result=self.execute();self.assertEqual(result['file_count'],3)
         with self.store.connect() as db:
@@ -1304,7 +1304,7 @@ class DeliveryTests(unittest.TestCase):
                         self.assertEqual(response.status_code,200)
 
     def test_sharded_oss_retry_preserves_video_directory_and_object_key(self):
-        from Utils.oss_storage import OSSStorage,OSSUploadError
+        from webapp.tasks.storage.oss import OSSStorage,OSSUploadError
         from web_worker import execute
         self.storage={'storage_mode':'oss','shard_downloads':True,
             'oss_endpoint':'https://oss-cn-hangzhou.aliyuncs.com','oss_bucket':'fixture-bucket',
@@ -1316,11 +1316,11 @@ class DeliveryTests(unittest.TestCase):
             if len(uploads)==1:
                 raise OSSUploadError('fixture upload failure')
         with patch('oss2.Bucket'),patch.object(OSSStorage,'_upload',autospec=True,side_effect=upload), \
-             patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()):
+             patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()):
             with self.assertRaises(OSSUploadError):
                 self.run_task(task)
             self.retry_failed(job,task);self.hits.clear()
-            with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info') as extract:
+            with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info') as extract:
                 self.execute();extract.assert_not_called()
         self.assertEqual(self.hits,[])
         self.assertEqual(len(uploads),2)
@@ -1339,13 +1339,13 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(response.status_code,202,response.json)
 
     def test_upload_failure_reuses_verified_file_without_source_health_penalty(self):
-        from Utils.oss_storage import OSSUploadError
+        from webapp.tasks.storage.oss import OSSUploadError
         from web_worker import execute
         self.storage={'storage_mode':'oss','oss_endpoint':'https://oss-cn-hangzhou.aliyuncs.com',
             'oss_bucket':'fixture-bucket','oss_access_key_id':'fixture-id','oss_access_key_secret':'fixture-secret'}
         job=self.create(['audio_only']);task=self.store.claim(self.store.owner)
         cloud=MagicMock();cloud.upload_files.side_effect=OSSUploadError('fixture upload failure')
-        with patch('Utils.oss_storage.OSSStorage',return_value=cloud),patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()),patch('webapp.request_scheduler.RequestScheduler.outcome') as outcome:
+        with patch('webapp.tasks.storage.oss.OSSStorage',return_value=cloud),patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()),patch('webapp.request_scheduler.RequestScheduler.outcome') as outcome:
             with self.assertRaises(OSSUploadError):self.run_task(task)
             outcome.assert_called_once()
             self.assertTrue(outcome.call_args.kwargs['success'],'network success is independent of local upload failure')
@@ -1356,7 +1356,7 @@ class DeliveryTests(unittest.TestCase):
             Path(paths[0]).resolve().relative_to(Path(root).resolve())
             return [{'key':'fixture/'+Path(paths[0]).name}]
         cloud.upload_files.side_effect=uploaded
-        with patch('Utils.oss_storage.OSSStorage',return_value=cloud),patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info') as extract:
+        with patch('webapp.tasks.storage.oss.OSSStorage',return_value=cloud),patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info') as extract:
             self.execute();extract.assert_not_called()
         self.assertEqual(self.hits,[]);self.assertEqual(self.client.get('/api/jobs/'+job).json['file_count'],1)
 
@@ -1379,7 +1379,7 @@ class DeliveryTests(unittest.TestCase):
         def capture(command,*args,**kwargs):
             if Path(command[0]).stem=='ffmpeg':commands.append(command)
             return run(command,*args,**kwargs)
-        with patch('webapp.delivery.verify.subprocess.run',side_effect=capture):
+        with patch('webapp.tasks.video.delivery.verify.subprocess.run',side_effect=capture):
             task,result=self.execute(info)
         self.assertEqual(result['file_count'],3)
         self.assertEqual(self.hits,['/combined.mp4'])
@@ -1399,7 +1399,7 @@ class DeliveryTests(unittest.TestCase):
             if executor.session.progress.state.get('output_kind')=='subtitle':
                 raise PipelineBusy('shared transfer busy')
             return transmitting(executor,*args,**kwargs)
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()),patch.object(SourceExecution,'transmitting',reserve):
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()),patch.object(SourceExecution,'transmitting',reserve):
             with self.assertRaises(PipelineBusy):self.run_task(task)
         self.assertEqual(self.client.get('/api/jobs/'+job).json['file_count'],0)
         self.retry_failed(job,task);self.hits.clear();self.execute()
@@ -1426,7 +1426,7 @@ class DeliveryTests(unittest.TestCase):
         detail=self.client.get('/api/jobs/'+job).json;self.assertEqual((detail['file_count'],detail['test_file_count']),(1,1))
 
     def test_lost_lease_cannot_publish_or_bill(self):
-        from webapp.delivery import artifacts
+        from webapp.tasks.video.delivery import artifacts
         from webapp.database import tasks
         from webapp.downloads import DownloadLeaseLost
         original=artifacts.pending
@@ -1439,12 +1439,12 @@ class DeliveryTests(unittest.TestCase):
 
     def test_typed_crash_receipt_recovers_complete_but_not_partial_delivery(self):
         from web_worker import execute
-        from webapp.delivery.executor import recover_test_outputs
-        from webapp.delivery.verify import LocalDeliveryError
+        from webapp.tasks.video.delivery.executor import recover_test_outputs
+        from webapp.tasks.video.delivery.verify import LocalDeliveryError
         self.storage={'storage_mode':'test'}
         for kinds,complete in [(['audio_only'],True),(['audio_only','av'],False)]:
             job=self.create(kinds);task=self.store.claim(self.store.owner)
-            with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()),patch.object(self.store.statistics,'record_file',side_effect=LocalDeliveryError('simulated interruption')):
+            with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info',return_value=self.info()),patch.object(self.store.statistics,'record_file',side_effect=LocalDeliveryError('simulated interruption')):
                 with self.assertRaises(LocalDeliveryError):self.run_task(task)
             receipt=next((self.store.directory/'test-downloads'/task['id']).glob('*/.completed-files.json'))
             result=recover_test_outputs(self.store,task['id'],json.loads(receipt.read_text()),receipt.parent)
@@ -1468,7 +1468,7 @@ class DeliveryTests(unittest.TestCase):
                              ('Your account has been rate-limited','account_rate_limit'),
                              ('The YouTube account associated with this video has been terminated','content_restriction')]:
             job=self.create(['audio_only']);task=self.store.claim(self.store.owner)
-            with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',side_effect=yt_dlp.utils.DownloadError(message)),patch('webapp.request_scheduler.RequestScheduler.outcome'):
+            with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info',side_effect=yt_dlp.utils.DownloadError(message)),patch('webapp.request_scheduler.RequestScheduler.outcome'):
                 with self.assertRaises(RuntimeError) as caught:self.run_task(task)
             self.assertEqual(failure_evidence(caught.exception).kind,kind)
             self.assertIsNone(self.download_login_observation())
@@ -1487,7 +1487,7 @@ class DeliveryTests(unittest.TestCase):
             downloader.report_warning('The provided YouTube account cookies are no longer valid')
             self.fail('Cookie rejection must stop the anonymous fallback')
 
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info', autospec=True, side_effect=rejected):
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info', autospec=True, side_effect=rejected):
             with self.assertRaises(YouTubeAuthRequired) as caught:
                 self.run_task(task)
         self.assertEqual(caught.exception.result['state'], 'invalid')
@@ -1504,7 +1504,7 @@ class DeliveryTests(unittest.TestCase):
         import yt_dlp
         self.create(['audio_only'])
         task = self.store.claim(self.store.owner)
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info',
                    side_effect=yt_dlp.utils.DownloadError('Your YouTube account cookies have expired')):
             with self.assertRaises(RuntimeError):
                 self.run_task(task)
@@ -1515,7 +1515,7 @@ class DeliveryTests(unittest.TestCase):
         from webapp.database import youtube_accounts
         self.create(['audio_only'])
         task = self.store.claim(self.store.owner)
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info',
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info',
                    side_effect=yt_dlp.utils.DownloadError('Sign in to confirm you’re not a bot')):
             with self.assertRaises(RuntimeError):
                 self.run_task(task)
@@ -1537,7 +1537,7 @@ class DeliveryTests(unittest.TestCase):
                     content=content.replace('delivery_fixture', 'replaced_fixture')))
             raise yt_dlp.utils.DownloadError('Your YouTube account cookies have expired')
 
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info', side_effect=replaced):
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info', side_effect=replaced):
             with self.assertRaises(RuntimeError):
                 self.run_task(task)
         self.assertIsNone(self.download_login_observation())
@@ -1559,7 +1559,7 @@ class DeliveryTests(unittest.TestCase):
         cloud.put_object.side_effect = upload
         cloud.head_object.side_effect = lambda *args: SimpleNamespace(content_length=len(data['body']), meta=data['metadata'])
         cloud.get_object.return_value.read.side_effect = [b'clip', b'']
-        with patch('webapp.tos_storage.open_tos', return_value=cloud):
+        with patch('webapp.tasks.storage.tos.open_tos', return_value=cloud):
             self.execute()
             with self.store.connect() as db:
                 row = db.execute(select(delivery_artifacts).where(delivery_artifacts.c.job_id == job)).mappings().one()
@@ -1595,7 +1595,7 @@ class DeliveryTests(unittest.TestCase):
         cloud.head_object.side_effect = head
         cloud.put_object.side_effect = upload
         cloud.get_object.return_value = {'Body': BytesIO(b'clip')}
-        with patch('webapp.ks3_storage.open_ks3', return_value=cloud):
+        with patch('webapp.tasks.storage.ks3.open_ks3', return_value=cloud):
             self.execute()
             with self.store.connect() as db:
                 row = db.execute(select(delivery_artifacts).where(delivery_artifacts.c.job_id == job)).mappings().one()
@@ -1613,7 +1613,7 @@ class DeliveryTests(unittest.TestCase):
             row=db.execute(select(delivery_artifacts).where(delivery_artifacts.c.job_id==job)).mappings().one()
             db.execute(delivery_artifacts.update().where(delivery_artifacts.c.id==row['id']).values(storage='oss',object_key='fixture/audio'))
         cloud=MagicMock();cloud.bucket.get_object.return_value.read.side_effect=[b'1234',b'']
-        with patch('Utils.oss_storage.OSSStorage',return_value=cloud):
+        with patch('webapp.tasks.storage.oss.OSSStorage',return_value=cloud):
             response=self.client.get('/api/delivery/files/'+row['id'],headers={'Range':'bytes=0-3'})
             self.assertEqual(response.status_code,206);self.assertEqual(response.data,b'1234');response.close()
             cloud.bucket.get_object.assert_called_once_with('fixture/audio',byte_range=(0,3))

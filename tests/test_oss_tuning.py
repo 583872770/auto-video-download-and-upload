@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from Utils.oss_storage import OSSStorage, validate_oss
+from webapp.tasks.storage.oss import OSSStorage, validate_oss
 
 CONFIG = dict(oss_endpoint='https://oss-cn-hangzhou.aliyuncs.com', oss_bucket='fixture-video',
               oss_access_key_id='fixture', oss_access_key_secret='fixture', oss_prefix='videos')
@@ -21,7 +21,7 @@ class OSSTuningTests(unittest.TestCase):
 
     def test_configurable_upload_verifies_size_and_only_renews_on_new_bytes(self):
         with tempfile.TemporaryDirectory() as directory, patch('oss2.Bucket') as bucket, \
-             patch('oss2.resumable_upload') as upload, patch('Utils.oss_storage.time.time', side_effect=[100, 200]):
+             patch('oss2.resumable_upload') as upload, patch('webapp.tasks.storage.oss.time.time', side_effect=[100, 200]):
             path = Path(directory)/'video.mp4'
             path.write_bytes(b'x'*100)
             reports = []

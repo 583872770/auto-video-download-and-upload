@@ -247,7 +247,7 @@ class HybridTests(unittest.TestCase):
 
     def auth_preflight_job(self):
         from sqlalchemy import select
-        from webapp.jobs import Jobs
+        from webapp.tasks.video.jobs import Jobs
         for store in (self.a, self.b):
             store.fleet.control(store.fleet.id, {'action': 'resume'})
         config = self.a.fleet.local_settings()['config']
@@ -263,7 +263,7 @@ class HybridTests(unittest.TestCase):
 
     def test_network_preflight_retains_job_intent_and_executor_and_can_move_to_peer(self):
         from web_worker import drain
-        from webapp.jobs import Jobs
+        from webapp.tasks.video.jobs import Jobs
         from webapp.youtube_auth import YouTubeAuth, YouTubeAuthRequired
         identity, task_id = self.auth_preflight_job()
         error = YouTubeAuthRequired({'state': 'network_error', 'message': 'Fixture timeout'})
@@ -291,7 +291,7 @@ class HybridTests(unittest.TestCase):
 
     def test_confirmed_login_failure_still_isolates_only_the_failing_executor(self):
         from web_worker import drain
-        from webapp.jobs import Jobs
+        from webapp.tasks.video.jobs import Jobs
         from webapp.youtube_auth import YouTubeAuthRequired
         identity, task_id = self.auth_preflight_job()
         error = YouTubeAuthRequired({'state': 'not_logged_in', 'message': 'Fixture login rejected'})

@@ -2,7 +2,7 @@
 import { groups } from './fields';
 import FieldGroup from './FieldGroup.vue';
 import { useInstances } from '../../stores/instances';
-import { useSettings } from '../../stores/settings';
+import { useSettings } from './store';
 const instances = useInstances();
 const settings = useSettings();
 </script>

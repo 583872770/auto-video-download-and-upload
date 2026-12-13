@@ -7,8 +7,8 @@ from unittest.mock import patch
 from sqlalchemy import select
 from tests.test_scale import ScaleTests
 from webapp.database import delivery_artifacts, delivery_contracts, delivery_runs, dataset_job_profiles, tasks
-from webapp.delivery.artifacts import current, save_contract, storage_config
-from webapp.task_storage import FIELDS, normalize
+from webapp.tasks.video.delivery.artifacts import current, save_contract, storage_config
+from webapp.tasks.storage.configuration import FIELDS, normalize
 
 
 class TaskStorageTests(TestCase):

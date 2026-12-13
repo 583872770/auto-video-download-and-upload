@@ -10,8 +10,8 @@ from unittest.mock import patch
 from sqlalchemy import select
 
 from tests import test_delivery, test_scale, test_statistics
-from webapp.delivery.batches import Dependencies, select_work
-from webapp.delivery.verify import convert, convert_subtitles
+from webapp.tasks.video.delivery.batches import Dependencies, select_work
+from webapp.tasks.video.delivery.verify import convert, convert_subtitles
 from webapp.database import deliveries, delivery_work
 
 
@@ -25,7 +25,7 @@ class CaptionBatchTests(unittest.TestCase):
                 source = Path(tmp) / f'{index}.vtt'
                 source.write_text(f'WEBVTT\n\n00:00:00.000 --> 00:00:00.400\nCaption {index}.\n')
                 pairs.append((source, source.with_suffix('.srt')))
-            with patch('webapp.delivery.verify.subprocess.run', wraps=subprocess.run) as process:
+            with patch('webapp.tasks.video.delivery.verify.subprocess.run', wraps=subprocess.run) as process:
                 self.assertEqual(convert_subtitles(pairs), {})
             self.assertEqual(process.call_count, 1)
             for source, target in pairs:
@@ -133,19 +133,19 @@ class ProcessingBatchTests(unittest.TestCase):
                 self.assertTrue(response.data)
 
     def test_enabling_samples_after_quick_test_reclaim_does_not_publish_partial_sample(self):
-        from webapp.delivery.executor import commit_publications
+        from webapp.tasks.video.delivery.executor import commit_publications
         info = self.fixture()
         def commit(session, items):
             if items[0]['artifact']['kind'] == 'subtitle':
                 self.sample_policy(True)
             return commit_publications(session, items)
-        with patch('webapp.delivery.executor.commit_publications', side_effect=commit):
+        with patch('webapp.tasks.video.delivery.executor.commit_publications', side_effect=commit):
             task, result = self.execute(info)
         self.assertTrue(self.store.get(task['id'])['progress']['_test_files_reclaimed'])
         self.assertEqual(self.client.get(f'/api/jobs/{self.job_id}/samples').json['items'], [])
 
     def test_quick_test_reclaims_media_before_caption_batch_and_registers_once(self):
-        from webapp.delivery.executor import commit_publications
+        from webapp.tasks.video.delivery.executor import commit_publications
         info = self.fixture()
         calls = []
         def commit(session, items):
@@ -157,7 +157,7 @@ class ProcessingBatchTests(unittest.TestCase):
                 self.assertTrue(all(not Path(p).exists() for p in session.output_files))
             calls.append(len(items))
             return commit_publications(session, items)
-        with patch('webapp.delivery.executor.commit_publications', side_effect=commit):
+        with patch('webapp.tasks.video.delivery.executor.commit_publications', side_effect=commit):
             task, result = self.execute(info)
         self.assertEqual(calls, [1, 1, 3])
         self.assertEqual(result['file_count'], 5)
@@ -167,7 +167,7 @@ class ProcessingBatchTests(unittest.TestCase):
         from web_worker import execute
         info = self.fixture()
         task = self.store.claim(self.store.owner)
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info', return_value=info):
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info', return_value=info):
             with patch.object(self.store.statistics, 'record_files', side_effect=RuntimeError('batch commit failed')):
                 with self.assertRaisesRegex(RuntimeError, 'batch commit failed'):
                     self.run_task(task)
@@ -180,7 +180,7 @@ class ProcessingBatchTests(unittest.TestCase):
         hits = list(self.hits)
         self.store.release(task['id'], self.store.owner, 'retry local batch', delay=0)
         local = self.store.claim(self.store.owner, processing=True)
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info', side_effect=AssertionError('source request')):
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info', side_effect=AssertionError('source request')):
             result = execute('download', local['payload'], store=self.store, task_id=local['id'], worker_slot=-2)
         self.assertEqual(result['file_count'], 5)
         self.assertEqual(self.hits, hits)
@@ -192,7 +192,7 @@ class ProcessingBatchTests(unittest.TestCase):
         from webapp.disk_budget import DiskBudget
         info = self.fixture()
         task = self.store.claim(self.store.owner)
-        with patch('webapp.delivery.executor.ParallelYoutubeDL.extract_info', return_value=info):
+        with patch('webapp.tasks.video.delivery.executor.ParallelYoutubeDL.extract_info', return_value=info):
             result = execute('download', task['payload'], store=self.store, task_id=task['id'])
         self.store.finish(task['id'], result=result, worker_id=self.store.owner)
         budget = DiskBudget(self.store.directory, self.store.runtime())

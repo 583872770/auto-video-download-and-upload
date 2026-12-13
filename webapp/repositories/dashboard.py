@@ -60,7 +60,7 @@ def concurrency_inputs(store, config, base, fleet, queue):
         node = fleet.row(db) if fleet else {}
         if fleet:
             from webapp.database import counters, download_lists, job_profiles
-            from webapp.instance_tasks import video_selection
+            from webapp.tasks.instance_selection import video_selection
             selected = db.execute(video_selection(identity)).scalar_one_or_none()
             pending = db.execute(select(counters.c.value).where(
                 counters.c.scope == 'batch:' + selected, counters.c.status == 'queued',

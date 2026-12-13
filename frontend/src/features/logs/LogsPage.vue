@@ -1,14 +1,16 @@
 <script setup lang="ts">
+import ListPagination from '../../components/ListPagination.vue';
+import { useCursorPagination } from '../../composables/cursorPagination';
 import ScopePanel from '../../components/ScopePanel.vue';
 import { computed, onMounted, ref } from 'vue';
 import { storeToRefs } from 'pinia';
 import { api } from '../../api';
 import { usePolling } from '../../composables/polling';
 import { useResource } from '../../composables/resource';
-import TaskLog from '../../components/TaskLog.vue';
+import TaskLog from './TaskLog.vue';
 import { videoStates, type Page } from '../jobs/contracts';
 import { stageLabel } from '../workbench/contracts';
-import { useExecutionRecords, type ExecutionRecord } from '../../stores/executionRecords';
+import { useExecutionRecords, type ExecutionRecord } from './recordsStore';
 const records = useExecutionRecords();
 const { status, view, cursor, history } = storeToRefs(records);
 const query = ref(records.query);
@@ -42,18 +44,15 @@ function restore() {
   resource.clear();
   resource.data.value = records.cached();
 }
+const pagination = useCursorPagination(cursor, history);
 function filter() {
   records.query = query.value;
-  cursor.value = null;
-  history.value = [];
+  pagination.reset();
   restore();
   void refresh();
 }
 function page(next: boolean) {
-  if (next && resource.data.value?.next_cursor) {
-    history.value.push(cursor.value);
-    cursor.value = resource.data.value.next_cursor;
-  } else if (!next) cursor.value = history.value.pop() || null;
+  if (!pagination.move(next, resource.data.value?.next_cursor)) return;
   restore();
   void refresh();
 }
@@ -152,21 +151,16 @@ usePolling(
           </tbody>
         </table>
       </div>
-      <div class="pager">
-        <button
-          id="logs-prev"
-          :disabled="!history.length || resource.loading.value"
-          @click="page(false)"
-        >
-          上一页</button
-        ><button
-          id="logs-next"
-          :disabled="!resource.data.value?.next_cursor || resource.loading.value"
-          @click="page(true)"
-        >
-          下一页
-        </button>
-      </div>
+      <ListPagination
+        label="执行日志分页"
+        id-prefix="logs"
+        :previous="history.length > 0"
+        :next="!!resource.data.value?.next_cursor"
+        :busy="resource.loading.value"
+        @change="page"
+      >
+        第 {{ history.length + 1 }} 页
+      </ListPagination>
     </section>
     <TaskLog
       v-if="selected"

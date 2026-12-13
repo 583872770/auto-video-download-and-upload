@@ -9,7 +9,7 @@ from sqlalchemy import event, select
 from tests import test_scale
 from webapp.database import (notifications, notification_tasks, tasks, instances,
     delivery_requirements, delivery_runs)
-from webapp.instance_tasks import assign
+from webapp.tasks.instance_selection import assign
 from webapp.notifications import settle_task
 
 
@@ -21,7 +21,7 @@ class NotificationTests(unittest.TestCase):
             'urls': urls, 'delivery': {'outputs': outputs or ['video_only', 'audio_only']}}, headers=self.headers)
         self.assertEqual(response.status_code, 201, response.json)
         identity = response.json['id']
-        from webapp.jobs import Jobs
+        from webapp.tasks.video.jobs import Jobs
         Jobs(self.store).control(identity, 'start', self.store.runtime(), {})
         return identity
 
@@ -114,7 +114,7 @@ class NotificationTests(unittest.TestCase):
     def test_source_missing_is_visible_and_acceptance_resolves_it(self):
         job = self.create_job(outputs=['subtitle'])
         task = self.store.claim(self.store.owner, actions=['download'])
-        from webapp.delivery import artifacts
+        from webapp.tasks.video.delivery import artifacts
         with self.store.connect() as db:
             spec = json.loads(db.execute(select(delivery_runs.c.spec).where(delivery_runs.c.task_id == task['id'])).scalar_one())
             key = artifacts.requirement(self.store, db, task['id'], spec, 'subtitle', 'en')
@@ -159,7 +159,7 @@ class NotificationTests(unittest.TestCase):
     def test_manual_retry_stays_action_until_paused_job_can_run(self):
         job = self.create_job()
         task = self.fail()
-        from webapp.jobs import Jobs
+        from webapp.tasks.video.jobs import Jobs
         Jobs(self.store).control(job, 'pause', self.store.runtime(), {})
         response = self.client.post(f'/api/jobs/{job}/redeliver', json={'ids': [task['id']]}, headers=self.headers)
         self.assertEqual(response.status_code, 202, response.json)

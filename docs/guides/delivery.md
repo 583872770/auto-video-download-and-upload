@@ -45,9 +45,9 @@
 
 继续复用 `download_deliveries` / `download_test_files` 作为原子账单回执，以产物语义 ID 去重。产物状态、客户/会话汇总和账单回执在同一个有租约保护的事务中登记。没有另建独立 `delivery_receipts` 表。
 
-`webapp/delivery/contracts.py` 校验要求及语义变体；`executor.py` 合并计划、下载、复用、转换和发布；`verify.py` 校验；`artifacts.py` 负责版本、产物和汇总；`routes.py` 提供交付 API；`storage.py` 代理跨实例文件。没有另建计划器或工作进程，仍使用现有队列、账号池、限流、磁盘预算及本地处理限制。
+视频交付实现在 `webapp/tasks/video/delivery/`。`contracts.py` 校验交付要求及语义变体，`executor.py` 合并计划、下载、复用、转换和发布。`verify.py` 校验文件，`artifacts.py` 记录产物与版本，`storage.py` 代理跨实例文件。交付 API 位于 `webapp/routes/video_delivery.py`。
 
-Vue 交付编辑器位于 `frontend/src/features/delivery/`，任务文件保存编辑器为 `features/jobs/TaskStorageEditor.vue`。任务中心、任务设置、工作台、分类账单与 CSV 使用同一套交付数据。
+Vue 交付要求编辑器位于 `frontend/src/features/jobs/video/delivery/`，任务文件保存编辑器位于 `frontend/src/features/jobs/storage/TaskStorageEditor.vue`。任务中心、任务设置、工作台、分类账单与 CSV 使用同一套交付数据。
 
 ## API
 
