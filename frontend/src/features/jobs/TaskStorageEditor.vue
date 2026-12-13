@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { computed } from 'vue';
+import type { DatasetSourceCapabilities } from '../../bootstrap';
 import type { DeliverySpec } from '../delivery/model';
-import { cloudStorageModes, nemoDeliveryDirectory, storageNames } from './storageChoices';
+import { cloudStorageModes, storageNames } from './storageChoices';
 const storage = defineModel<DeliverySpec['storage']>({ required: true });
 const props = defineProps<{
-  dataset?: boolean;
+  datasetCapability?: DatasetSourceCapabilities;
+  deliveryHint?: string;
   destinationLocked?: boolean;
-  sourceType?: 'huggingface' | 'nemo';
 }>();
 const modes = [
   ['local', '保存到执行实例的磁盘'],
@@ -14,28 +15,22 @@ const modes = [
   ['tos', '上传到火山云 TOS'],
   ['ks3', '上传到金山云 KS3'],
   ['test', '使用测试临时空间，保留处理结果'],
-];
+] as const;
+const dataset = computed(() => Boolean(props.datasetCapability));
+const fixedDirectory = computed(() => props.datasetCapability?.fixedCloudDirectory);
 const availableModes = computed(() =>
-  props.sourceType === 'nemo'
-    ? modes.filter(([mode]) => ['local', 'ks3', 'test'].includes(mode))
-    : modes,
+  modes.filter(([mode]) => props.datasetCapability?.storageModes.includes(mode) ?? true),
 );
 const showLocalPath = computed(
   () =>
     storage.value.storage_mode === 'local' ||
-    (!props.dataset && storage.value.storage_mode !== 'test'),
+    (!dataset.value && storage.value.storage_mode !== 'test'),
 );
 const directory = computed(() =>
   [
     storage.value.path.replace(/[\\/]+$/, ''),
     storage.value.dir.replace(/^[\\/]+|[\\/]+$/g, ''),
-    props.sourceType === 'nemo'
-      ? nemoDeliveryDirectory
-      : props.dataset
-        ? 'huggingface/{任务ID}'
-        : storage.value.shard_downloads
-          ? '{视频ID}'
-          : '',
+    props.datasetCapability?.localDirectory ?? (storage.value.shard_downloads ? '{视频ID}' : ''),
   ]
     .filter(Boolean)
     .join('/'),
@@ -188,7 +183,7 @@ const objectStore = computed(() => (cloud.value === 'ks3' ? 'ks3' : 'tos'));
             maxlength="63"
             :disabled="destinationLocked"
         /></label>
-        <label v-if="sourceType !== 'nemo'"
+        <label v-if="!fixedDirectory"
           >对象前缀<input
             v-model="storage[`${objectStore}_prefix`]"
             maxlength="512"
@@ -229,7 +224,7 @@ const objectStore = computed(() => (cloud.value === 'ks3' ? 'ks3' : 'tos'));
     <div class="storage-preview" aria-label="任务保存位置预览">
       <span>保存位置预览</span
       ><code v-if="showLocalPath"
-        >{{ directory }}/{{ sourceType === 'nemo' ? '{站点相对路径}' : '文件' }}</code
+        >{{ directory }}/{{ dataset ? '{源文件相对路径}' : '文件' }}</code
       ><strong v-if="storage.storage_mode === 'test'"
         >执行实例的测试临时空间 · 完成后自动清理</strong
       >
@@ -237,15 +232,15 @@ const objectStore = computed(() => (cloud.value === 'ks3' ? 'ks3' : 'tos'));
         >{{ cloud }}://{{
           [
             storage[`${cloud}_bucket`] || '{Bucket}',
-            sourceType === 'nemo' ? nemoDeliveryDirectory : storage[`${cloud}_prefix`],
+            fixedDirectory || storage[`${cloud}_prefix`],
             !dataset && storage.shard_downloads ? '{视频ID}' : '',
           ]
             .filter(Boolean)
             .join('/')
-        }}/{{ sourceType === 'nemo' ? '{站点相对路径}' : '文件' }}</code
+        }}/{{ dataset ? '{源文件相对路径}' : '文件' }}</code
       >
-      <small v-if="sourceType === 'nemo' && storage.storage_mode !== 'test'"
-        >按站点原目录交付，metadatas.jsonl 保存在目录树的根部。</small
+      <small v-if="deliveryHint && storage.storage_mode !== 'test'"
+        >{{ deliveryHint }}</small
       >
       <small v-else-if="dataset && storage.storage_mode !== 'test'"
         >保留源文件的相对路径。本地文件保存在实际处理它的实例。</small

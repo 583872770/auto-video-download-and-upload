@@ -5,6 +5,7 @@ from webapp.database import download_instance_tasks as assignments, dataset_jobs
 from webapp.database import instances, settings
 from webapp.datasets.cleanup import enqueue, finish, session_rows
 from webapp.datasets.metrics import session_prefix, start_session
+from webapp.datasets.sources import dataset_source
 from webapp.fleet import DOWNLOAD_ROLES, ONLINE_SECONDS, database_time
 from webapp.instance_tasks import assign, selection
 from webapp.source_admission import DATASET_ACTIVE_STATES, dataset_in_flight, require_dataset_idle, require_video_idle
@@ -12,7 +13,7 @@ from webapp.source_admission import DATASET_ACTIVE_STATES, dataset_in_flight, re
 
 def selected_dataset(db, instance, *, lock=False):
     identity = db.execute(select(assignments.c.job_id)
-        .where(assignments.c.instance_id == instance, assignments.c.task_type.in_(['huggingface', 'nemo']))).scalar_one_or_none()
+        .where(assignments.c.instance_id == instance, assignments.c.dataset_state.is_not(None))).scalar_one_or_none()
     statement = select(jobs).where(jobs.c.id == identity)
     if not identity:
         return None
@@ -23,7 +24,7 @@ def delete_job(db, store, job, confirmation):
     if confirmation != job['name']:
         raise ValueError('请输入完整任务名称确认删除。')
     identity = job['id']
-    selected = (assignments.c.job_id == identity) & assignments.c.task_type.in_(['huggingface', 'nemo'])
+    selected = (assignments.c.job_id == identity) & assignments.c.dataset_state.is_not(None)
     accepting = job['state'] in DATASET_ACTIVE_STATES and not job['paused'] and db.execute(
         select(assignments.c.instance_id).where(selected, assignments.c.dataset_state == 'running').limit(1)
     ).first()
@@ -67,11 +68,10 @@ def requeue_failed(db, job_id, file_seq=None):
 
 def require_current_layout(db, job):
     # 启动和重试共用目录校验，防止旧组学清单再次按过时的路径交付。
-    if job['source_type'] == 'nemo' and job['total']:
-        from webapp.datasets.nemo import LEGACY_LAYOUT_ERROR
+    if job['total']:
         from webapp.datasets.transfer import is_legacy_layout
         if is_legacy_layout(db, job):
-            raise Conflict(LEGACY_LAYOUT_ERROR)
+            raise Conflict(dataset_source(job['source_type']).legacy_error)
 
 
 def retry_file(db, job, file_seq):
@@ -134,7 +134,7 @@ def control(db, store, job, instance, action):
     elif state in ('draft', 'scan_failed'):
         changes.update(state='scanning', scan_until=0)
     db.execute(jobs.update().where(jobs.c.id == identity).values(**changes))
-    assign(db, store, instance, identity, 'nemo' if job['source_type'] == 'nemo' else 'huggingface', dataset_state='running')
+    assign(db, store, instance, identity, job['source_type'], dataset_state='running')
     if not same or selected['dataset_state'] != 'running' or job['paused'] or state not in DATASET_ACTIVE_STATES:
         start_session(db, store, identity, instance, now)
     if node:

@@ -16,6 +16,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.schema import CreateColumn
 from sqlalchemy.sql.expression import ColumnElement
+from webapp.datasets.sources import DATASET_SOURCES
 from webapp.schema_comments import apply_schema_comments
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -272,7 +273,7 @@ download_instance_tasks = Table('download_instance_tasks', metadata,
     Column('task_type', String(16), nullable=False),
     Column('dataset_state', String(16)),
     CheckConstraint("(task_type = 'youtube' AND dataset_state IS NULL) OR "
-                    "(task_type IN ('huggingface', 'nemo') AND dataset_state IS NOT NULL AND "
+                    f"(task_type IN ({', '.join(map(repr, DATASET_SOURCES))}) AND dataset_state IS NOT NULL AND "
                     "dataset_state IN ('paused', 'running', 'stopping'))", name='ck_download_instance_task_source_v2'))
 Index('ix_download_instance_tasks_job', download_instance_tasks.c.job_id, download_instance_tasks.c.task_type)
 dataset_objects = Table('dataset_objects', metadata,

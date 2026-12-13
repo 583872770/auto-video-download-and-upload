@@ -9,6 +9,8 @@ from urllib.parse import quote, unquote, urljoin, urlsplit
 import requests
 from urllib3.exceptions import HTTPError as StreamError
 
+from webapp.datasets.io import TransferError
+
 PORTAL = 'https://portal.nemoarchive.org'
 DIRECTORY = 'https://data.nemoarchive.org/'
 DELIVERY_DIRECTORY = 'nemoarchive/data.nemoarchive.org'
@@ -17,10 +19,8 @@ LEGACY_LAYOUT_ERROR = '此组学任务已按旧目录登记文件，请按方案
 PAGE_SIZE = 1000
 
 
-class NemoError(Exception):
-    def __init__(self, message, *, retry=True):
-        super().__init__(message)
-        self.retry = retry
+class NemoError(TransferError):
+    pass
 
 
 def _request(url, **kwargs):

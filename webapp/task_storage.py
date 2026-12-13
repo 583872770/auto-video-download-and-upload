@@ -41,7 +41,7 @@ def defaults():
     return {**{key: SETTINGS[key].default_value() for key in FIELDS}, 'path': default_root()}
 
 
-def normalize(value=None, previous=None):
+def normalize(value=None, previous=None, *, allowed_modes=STORAGE_MODES, fixed_prefix=False):
     value = dict(value) if isinstance(value, dict) else {} if value is None else value
     if not isinstance(value, dict):
         raise ValueError('请提交有效的任务保存配置。')
@@ -50,6 +50,9 @@ def normalize(value=None, previous=None):
     if set(value) - FIELDS:
         raise ValueError('任务保存配置包含不支持的字段。')
     result = {**defaults(), **(previous or {}), **value}
+    mode = result['storage_mode']
+    if mode not in allowed_modes:
+        raise ValueError('此任务类型不支持所选保存方式。')
     for key in SECRETS:
         if not result[key] and previous:
             result[key] = previous.get(key, '')
@@ -61,8 +64,8 @@ def normalize(value=None, previous=None):
                 raise ValueError(f'{key} 必须为 {low}～{high} 的整数。')
         elif type(raw) is not spec.value_type or isinstance(raw, str) and (len(raw) > 4096 or any(ord(c) < 32 for c in raw)):
             raise ValueError(f'{key} 格式不正确。')
-    if result['storage_mode'] not in STORAGE_MODES:
-        raise ValueError('请选择本地保存、阿里云 OSS、火山云 TOS、金山云 KS3 或测试处理。')
+    if fixed_prefix and mode in CLOUD_MODES:
+        result[mode + '_prefix'] = ''
     result['path'] = result['path'].strip()
     if not result['path']:
         raise ValueError('请填写本任务的保存根目录。')
@@ -71,7 +74,7 @@ def normalize(value=None, previous=None):
             or any(part in ('.', '..') for part in directory.split('/') if part)):
         raise ValueError('任务子目录必须为根目录下的相对路径，不能包含 . 或 ..。')
     result['dir'] = directory.strip('/')
-    validate = CLOUD_VALIDATORS.get(result['storage_mode'])
+    validate = CLOUD_VALIDATORS.get(mode)
     if validate:
         validate(result)
     return result

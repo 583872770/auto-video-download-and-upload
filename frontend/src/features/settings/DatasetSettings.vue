@@ -3,9 +3,10 @@ import { computed, ref, watch } from 'vue';
 import { api } from '../../api';
 import { usePolling } from '../../composables/polling';
 import { constraints } from '../../generated/config';
+import { bootstrap } from '../../bootstrap';
 import { useInstances } from '../../stores/instances';
 import { useSettings } from '../../stores/settings';
-import { datasetConcurrencyKeys, type DatasetSettingsSection } from './fields';
+import type { DatasetSource } from '../jobs/datasets';
 
 interface DatasetCapacity {
   configured_limit: number;
@@ -14,10 +15,10 @@ interface DatasetCapacity {
   memory_limited: boolean;
 }
 
-const props = defineProps<{ sourceType: DatasetSettingsSection }>();
+const props = defineProps<{ sourceType: DatasetSource }>();
 const instances = useInstances();
 const settings = useSettings();
-const key = datasetConcurrencyKeys[props.sourceType];
+const key = bootstrap().datasetSources[props.sourceType].concurrencyKey;
 const manual = computed(() => settings.draft[key] !== 0);
 const capacity = ref<DatasetCapacity>();
 const unavailable = ref(false);

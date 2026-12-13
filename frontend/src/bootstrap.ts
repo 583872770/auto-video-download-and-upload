@@ -1,8 +1,21 @@
+import type { StorageMode } from './features/jobs/storageChoices';
+import type { ConfigKey } from './generated/config';
+
+export interface DatasetSourceCapabilities {
+  storageModes: StorageMode[];
+  defaultMode: StorageMode;
+  localDirectory: string;
+  fixedCloudDirectory: string;
+  concurrentScan: boolean;
+  concurrencyKey: ConfigKey;
+}
+
 export interface Bootstrap {
   csrf: string;
   fleetEnabled: boolean;
   role: 'admin' | 'operator' | 'viewer';
   taskStorageRoot: string;
+  datasetSources: Record<string, DatasetSourceCapabilities>;
 }
 
 export function bootstrap(): Bootstrap {

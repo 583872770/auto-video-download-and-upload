@@ -10,6 +10,8 @@ import { bootstrap } from '../../bootstrap';
 import { useInstances } from '../../stores/instances';
 import { useSettings } from '../../stores/settings';
 import { allFields, type Section } from './fields';
+import { taskSources } from '../jobs/contracts';
+import type { DatasetSource } from '../jobs/datasets';
 import { validate } from './model';
 import ScopePanel from '../../components/ScopePanel.vue';
 import YouTubeSettings from './YouTubeSettings.vue';
@@ -20,10 +22,12 @@ const instances = useInstances(),
   settings = useSettings();
 const boot = bootstrap(),
   admin = boot.role === 'admin';
+const datasetTypes = Object.keys(boot.datasetSources) as DatasetSource[];
 const sections: Array<[Section, string, string]> = [
   ['youtube', 'YouTube', '视频下载、后处理与重试'],
-  ['huggingface', 'Hugging Face', '文件并发与运行状态'],
-  ['nemo', '组学数据', '文件并发与运行状态'],
+  ...datasetTypes.map((source): [Section, string, string] => [
+    source, taskSources[source], '文件并发与运行状态',
+  ]),
   ['maintenance', '通用资源', '磁盘保护、临时空间与诊断'],
 ];
 const section = ref<Section>('youtube'),
@@ -74,7 +78,8 @@ async function save() {
   settings.issues = Object.fromEntries(issues.map((item) => [item.key, item.message]));
   if (issues.length) {
     const key = issues[0]!.key;
-    show(allFields.find((field) => field.key === key)?.section || 'youtube');
+    const dataset = datasetTypes.find((source) => boot.datasetSources[source].concurrencyKey === key);
+    show(dataset || allFields.find((field) => field.key === key)?.section || 'youtube');
     await nextTick();
     const element = document.querySelector<HTMLElement>(`[name="${key}"]`);
     let parent = element?.parentElement;
@@ -174,7 +179,7 @@ onMounted(() => {
             <fieldset :disabled="busy || (!admin && section !== 'maintenance')">
               <YouTubeSettings v-if="section === 'youtube'" />
               <DatasetSettings
-                v-else-if="section === 'huggingface' || section === 'nemo'"
+                v-else-if="section !== 'maintenance'"
                 :key="`${section}:${instances.epoch}`"
                 :source-type="section"
               />

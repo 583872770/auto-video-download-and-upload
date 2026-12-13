@@ -7,9 +7,9 @@ from werkzeug.exceptions import Conflict, Forbidden
 
 from webapp.datasets import io
 from webapp.datasets.activity import file_history, file_page, file_records
+from webapp.datasets.sources import DATASET_SOURCES, dataset_source as source_adapter
 from webapp import task_storage
 from webapp.account_secrets import AccountSecrets
-from webapp.config.schema import DATASET_CONCURRENCY_KEYS
 from webapp.database import (batches, dataset_job_profiles as profiles, dataset_jobs as jobs,
                              dataset_objects as objects, instances)
 from webapp.statistics import stamp
@@ -37,21 +37,14 @@ def field(data, name, limit, *, required=False):
 
 def destination(storage):
     mode = storage['storage_mode']
-    return dict(storage_mode=mode, region=storage[mode + '_region'] if mode in ('tos', 'ks3') else '',
-                bucket=storage[mode + '_bucket'] if mode in task_storage.CLOUD_MODES else '',
-                prefix=storage[mode + '_prefix'] if mode in task_storage.CLOUD_MODES else '')
+    return dict(storage_mode=mode, region=storage.get(mode + '_region', ''),
+                bucket=storage.get(mode + '_bucket', ''), prefix=storage.get(mode + '_prefix', ''))
 
 
 def validate_task_settings(data):
-    if {'instance_id', 'instances', 'parallel', *DATASET_CONCURRENCY_KEYS.values()} & data.keys():
+    concurrency_keys = {source.concurrency_key for source in DATASET_SOURCES.values()}
+    if {'instance_id', 'instances', 'parallel', *concurrency_keys} & data.keys():
         raise ValueError('请在下载工作台或下载实例选择任务，并在实例设置中配置文件并发。')
-
-
-def validate_nemo_storage(source_kind, storage):
-    if source_kind == 'nemo':
-        if storage['storage_mode'] not in ('local', 'ks3', 'test'):
-            raise ValueError('组学数据（NeMO）任务支持本地保存、金山云 KS3 和测试处理。')
-        storage['ks3_prefix'] = ''
 
 
 def register_datasets(app, store):
@@ -77,10 +70,8 @@ def register_datasets(app, store):
         administrator()
         data = form()
         try:
-            if data.get('source_type', 'huggingface') == 'nemo':
-                return jsonify(files=None, bytes=None)
-            return jsonify(io.bucket_info(io.source_id(field(data, 'source', 400, required=True)),
-                                          field(data, 'hf_token', 2048)))
+            adapter = source_adapter(data.get('source_type', 'huggingface'))
+            return jsonify(adapter.preview(lambda *args, **kwargs: field(data, *args, **kwargs)))
         except io.TransferError as error:
             return jsonify(error=str(error)), 502 if error.retry else 400
 
@@ -91,13 +82,14 @@ def register_datasets(app, store):
         validate_task_settings(data)
         identity = uuid.uuid4().hex
         source_kind = data.get('source_type', 'huggingface')
-        if source_kind not in ('huggingface', 'nemo'):
-            raise ValueError('不支持的任务类型。')
-        source = (io.source_id(field(data, 'source', 400, required=True)) if source_kind == 'huggingface'
-                  else 'directory')
-        storage = task_storage.normalize(data.get('storage'))
-        validate_nemo_storage(source_kind, storage)
-        secret = dict(hf_token=field(data, 'hf_token', 2048), storage=storage)
+        adapter = source_adapter(source_kind)
+
+        def read(*args, **kwargs):
+            return field(data, *args, **kwargs)
+
+        source = adapter.source_id(read)
+        storage = adapter.normalize_storage(data.get('storage'))
+        secret = {**adapter.credentials(read, {}), 'storage': storage}
         secrets = AccountSecrets()
         customer = field(data, 'customer', 200, required=True)
         name = field(data, 'name', 100, required=True)
@@ -171,21 +163,21 @@ def register_datasets(app, store):
                 secrets = AccountSecrets()
                 secret = secrets.decrypt(row)
                 previous = storage_settings(row, secret)
-                storage = task_storage.normalize(data.get('storage'), previous)
-                validate_nemo_storage(row['source_type'], storage)
+                adapter = source_adapter(row['source_type'])
+                storage = adapter.normalize_storage(data.get('storage'), previous)
                 # 一个清单的核验结果绑定保存位置，开工后只能更新任务信息和凭据。
-                locked = {'storage_mode', 'path', 'dir', 'oss_endpoint', 'oss_bucket', 'oss_prefix',
-                          'tos_region', 'tos_bucket', 'tos_prefix',
-                          'ks3_endpoint', 'ks3_region', 'ks3_bucket', 'ks3_prefix'}
-                if row['source_type'] == 'nemo':
-                    locked.remove('ks3_prefix')
+                locked = {'storage_mode', 'path', 'dir'}
+                locked.update(key for key in task_storage.FIELDS
+                              if key.endswith(('_endpoint', '_region', '_bucket', '_prefix')))
+                if adapter.fixed_cloud_directory:
+                    locked.difference_update(mode + '_prefix' for mode in adapter.cloud_modes)
                 if row['state'] != 'draft' and any(storage[key] != previous.get(key, '') for key in locked):
                     raise Conflict('任务已经启动。请新建任务以更换保存方式或目标位置。')
                 if row['state'] == 'draft':
-                    source = ('directory' if row['source_type'] == 'nemo'
-                              else io.source_id(field({**row, **data}, 'source', 400, required=True)))
+                    source = adapter.source_id(lambda *args, **kwargs: field({**row, **data}, *args, **kwargs))
                     change.update(destination(storage), source=source)
-                secret = dict(hf_token=field(data, 'hf_token', 2048) or secret.get('hf_token', ''), storage=storage)
+                secret = {**adapter.credentials(lambda *args, **kwargs: field(data, *args, **kwargs), secret),
+                          'storage': storage}
                 change.update(key_id=secrets.key_id, secrets_ciphertext=secrets.encrypt(identity, secret))
                 db.execute(store.db.upsert(profiles, dict(job_id=identity, customer=customer,
                     storage=json.dumps(task_storage.public(storage), ensure_ascii=False)), ['job_id']))

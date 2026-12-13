@@ -3,6 +3,14 @@ import type { CustomerTask } from './contracts';
 
 export type TaskSource = CustomerTask['task_type'];
 
+const datasetUi = {
+  detail: defineAsyncComponent(() => import('./DatasetJobDetail.vue')),
+  form: defineAsyncComponent(() => import('./DatasetJobForm.vue')),
+  adminOnly: true,
+  afterCreateTab: '',
+  createHint: '创建后进入任务详情确认配置，再从下载工作台选择实例并启动。',
+};
+
 export const taskSourceUi = {
   youtube: {
     detail: defineAsyncComponent(() => import('./JobDetail.vue')),
@@ -11,20 +19,8 @@ export const taskSourceUi = {
     afterCreateTab: 'videos',
     createHint: '创建后进入任务详情添加视频，再从下载工作台选择实例并启动。',
   },
-  huggingface: {
-    detail: defineAsyncComponent(() => import('./DatasetJobDetail.vue')),
-    form: defineAsyncComponent(() => import('./DatasetJobForm.vue')),
-    adminOnly: true,
-    afterCreateTab: '',
-    createHint: '创建后进入任务详情确认配置，再从下载工作台选择实例并启动。',
-  },
-  nemo: {
-    detail: defineAsyncComponent(() => import('./DatasetJobDetail.vue')),
-    form: defineAsyncComponent(() => import('./NemoJobForm.vue')),
-    adminOnly: true,
-    afterCreateTab: '',
-    createHint: '配置保存方式后，从下载工作台选择任务并启动。',
-  },
+  huggingface: datasetUi,
+  nemo: datasetUi,
 } satisfies Record<
   TaskSource,
   {

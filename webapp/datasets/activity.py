@@ -139,7 +139,7 @@ def active_files(store, instance, job_id):
             objects.c.owner, objects.c.instance_id, assignments.c.dataset_state).join(assignments,
                 (assignments.c.instance_id == objects.c.instance_id) & (assignments.c.job_id == objects.c.job_id))
             .where(objects.c.instance_id == instance, objects.c.job_id == job_id, objects.c.state == 'running',
-                   objects.c.lease_until > now, assignments.c.task_type.in_(('huggingface', 'nemo')))
+                   objects.c.lease_until > now, assignments.c.dataset_state.is_not(None))
             .order_by(objects.c.seq)).mappings().all()
     samples = live_samples(store, rows)
     files = []

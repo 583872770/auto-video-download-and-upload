@@ -34,6 +34,27 @@ TOS = dict(storage_mode='tos', tos_region='cn-beijing', tos_bucket='customer-buc
 class DatasetPageTests(unittest.TestCase):
     setUp = test_scale.ScaleTests.setUp
 
+    def test_source_storage_capabilities_apply_on_create_and_edit(self):
+        endpoint = '/api/jobs/datasets'
+        with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
+            for source in ('huggingface', 'nemo'):
+                for mode in ('local', 'test'):
+                    with self.subTest(source=source, mode=mode):
+                        response = self.client.post(endpoint, json=dict(source_type=source, source='org/bucket',
+                            customer='Fixture', name=f'{source} {mode}', storage=dict(storage_mode=mode)),
+                            headers=self.headers)
+                        self.assertEqual(response.status_code, 201, response.json)
+                        identity = response.json['id']
+                        self.assertEqual(self.client.get(f'/api/jobs/{identity}').json['storage_mode'], mode)
+                        edited = self.client.post(f'{endpoint}/{identity}/control', json=dict(action='configure',
+                            storage=TOS), headers=self.headers)
+                        self.assertEqual(edited.status_code, 200 if source == 'huggingface' else 400, edited.json)
+            for mode in ('oss', 'tos'):
+                rejected = self.client.post(endpoint, json=dict(source_type='nemo', customer='Fixture',
+                    name='Unsupported mode', storage=dict(storage_mode=mode)), headers=self.headers)
+                self.assertEqual(rejected.status_code, 400, rejected.json)
+                self.assertIn('不支持所选保存方式', rejected.json['error'])
+
     def test_retry_file_preserves_nemo_scan_and_rejects_legacy_layout(self):
         from webapp.datasets.nemo import LEGACY_LAYOUT_ERROR
 

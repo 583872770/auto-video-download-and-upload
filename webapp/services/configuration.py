@@ -1,7 +1,7 @@
 """ConfigurationService operations independent of route registration."""
 from flask import g, has_request_context
-from webapp.config.schema import DATASET_CONCURRENCY_KEYS
 from webapp.config.settings import DEFAULTS, validate_settings
+from webapp.datasets.sources import dataset_source
 
 
 class ConfigurationService:
@@ -26,8 +26,7 @@ class ConfigurationService:
                        instance_id=self.context.fleet.id if self.context.fleet else None)
 
     def dataset_capacity(self, source_type):
-        if source_type not in DATASET_CONCURRENCY_KEYS:
-            raise ValueError('不支持的数据集任务类型。')
+        source = dataset_source(source_type)
         fleet = self.context.fleet
         if fleet and fleet.can_manage and not (has_request_context() and g.fleet_rpc):
             target = self.context.dependencies.selected_id()
@@ -46,7 +45,7 @@ class ConfigurationService:
                 objects.c.lease_until > clock(db, store))).scalar_one()
         config, _ = self.context.settings()
         effective, requested = file_capacity_limits(resource_limits(), config, source_type)
-        return dict(configured_limit=config[DATASET_CONCURRENCY_KEYS[source_type]],
+        return dict(configured_limit=config[source.concurrency_key],
                     effective_limit=effective, inflight=inflight, memory_limited=effective < requested)
 
     def update_config(self, data):

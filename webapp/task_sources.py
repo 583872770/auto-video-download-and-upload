@@ -1,11 +1,13 @@
 """下载来源的任务目录适配器。来源各自维护任务记录和执行模型。"""
 from dataclasses import dataclass
+from functools import partial
 from typing import Callable
 
 from sqlalchemy import and_, literal, or_, select, union_all
 
 from webapp.database import (batches, dataset_delivery_receipts, dataset_jobs, dataset_job_profiles,
                              deliveries, download_lists, job_profiles, test_files)
+from webapp.datasets.sources import DATASET_SOURCES
 
 
 @dataclass(frozen=True)
@@ -72,25 +74,20 @@ def dataset_receipts(statistics, db, scope, start, end):
     return [(ledger.c.size, ledger.c.completed_at, ledger.c.instance_id == scope)]
 
 
+def dataset_adapter(kind):
+    return TaskSource(dataset_jobs, dataset_job_profiles, dataset_job_profiles.c.job_id,
+                      dataset_job_profiles.c.customer,
+                      lambda lifecycle: and_(lifecycle == 'active', dataset_jobs.c.state != 'deleted',
+                                              dataset_jobs.c.source_type == kind),
+                      partial(dataset_details_for, kind), partial(dataset_detail_for, kind), dataset_receipts)
+
+
 SOURCES = {
     'youtube': TaskSource(download_lists, job_profiles, job_profiles.c.id, download_lists.c.customer,
                          lambda lifecycle: and_(job_profiles.c.deleted == 0,
                                                job_profiles.c.archived == int(lifecycle == 'archived')),
                          video_details, video_detail, video_receipts),
-    'huggingface': TaskSource(dataset_jobs, dataset_job_profiles, dataset_job_profiles.c.job_id,
-                             dataset_job_profiles.c.customer,
-                             lambda lifecycle: and_(lifecycle == 'active', dataset_jobs.c.state != 'deleted',
-                                                     dataset_jobs.c.source_type == 'huggingface'),
-                             lambda jobs, db, ids: dataset_details_for('huggingface', jobs, db, ids),
-                             lambda jobs, identity: dataset_detail_for('huggingface', jobs, identity),
-                             dataset_receipts),
-    'nemo': TaskSource(dataset_jobs, dataset_job_profiles, dataset_job_profiles.c.job_id,
-                       dataset_job_profiles.c.customer,
-                       lambda lifecycle: and_(lifecycle == 'active', dataset_jobs.c.state != 'deleted',
-                                               dataset_jobs.c.source_type == 'nemo'),
-                       lambda jobs, db, ids: dataset_details_for('nemo', jobs, db, ids),
-                       lambda jobs, identity: dataset_detail_for('nemo', jobs, identity),
-                       dataset_receipts),
+    **{kind: dataset_adapter(kind) for kind in DATASET_SOURCES},
 }
 
 

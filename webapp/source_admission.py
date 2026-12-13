@@ -36,7 +36,7 @@ def dataset_in_flight(now, instance_ids):
 def active_datasets(now, instance_ids):
     return select(dataset_jobs.c.id, dataset_jobs.c.name, dataset_jobs.c.paused).join(
         assignments, assignments.c.job_id == dataset_jobs.c.id).where(
-        assignments.c.task_type.in_(['huggingface', 'nemo']), assignments.c.instance_id.in_(instance_ids),
+        assignments.c.dataset_state.is_not(None), assignments.c.instance_id.in_(instance_ids),
         dataset_jobs.c.state.in_(DATASET_ACTIVE_STATES),
         or_((dataset_jobs.c.paused == 0) & (assignments.c.dataset_state == 'running'),
             dataset_in_flight(now, instance_ids)))

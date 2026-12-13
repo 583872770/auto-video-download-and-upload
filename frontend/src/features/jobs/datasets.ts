@@ -1,5 +1,9 @@
 import type { TaskStorage } from '../../generated/config';
 import type { StorageMode } from './storageChoices';
+import type { taskSources } from './contracts';
+import { bootstrap } from '../../bootstrap';
+
+export type DatasetSource = Exclude<keyof typeof taskSources, 'youtube'>;
 
 export const datasetEndpoint = '/api/jobs/datasets';
 
@@ -26,8 +30,7 @@ export interface DatasetInstance {
 
 export interface DatasetJob {
   id: string;
-  task_type: 'huggingface' | 'nemo';
-  source_type?: 'huggingface' | 'nemo';
+  task_type: DatasetSource;
   customer: string;
   name: string;
   source: string;
@@ -72,7 +75,9 @@ export function datasetStatus(job: DatasetJob) {
   return (
     {
       draft: '待启动',
-      scanning: job.task_type === 'nemo' && job.total > 0 ? '扫描目录并处理已发现文件' : '生成文件清单',
+      scanning: job.total > 0 && bootstrap().datasetSources[job.task_type].concurrentScan
+        ? '扫描目录并处理已发现文件'
+        : '生成文件清单',
       scan_failed: '清单生成失败',
       transferring: job.storage_mode === 'test' ? '测试处理中' : '传输中',
       finalizing: job.error ? '交付清单待重试' : '生成交付清单',

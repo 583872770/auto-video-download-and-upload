@@ -147,7 +147,13 @@ function closeCreate() {
         </select>
       </label>
       <p>{{ sourceUi.createHint }}</p>
-      <component :is="sourceUi.form" @saved="created" @busy="formBusy = $event" />
+      <component
+        :is="sourceUi.form"
+        :key="newType"
+        v-bind="newType === 'youtube' ? {} : { sourceType: newType }"
+        @saved="created"
+        @busy="formBusy = $event"
+      />
     </WorkspaceDialog>
   </main>
 </template>

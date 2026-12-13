@@ -2,6 +2,8 @@
 import { computed, ref } from 'vue';
 import { RouterLink } from 'vue-router';
 import { api } from '../../api';
+import { bootstrap } from '../../bootstrap';
+import { datasetSourceUi } from '../jobs/datasetSourceUi';
 import {
   datasetBytes,
   datasetEndpoint,
@@ -14,6 +16,8 @@ import { useInstances } from '../../stores/instances';
 const props = defineProps<{ job: DatasetSelection; disabled: boolean }>();
 const emit = defineEmits<{ changed: []; busy: [value: boolean] }>();
 const active = computed(() => ['scanning', 'transferring', 'finalizing'].includes(props.job.state));
+const capabilities = bootstrap().datasetSources;
+const concurrentScan = computed(() => capabilities[props.job.task_type].concurrentScan);
 const error = ref('');
 const instances = useInstances();
 const finished = computed(() => props.job.completed + props.job.failed);
@@ -21,7 +25,7 @@ const showProgress = computed(
   () =>
     props.job.total > 0 &&
     (['transferring', 'finalizing', 'complete', 'failed'].includes(props.job.state) ||
-      (props.job.task_type === 'nemo' && props.job.state === 'scanning')),
+      (concurrentScan.value && props.job.state === 'scanning')),
 );
 const progress = computed(() => (100 * finished.value) / Math.max(1, props.job.total));
 
@@ -53,7 +57,7 @@ async function control(action: 'start' | 'pause' | 'retry') {
     <dl class="dataset-workbench-context">
       <div>
         <dt>来源</dt>
-        <dd>{{ job.source }}</dd>
+        <dd>{{ datasetSourceUi[job.task_type].sourceLabel || job.source }}</dd>
       </div>
       <div>
         <dt>保存方式</dt>
@@ -88,7 +92,7 @@ async function control(action: 'start' | 'pause' | 'retry') {
       <progress id="dataset-file-progress" :value="progress" max="100" />
     </div>
     <p v-else-if="job.state === 'scanning' && !job.paused" class="muted">
-      {{ job.task_type === 'nemo' ? '正在扫描目录，发现文件后开始处理。' : '正在读取文件清单，清单生成后开始传输。' }}
+      {{ concurrentScan ? '正在扫描目录，发现文件后开始处理。' : '正在读取文件清单，清单生成后开始传输。' }}
     </p>
     <p v-if="error || job.error" role="alert" class="form-error">{{ error || job.error }}</p>
     <div class="actions">

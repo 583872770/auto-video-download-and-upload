@@ -1,5 +1,6 @@
 """数据集目的地与任务配置之间的转换，以及本地和 OSS 发布。"""
 from contextlib import closing
+from dataclasses import dataclass
 import errno
 import hashlib
 import json
@@ -8,10 +9,12 @@ import shutil
 import tempfile
 from functools import partial
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Callable
 
 from webapp import task_storage
 from webapp.datasets.cleanup import track_upload, workspace_task
 from webapp.datasets.io import MIB, TransferError, download
+from webapp.datasets.sources import dataset_source
 
 
 def storage_settings(job, secret):
@@ -25,14 +28,11 @@ def storage_settings(job, secret):
 
 def local_root(job, storage, base):
     from Utils.config import video_directory
-    from webapp.datasets.nemo import DELIVERY_DIRECTORY
-
     root = video_directory(storage, base).resolve()
-    return root / DELIVERY_DIRECTORY if job['source_type'] == 'nemo' else root / 'huggingface' / job['id']
+    return root / dataset_source(job['source_type']).local_directory(job['id'])
 
 
 def publish_local(store, settings, job, item, storage, token, guard, received, report):
-    from webapp.datasets import nemo
     from webapp.disk_budget import DiskBudget, DiskPressure
 
     raw = item['path']
@@ -49,10 +49,11 @@ def publish_local(store, settings, job, item, storage, token, guard, received, r
         raise TransferError('本地目标路径包含符号链接，请检查任务目录。', retry=False)
     target.parent.mkdir(parents=True, exist_ok=True)
 
-    is_nemo = job['source_type'] == 'nemo'
-    md5 = item['content_hash'] if is_nemo else ''
+    source = dataset_source(job['source_type'])
+    verify_digest = source.verify_local_digest
+    md5 = item['content_hash'] if verify_digest else ''
     if target.exists():
-        validate_local(target, item, guard, md5, verify_digest=is_nemo)
+        validate_local(target, item, guard, md5, verify_digest=verify_digest)
         return
     # 使用实例共享的临时额度，同盘发布不复制内容。跨盘时在目标磁盘上完成副本后再发布。
     with DiskBudget(store.directory, runtime).lease(
@@ -60,19 +61,15 @@ def publish_local(store, settings, job, item, storage, token, guard, received, r
         lease.check_media_space(target.parent)
         guard()
         temporary = lease.path / 'payload'
-        source_url = None
         report('downloading')
-        if is_nemo:
-            source_url = nemo.download(item, temporary, guard, received)
-        else:
-            download(job, item, token, temporary, received=received)
+        source_url = source.download(job, item, token, temporary, guard, received)
         guard()
         report('saving')
         try:
             os.link(temporary, target)
         except FileExistsError:
             # 旧执行者可能在失去租约前已经发布此清单对象。
-            validate_local(target, item, guard, md5, verify_digest=is_nemo)
+            validate_local(target, item, guard, md5, verify_digest=verify_digest)
             return source_url
         except OSError as error:
             if error.errno != errno.EXDEV and getattr(error, 'winerror', None) != 17:
@@ -80,7 +77,7 @@ def publish_local(store, settings, job, item, storage, token, guard, received, r
             retained = max(int(lease.budget.config.get('min_free_gb', 2)) * 2**30, lease.budget.watermarks[0])
             if shutil.disk_usage(target.parent).free < retained + item['size']:
                 raise DiskPressure('本地目标磁盘空间不足，无法复制文件。') from None
-            prefix = f".frameflow-{job['id']}-" if is_nemo else '.frameflow-'
+            prefix = source.partial_prefix(job['id'])
             with tempfile.NamedTemporaryFile(dir=target.parent, prefix=prefix, suffix='.partial', delete=False) as output:
                 staged = Path(output.name)
             try:
@@ -89,7 +86,7 @@ def publish_local(store, settings, job, item, storage, token, guard, received, r
                 try:
                     os.link(staged, target)
                 except FileExistsError:
-                    validate_local(target, item, guard, md5, verify_digest=is_nemo)
+                    validate_local(target, item, guard, md5, verify_digest=verify_digest)
                     return source_url
             finally:
                 staged.unlink(missing_ok=True)
@@ -258,7 +255,7 @@ def publish_to_ks3(store, settings, job, item, storage, token, guard, received, 
         ks3_storage.checked_publish(client, bucket, key, size, metadata, write)
 
 
-def publish_nemo_to_ks3(store, settings, job, item, storage, guard, received, report):
+def publish_nemo_to_ks3(store, settings, job, item, storage, token, guard, received, report):
     from webapp.datasets import nemo
     from webapp.disk_budget import DiskBudget
     from webapp.ks3_storage import checked_publish, open_ks3, write_file
@@ -288,9 +285,53 @@ def publish_nemo_to_ks3(store, settings, job, item, storage, guard, received, re
     return source_url
 
 
+def probe_tos(job, secret):
+    from webapp.datasets.io import tos_client
+
+    with closing(tos_client(job, secret)) as client:
+        client.head_bucket(job['bucket'])
+
+
+def abort_oss(job, storage, item):
+    from oss2.exceptions import NoSuchUpload
+    from Utils.oss_storage import OSSStorage
+
+    try:
+        target = OSSStorage({**storage, '_task_storage': True})
+        target.bucket.abort_multipart_upload(item['object_key'], item['upload_id'])
+    except NoSuchUpload:
+        pass
+
+
+def abort_tos(job, storage, item):
+    from tos.exceptions import TosServerError
+    from webapp.datasets.io import tos_client
+
+    try:
+        with closing(tos_client(job, {'storage': storage})) as client:
+            client.abort_multipart_upload(job['bucket'], item['object_key'], item['upload_id'])
+    except TosServerError as error:
+        if error.code != 'NoSuchUpload':
+            raise
+
+
+def abort_ks3(job, storage, item):
+    from webapp import ks3_storage
+
+    with closing(ks3_storage.open_ks3(storage)) as client:
+        ks3_storage.abort_upload(client, storage['ks3_bucket'], item['object_key'], item['upload_id'])
+
+
+@dataclass(frozen=True)
+class DatasetDestination:
+    publish: Callable
+    abort: Callable | None = None
+    probe: Callable | None = None
+
+
 DATASET_DESTINATIONS = {
-    'local': publish_local,
-    'oss': publish_to_oss,
-    'tos': publish_to_tos,
-    'ks3': publish_to_ks3,
+    'local': DatasetDestination(publish_local),
+    'oss': DatasetDestination(publish_to_oss, abort_oss),
+    'tos': DatasetDestination(publish_to_tos, abort_tos, probe_tos),
+    'ks3': DatasetDestination(publish_to_ks3, abort_ks3),
 }

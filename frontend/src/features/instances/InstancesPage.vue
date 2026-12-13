@@ -12,6 +12,7 @@ import { useInstances } from '../../stores/instances';
 import { useHeaderStatus } from '../../stores/headerStatus';
 import DownloadTaskPicker from '../workbench/DownloadTaskPicker.vue';
 import { saveTaskSelection } from '../workbench/taskSelection';
+import { taskSources, type CustomerTask } from '../jobs/contracts';
 interface Instance {
   id: string;
   name: string;
@@ -32,7 +33,7 @@ interface Instance {
     id: string;
     name: string;
     customer: string;
-    task_type: 'youtube' | 'huggingface';
+    task_type: CustomerTask['task_type'];
     state?: string;
   } | null;
   concurrency?: { effective_limit: number };
@@ -61,7 +62,7 @@ function selectionLocked(item: Instance) {
 function executionStatus(item: Instance) {
   if (!item.online) return '离线';
   if (item.cleaning_temporary) return '清理临时文件中';
-  if (item.selected_job?.task_type === 'huggingface') {
+  if (item.selected_job && item.selected_job.task_type !== 'youtube') {
     if (item.selected_job.state === 'complete') return '已完成';
     if (item.selected_job.state === 'failed') return '部分文件失败';
     if (item.selected_job.state === 'scan_failed') return '清单生成失败';
@@ -192,7 +193,7 @@ usePolling(
       <p v-if="item.error" class="form-error">{{ item.error }}</p>
       <p>
         <span v-if="item.selected_job" class="badge">{{
-          item.selected_job.task_type === 'huggingface' ? 'Hugging Face' : 'YouTube'
+          taskSources[item.selected_job.task_type]
         }}</span>
         {{
           item.selected_job
@@ -200,7 +201,7 @@ usePolling(
             : '尚未选择任务'
         }}
       </p>
-      <p v-if="item.selected_job?.task_type === 'huggingface'">
+      <p v-if="item.selected_job && item.selected_job.task_type !== 'youtube'">
         在途文件 {{ item.online ? item.transferring : '—' }}
         <template v-if="item.online && item.scanning"> · 正在扫描清单</template>
         · 下载速度
@@ -233,11 +234,7 @@ usePolling(
             path: '/' + path,
             query: { instance_id: item.id },
             hash:
-              path !== 'settings'
-                ? ''
-                : item.selected_job?.task_type === 'huggingface'
-                  ? '#huggingface'
-                  : '#youtube',
+              path === 'settings' ? '#' + (item.selected_job?.task_type ?? 'youtube') : '',
           }"
           >{{ label }}</RouterLink
         >

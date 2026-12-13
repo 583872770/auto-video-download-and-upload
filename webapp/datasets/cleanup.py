@@ -6,13 +6,14 @@ import os
 from pathlib import Path
 import re
 import uuid
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 
 from sqlalchemy import select
 
 from webapp.database import batches, dataset_cleanup as queue, dataset_job_profiles as profiles
 from webapp.database import dataset_file_runs, dataset_jobs as jobs, dataset_objects as objects, settings
 from webapp.datasets.metrics import session_prefix
+from webapp.datasets.sources import dataset_source
 
 
 LOGGER = logging.getLogger(__name__)
@@ -106,7 +107,7 @@ def clear_local_partials(store, job, storage, base):
     def walk_error(error):
         raise error
 
-    prefix = f'.frameflow-{job_id}-' if job['source_type'] == 'nemo' else '.frameflow-'
+    prefix = dataset_source(job['source_type']).partial_prefix(job_id)
     partial = re.compile(re.escape(prefix) + r'[a-z0-9_]{8}\.partial')
     for directory, children, files in os.walk(root, onerror=walk_error):
         parent = Path(directory)
@@ -126,35 +127,9 @@ def clear_local_partials(store, job, storage, base):
                 path.unlink(missing_ok=True)
 
 
-def abort_upload(job, storage, item):
-    if job['storage_mode'] == 'ks3':
-        from webapp import ks3_storage
-        with closing(ks3_storage.open_ks3(storage)) as client:
-            ks3_storage.abort_upload(client, storage['ks3_bucket'], item['object_key'], item['upload_id'])
-        return
-
-    from oss2.exceptions import NoSuchUpload
-    from tos.exceptions import TosServerError
-    from Utils.oss_storage import OSSStorage
-    from webapp.datasets.io import tos_client
-
-    try:
-        if job['storage_mode'] == 'oss':
-            target = OSSStorage({**storage, '_task_storage': True})
-            target.bucket.abort_multipart_upload(item['object_key'], item['upload_id'])
-        else:
-            with closing(tos_client(job, {'storage': storage})) as client:
-                client.abort_multipart_upload(job['bucket'], item['object_key'], item['upload_id'])
-    except NoSuchUpload:
-        pass
-    except TosServerError as error:
-        if error.code != 'NoSuchUpload':
-            raise
-
-
 def clean_next(store, configuration, busy_jobs=lambda: ()):
     from webapp.account_secrets import AccountSecrets
-    from webapp.datasets.destination import storage_settings
+    from webapp.datasets.destination import DATASET_DESTINATIONS, storage_settings
     from webapp.datasets.transfer import clock, current_instance, transaction
     from webapp.disk_budget import DiskBudget
 
@@ -184,7 +159,10 @@ def clean_next(store, configuration, busy_jobs=lambda: ()):
         return
     try:
         if item['upload_id']:
-            abort_upload(job, storage_settings(job, AccountSecrets().decrypt(job)), item)
+            abort = DATASET_DESTINATIONS[job['storage_mode']].abort
+            if abort is None:
+                raise ValueError('此保存方式没有分片清理方法。')
+            abort(job, storage_settings(job, AccountSecrets().decrypt(job)), item)
         else:
             config, base = configuration()
             if not DiskBudget(store.directory, config).cleanup_dataset(workspace_task(job['id'])):

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { isCloudStorage, nemoDeliveryDirectory, storageNames } from './storageChoices';
+import { isCloudStorage, storageNames } from './storageChoices';
 import { computed, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { api } from '../../api';
@@ -11,7 +11,7 @@ import TaskConfirmation from './TaskConfirmation.vue';
 import { jobEndpoint, type CustomerTask } from './contracts';
 import DatasetJobForm from './DatasetJobForm.vue';
 import DatasetFileLogDialog from './DatasetFileLogDialog.vue';
-import NemoJobForm from './NemoJobForm.vue';
+import { datasetSourceUi } from './datasetSourceUi';
 import {
   datasetBytes,
   datasetEndpoint,
@@ -35,10 +35,11 @@ const route = useRoute();
 const props = defineProps<{ initialJob: CustomerTask }>();
 const router = useRouter();
 const deleting = ref(false);
-const admin = !bootstrap().role || bootstrap().role === 'admin';
+const boot = bootstrap();
+const admin = !boot.role || boot.role === 'admin';
 const endpoint = computed(() => datasetEndpoint + '/' + route.params.id);
 const detail = useResource<DatasetJob>();
-if (props.initialJob.task_type === 'huggingface' || props.initialJob.task_type === 'nemo')
+if (props.initialJob.task_type !== 'youtube')
   detail.data.value = props.initialJob;
 const instances = useResource<{ items: DatasetInstance[] }>();
 const files = useResource<{ items: DatasetFile[]; page: number; total_pages: number; total: number }>();
@@ -168,7 +169,7 @@ const rate = computed(() => {
         <p>{{ datasetStatus(job) }} · {{ storageNames[job.storage_mode] }}</p>
         <dl>
           <dt>数据来源</dt>
-          <dd>{{ job.task_type === 'nemo' ? 'data.nemoarchive.org（优先）' : job.source }}</dd>
+          <dd>{{ datasetSourceUi[job.task_type].sourceLabel || job.source }}</dd>
           <template v-if="isCloudStorage(job.storage_mode)"
             ><dt>目标位置</dt>
             <dd>
@@ -176,7 +177,7 @@ const rate = computed(() => {
                 [
                   job.region,
                   job.bucket,
-                  job.task_type === 'nemo' ? nemoDeliveryDirectory : job.prefix,
+                  boot.datasetSources[job.task_type].fixedCloudDirectory || job.prefix,
                 ]
                   .filter(Boolean)
                   .join(' / ')
@@ -190,7 +191,7 @@ const rate = computed(() => {
                 [
                   job.storage.path.replace(/[\\/]+$/, ''),
                   job.storage.dir,
-                  job.task_type === 'nemo' ? nemoDeliveryDirectory : 'huggingface/' + job.id,
+                  boot.datasetSources[job.task_type].localDirectory.replace('{任务ID}', job.id),
                 ]
                   .filter(Boolean)
                   .join('/')
@@ -307,8 +308,7 @@ const rate = computed(() => {
       </section>
       <section v-if="tab === 'settings'" class="card">
         <h2>任务信息与保存设置</h2>
-        <DatasetJobForm v-if="job.task_type === 'huggingface'" :job="job" @saved="saved" />
-        <NemoJobForm v-else :job="job" @saved="saved" />
+        <DatasetJobForm :key="job.id" :source-type="job.task_type" :job="job" @saved="saved" />
         <button class="danger" @click="deleting = true">删除任务</button>
       </section>
       <TaskConfirmation

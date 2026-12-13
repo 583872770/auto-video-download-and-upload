@@ -123,10 +123,6 @@ def default_settings(*, family=None):
 
 # Consumer projections from the shared setting definitions.
 DEFAULTS = default_settings()
-DATASET_CONCURRENCY_KEYS = MappingProxyType({
-    'huggingface': 'dataset_file_concurrency',
-    'nemo': 'nemo_file_concurrency',
-})
 DOWNLOAD_FIELDS = {key for key, spec in SETTINGS.items() if spec.download}
 INTEGER_FIELDS = {key: spec.limits for key, spec in SETTINGS.items() if spec.limits is not None}
 TEXT_FIELDS = {key for key, spec in SETTINGS.items() if spec.value_type is str and not spec.custom}

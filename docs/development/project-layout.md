@@ -37,10 +37,11 @@
 
 ## 下载来源与保存方式
 
-- 在 `webapp/task_sources.py` 登记来源的任务查询、详情定位和交付回执。在 `frontend/src/features/jobs/taskSourceUi.ts` 登记表单与详情组件，共用 `/jobs/<id>` 路由和详情布局。
+- Hugging Face 和 NeMOArchive 共用数据集任务模板。新增同类任务在 `webapp/datasets/sources.py` 注册来源，提供来源配置、清单分页和经过核验的文件下载；按需覆盖去重合并、扫描与下载并行、文件结算和交付清单。任务目录、工作台和实例分配复用注册信息。
+- 在 `frontend/src/features/jobs/datasetSourceUi.ts` 定义来源字段、预览或自定义字段组件。任务创建和编辑共用表单，支持的保存方式及默认目录由后端提供。任务名称和页面入口在 `frontend/src/features/jobs/contracts.ts` 和 `frontend/src/features/jobs/taskSourceUi.ts` 登记。
 - `GET /api/jobs/catalog` 返回任务目录，`GET /api/jobs/<id>` 返回带 `task_type` 的完整任务详情。工作台的 `GET /api/workbench/delivery-speed?source=<来源>` 按来源和实例查询交付速度。
 - 数据集的清单读取、传输、目标发布和计量位于 `webapp/datasets/`。数据集专用的创建、源桶检查、文件清单和控制接口位于 `webapp/routes/datasets.py`。
-- 保存配置由 `webapp/task_storage.py` 校验。视频产物按保存方式派发已核验的本地文件，数据集则由目标发布函数处理分段流及回退。测试处理按来源核验实际内容后结算。
+- 每个任务类型都提供本地保存和测试处理。数据集来源通过 `cloud_modes` 选择支持的云端目标，必要时覆盖对应发布函数，例如 NeMO 的 KS3 原目录交付。新增保存方式在 `webapp/task_storage.py` 定义配置校验，在 `webapp/datasets/destination.py` 注册发布及分片回收，再接入文件保存编辑器。视频产物由视频交付流程派发。
 - 来源执行器用共享 MySQL 租约保护认领和幂等结算，按实际执行实例登记回执。工作台按所选实例显示实时下载、当前会话平均产出和近 24 小时平均交付速度。实时速度从 Redis 读取短期采样，产出由成功结算的字节数计算。
 
 ## 本地目录与清理范围

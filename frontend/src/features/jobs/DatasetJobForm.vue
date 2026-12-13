@@ -5,18 +5,22 @@ import { bootstrap } from '../../bootstrap';
 import { useLeaveGuard } from '../../composables/leaveGuard';
 import TaskStorageEditor from './TaskStorageEditor.vue';
 import { defaultStorage } from '../delivery/model';
-import { datasetBytes, datasetEndpoint, type DatasetJob } from './datasets';
+import { datasetSourceUi } from './datasetSourceUi';
+import { datasetBytes, datasetEndpoint, type DatasetJob, type DatasetSource } from './datasets';
 
-const props = defineProps<{ job?: DatasetJob }>();
+const props = defineProps<{ sourceType: DatasetSource; job?: DatasetJob }>();
 const emit = defineEmits<{ saved: [id: string]; busy: [value: boolean] }>();
 const job = props.job;
+const boot = bootstrap();
+const capability = boot.datasetSources[props.sourceType];
+const sourceUi = datasetSourceUi[props.sourceType];
+const sourceFields = sourceUi.fields ?? [];
 const sourceEditable = !job || job.state === 'draft';
 const form = reactive({
   customer: job?.customer || '',
   name: job?.name || '',
-  source: job?.source || '',
-  storage: { ...defaultStorage(bootstrap().taskStorageRoot), ...job?.storage },
-  hf_token: '',
+  storage: { ...defaultStorage(boot.taskStorageRoot), storage_mode: capability.defaultMode, ...job?.storage },
+  fields: Object.fromEntries(sourceFields.map((field) => [field.name, field.name === 'source' ? job?.source || '' : ''])),
 });
 const baseline = ref(JSON.stringify(form));
 const busy = ref(false),
@@ -44,13 +48,14 @@ async function checkSource() {
   preview.value = await run(() =>
     api.request(datasetEndpoint + '/source', {
       method: 'POST',
-      body: { source: form.source, hf_token: form.hf_token },
+      body: { ...form.fields, source_type: props.sourceType },
     }),
   );
 }
 
 async function save() {
-  const body = { ...form };
+  const { fields, ...values } = form;
+  const body = { ...values, ...fields, source_type: props.sourceType };
   const saved = await run(() =>
     job
       ? api
@@ -62,7 +67,7 @@ async function save() {
       : api.request<{ id: string }>(datasetEndpoint, { method: 'POST', body }),
   );
   if (saved) {
-    form.hf_token = '';
+    for (const field of sourceFields.filter((field) => field.secret)) form.fields[field.name] = '';
     baseline.value = JSON.stringify(form);
     emit('saved', saved.id);
   }
@@ -80,32 +85,31 @@ async function save() {
           >任务名称 *<input v-model="form.name" name="name" required maxlength="100"
         /></label>
       </div>
-      <label class="field"
-        >Hugging Face Bucket *
+      <p v-if="sourceUi.hint" class="muted">{{ sourceUi.hint }}</p>
+      <label v-for="field in sourceFields" :key="field.name" class="field">
+        {{ field.label }}{{ field.required ? ' *' : '' }}
         <input
-          v-model="form.source"
-          name="source"
-          required
-          maxlength="400"
-          :disabled="!sourceEditable"
-          placeholder="组织名/桶名，或完整 Bucket 地址"
+          v-model="form.fields[field.name]"
+          :name="field.name"
+          :type="field.secret ? 'password' : 'text'"
+          :autocomplete="field.secret ? 'new-password' : undefined"
+          :required="field.required"
+          :maxlength="field.limit"
+          :disabled="field.lockedAfterStart && !sourceEditable"
+          :placeholder="field.secret && job ? '留空保留已保存的凭据' : field.placeholder"
           @input="preview = undefined"
         />
       </label>
-      <label class="field"
-        >Hugging Face Token
-        <input
-          v-model="form.hf_token"
-          type="password"
-          autocomplete="new-password"
-          maxlength="2048"
-          :placeholder="job ? '留空保留已保存的 Token' : '公开 Bucket 可留空'"
-          @input="preview = undefined"
-        />
-      </label>
-      <div v-if="sourceEditable" class="actions">
-        <button type="button" :disabled="!form.source.trim()" @click="checkSource">
-          查看源桶规模
+      <component
+        v-if="sourceUi.customFields"
+        :is="sourceUi.customFields"
+        v-model="form.fields"
+        :job="job"
+        :source-editable="sourceEditable"
+      />
+      <div v-if="sourceEditable && sourceUi.previewLabel" class="actions">
+        <button type="button" :disabled="sourceFields.some((field) => field.required && !form.fields[field.name]?.trim())" @click="checkSource">
+          {{ sourceUi.previewLabel }}
         </button>
         <small v-if="preview"
           >约 {{ preview.files?.toLocaleString('zh-CN') ?? '未知' }} 个文件，{{
@@ -115,8 +119,8 @@ async function save() {
       </div>
       <TaskStorageEditor
         v-model="form.storage"
-        dataset
-        source-type="huggingface"
+        :dataset-capability="capability"
+        :delivery-hint="sourceUi.deliveryHint"
         :destination-locked="!sourceEditable"
       />
       <p class="muted">保存后，在「下载工作台」或「下载实例」为实例选择此任务。</p>
