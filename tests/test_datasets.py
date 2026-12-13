@@ -420,11 +420,41 @@ class DatasetPageTests(unittest.TestCase):
             saved = self.client.get(f'/api/jobs/{identity}').json
             self.assertEqual(saved['state'], 'scanning')
             self.assertIn('HTTP 429', saved['error'])
+            self.assertIn('探测目录文件大小', saved['error'])
             self.assertGreaterEqual(saved['scan_retry_at'], before + 175)
             with self.store.connect() as db:
                 self.assertEqual(db.execute(select(dataset_jobs.c.cursor).where(dataset_jobs.c.id == identity))
                                  .scalar_one(), cursor)
             self.assertIsNone(claim(self.store, identity))
+
+    def test_nemo_rate_limit_defers_other_requests_to_same_host(self):
+        from requests import Response
+        from webapp.tasks.datasets.sources import nemo_http as nemo
+
+        pacing = nemo.SourcePacing()
+        token = nemo.source_pacing.set(pacing)
+        try:
+            with patch.object(nemo.time, 'monotonic', return_value=100) as clock:
+                response = Response()
+                response.status_code = 429
+                response.headers['Retry-After'] = '30'
+                response._content_consumed = True
+                with patch.object(nemo.requests, 'get', return_value=response) as request:
+                    with self.assertRaisesRegex(nemo.NemoRateLimited, '读取目录列表'):
+                        nemo._request(nemo.DIRECTORY)
+                    self.assertTrue(pacing.directory_waiting())
+                    with self.assertRaisesRegex(nemo.NemoRateLimited, '下载文件正文') as rejected:
+                        item = nemo._item({'id': 'fixture'}, {'size': 4}, nemo.DIRECTORY + 'file.tgz')
+                        nemo.download(item, self.root / 'file.tgz', Mock())
+                    self.assertEqual(rejected.exception.retry_after, 30)
+                    request.assert_called_once()
+                    pacing.wait(nemo.PORTAL, '读取 Portal 清单')
+                    clock.return_value = 130
+                    self.assertFalse(pacing.directory_waiting())
+                    pacing.wait(nemo.DIRECTORY, '读取目录列表')
+                    self.assertEqual(pacing.next_request['data.nemoarchive.org'], 134)
+        finally:
+            nemo.source_pacing.reset(token)
 
     def test_nemo_download_distinguishes_terminal_http_errors_and_short_transfers(self):
         from webapp.tasks.datasets.sources import nemo_http as nemo
@@ -897,14 +927,18 @@ class DatasetPageTests(unittest.TestCase):
             url = nemo.DIRECTORY + 'nemo_release/nemo_v8.tgz'
             item = nemo._item(scan, {'size': 4}, url)
             save_page(self.store, scan, owner, [item], None)
+            with self.store.connect() as db:
+                db.execute(dataset_objects.update().where(dataset_objects.c.job_id == identity).values(attempts=4))
             work = claim(self.store, identity)
             seq = work[1]['seq']
             error = Response()
             error.status_code = 429
             error.reason = 'Too Many Requests'
             error.headers.update({'Content-Type': 'application/json', 'X-Request-ID': 'nemo-req-17', 'Retry-After': '180'})
-            error.url = url + '?X-Amz-Signature=private-signature'
-            error.request = Request('GET', error.url, headers={'Authorization': 'Bearer private-auth'}).prepare()
+            redirected = 'https://storage.googleapis.com/nemo-public/nemo_v8.tgz'
+            error.url = redirected + '?limit=25&X-Amz-Signature=private-signature'
+            error.request = Request('GET', error.url, headers={'Authorization': 'Bearer private-auth',
+                'Cookie': 'fixture=private-cookie', 'Accept-Encoding': 'identity'}).prepare()
             error._content = b'{"code":"RateLimited","message":"Slow down, token=private-token"}'
             error._content_consumed = True
             with patch.object(nemo.requests, 'get', return_value=error):
@@ -913,7 +947,9 @@ class DatasetPageTests(unittest.TestCase):
             log_url = f'{endpoint}/{identity}/objects/{seq}/log'
             interim = self.client.get(log_url).json
             self.assertEqual(interim['state'], 'queued')
+            self.assertEqual(interim['attempts'], 4)
             self.assertIn('HTTP 429', interim['error'])
+            self.assertIn('下载文件正文', interim['error'])
             self.assertAlmostEqual(interim['retry_at'] - interim['finished_at'], 180, places=2)
             queued = self.client.get(f'{endpoint}/{identity}/objects?state=queued').json['items']
             self.assertEqual(queued[0]['retry_at'], interim['retry_at'])
@@ -921,6 +957,10 @@ class DatasetPageTests(unittest.TestCase):
             detail = next(entry['details'] for entry in interim['logs'] if 'HTTP 429' in entry['message'])
             for expected in ('GET', 'data.nemoarchive.org', 'RateLimited', 'nemo-req-17', 'Retry-After', 'Slow down'):
                 self.assertIn(expected, detail)
+            self.assertIn(f'请求 URL：{redirected}', detail)
+            self.assertIn(f'重定向前 URL：{url}', detail)
+            self.assertIn('查询参数：limit=25 & X-Amz-Signature=[已隐藏]', detail)
+            self.assertIn('请求头：Accept-Encoding=identity', detail)
             self.assertNotIn('private-', json.dumps(interim, ensure_ascii=False))
             self.assertTrue(any('秒后重新参与领取' in entry['message'] for entry in interim['logs']))
 
@@ -937,7 +977,9 @@ class DatasetPageTests(unittest.TestCase):
             retries = self.client.get(log_url).json
             self.assertEqual(retries['state'], 'complete')
             self.assertTrue(any('HTTP 429' in entry['message'] for entry in retries['logs']))
-            self.assertTrue(any('第 2 次尝试' in entry['message'] for entry in retries['logs']))
+            self.assertTrue(any('第 5 次尝试' in entry['message'] for entry in retries['logs']))
+            success = next(entry['details'] for entry in retries['logs'] if entry['message'] == 'NeMO 下载源文件（HTTP 200）')
+            self.assertIn(f'请求 URL：{url}', success)
             self.assertNotIn('private-', json.dumps(retries, ensure_ascii=False))
 
     def test_delete_nemo_local_delivery_preserves_shared_and_unmanaged_files(self):

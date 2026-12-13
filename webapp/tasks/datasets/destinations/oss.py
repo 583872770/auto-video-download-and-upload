@@ -5,6 +5,7 @@ import requests
 
 from webapp.tasks.datasets.cleanup import multipart, track_upload, workspace_task
 from webapp.tasks.datasets.errors import TransferError
+from webapp.tasks.datasets.external_log import observe_session, record_failure
 from webapp.tasks.datasets.sources import huggingface, huggingface_ranges as ranges
 from webapp.tasks.storage.workspace import MIB
 
@@ -61,8 +62,6 @@ def publish_oss(bucket, key, job, item, token, guard, store, settings, storage, 
     except oss2.exceptions.OssError as error:
         if not oss_existing(bucket, key, item):
             raise
-        from webapp.tasks.datasets.external_log import record_failure
-
         record_failure('OSS 上传异常，已重新核对目标对象', error)
     if not oss_existing(bucket, key, item):
         raise TransferError('上传完成后未找到 OSS 对象。')
@@ -72,6 +71,7 @@ def publish_to_oss(store, settings, job, item, storage, token, guard, received, 
     from webapp.tasks.storage.oss import OSSStorage
 
     target = OSSStorage({**storage, '_task_storage': True})
+    observe_session(getattr(getattr(target.bucket, 'session', None), 'session', None), 'OSS 请求')
     key = '/'.join(filter(None, (target.prefix, item['path'])))
     publish_oss(target.bucket, key, job, item, token, guard, store, settings, storage, received, report)
 

@@ -35,7 +35,7 @@ class DatasetSource:
     def preview(self, read):
         return dict(files=None, bytes=None)
 
-    def page(self, job, secret):
+    def page(self, job, secret, *, guard=None):
         raise NotImplementedError
 
     def scan_result(self, cursor):

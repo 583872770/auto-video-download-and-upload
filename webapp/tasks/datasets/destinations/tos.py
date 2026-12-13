@@ -9,7 +9,7 @@ import requests
 
 from webapp.tasks.datasets.cleanup import multipart, track_upload, workspace_task
 from webapp.tasks.datasets.errors import TransferError
-from webapp.tasks.datasets.external_log import record_failure
+from webapp.tasks.datasets.external_log import observe_session, record_failure
 from webapp.tasks.datasets.sources import huggingface, huggingface_ranges as ranges
 from webapp.tasks.storage.tos import object_key, open_tos, write_file
 from webapp.tasks.storage.workspace import MIB
@@ -21,7 +21,9 @@ def publish_to_tos(store, settings, job, item, storage, token, guard, received, 
     track = partial(track_upload, store, job)
 
     def open_client():
-        return tos_client(job, {'storage': storage})
+        client = tos_client(job, {'storage': storage})
+        observe_session(getattr(client, 'session', None), 'TOS 请求')
+        return client
 
     with closing(open_client()) as client:
         if existing(client, job, item):

@@ -1,16 +1,20 @@
 """读取 NeMOArchive 门户和文件目录，校验下载大小及 MD5。"""
 import hashlib
+import math
+import time
+from contextvars import ContextVar
 from email.utils import parsedate_to_datetime
 from html import unescape
 import json
 import re
+from threading import Lock
 from urllib.parse import quote, unquote, urljoin, urlsplit
 
 import requests
 from urllib3.exceptions import HTTPError as StreamError
 
 from webapp.tasks.datasets.errors import TransferError, retry_after_seconds, source_http_error, source_network_error
-from webapp.tasks.datasets.external_log import record_failure
+from webapp.tasks.datasets.external_log import record_failure, record_request
 
 PORTAL = 'https://portal.nemoarchive.org'
 DIRECTORY = 'https://data.nemoarchive.org/'
@@ -24,20 +28,86 @@ class NemoError(TransferError):
     pass
 
 
-def _http_error(response):
+class NemoRateLimited(NemoError):
+    pass
+
+
+source_pacing = ContextVar('nemo_source_pacing', default=None)
+
+
+class SourcePacing:
+    def __init__(self):
+        self.lock = Lock()
+        self.next_request = {}
+        self.cooldowns = {}
+        self.intervals = {}
+        self.relax_after = {}
+
+    def directory_waiting(self):
+        with self.lock:
+            return self.cooldowns.get(urlsplit(DIRECTORY).hostname, 0) > time.monotonic()
+
+    def wait(self, url, operation, guard=None):
+        host = urlsplit(url).hostname
+        while True:
+            if guard:
+                guard()
+            with self.lock:
+                now = time.monotonic()
+                cooldown = math.ceil(self.cooldowns.get(host, 0) - now)
+                if cooldown > 0:
+                    raise NemoRateLimited(f'NeMO 源站限流等待中（{operation}）。', retry_after=cooldown)
+                remaining = self.next_request.get(host, 0) - now
+                if remaining <= 0:
+                    interval = self.intervals.get(host, 2)
+                    # 稳定运行后逐步缩短请求间隔，避免一次限流长期压低吞吐。
+                    if interval > 2 and now >= self.relax_after[host]:
+                        interval /= 2
+                        self.intervals[host] = interval
+                        self.relax_after[host] = now + 300
+                    self.next_request[host] = now + interval
+                    return
+            time.sleep(min(remaining, 0.25))
+
+    def limit(self, url, delay):
+        host = urlsplit(url).hostname
+        with self.lock:
+            now = time.monotonic()
+            previous = self.cooldowns.get(host, 0)
+            if previous <= now:
+                self.intervals[host] = min(16, 2 * self.intervals.get(host, 2))
+            self.cooldowns[host] = max(previous, now + delay)
+            self.relax_after[host] = self.cooldowns[host] + 300
+
+
+def _wait(url, operation, guard=None):
+    pacing = source_pacing.get()
+    if pacing is not None:
+        pacing.wait(url, operation, guard)
+
+
+def _http_error(response, url, operation):
+    if response.status_code == 429:
+        delay = retry_after_seconds(response) or 45
+        pacing = source_pacing.get()
+        if pacing is not None:
+            pacing.limit(url, delay)
+        return NemoRateLimited(f'NeMO 源站请求过于频繁（HTTP 429，{operation}）。', retry_after=delay)
     return source_http_error('NeMO 源站', response, access_hint='请检查该资源是否公开',
                              missing_hint='请核对源站清单', error_type=NemoError)
 
 
-def _request(url, **kwargs):
+def _request(url, *, guard=None):
+    operation = '读取目录列表' if url.startswith(DIRECTORY) else '读取 Portal 清单'
+    _wait(url, operation, guard)
     try:
-        response = requests.get(url, timeout=(10, 60), **kwargs)
+        response = requests.get(url, timeout=(10, 60))
     except requests.RequestException as error:
         raise source_network_error('NeMO 源站', error, error_type=NemoError) from error
     if response.status_code == 200:
         return response
     with response:
-        raise _http_error(response)
+        raise _http_error(response, url, operation)
 
 
 def _safe(value, limit=4096):
@@ -97,7 +167,7 @@ def merge_sources(previous, entry):
     return dict(content_hash=meta['md5'], source_meta=json.dumps(meta, ensure_ascii=False))
 
 
-def portal_page(job):
+def portal_page(job, *, guard=None):
     cursor = json.loads(job['cursor']) if job.get('cursor') else {}
     fields = ','.join(('file.file_id', 'file.name', 'file.file_access', 'file.format', 'file.size',
                        'file.md5', 'file.data_type', 'sample.modality', 'study.project_name', 'file.gs'))
@@ -106,7 +176,7 @@ def portal_page(job):
     if after:
         filters = {'op': 'gt', 'content': {'field': 'file.file_id', 'value': after}}
         query += '&filters=' + quote(json.dumps(filters), safe='')
-    payload = _request(query).json()['data']
+    payload = _request(query, guard=guard).json()['data']
     hits = payload.get('hits', [])
     total = payload['pagination']['total']
     if not hits and total:
@@ -156,60 +226,66 @@ def _decimal_size(value):
     return None
 
 
-def _probe_http_error(response, portal):
+def _probe_http_error(response, url, operation, portal):
     if portal and response.status_code in (401, 403, 404, 410):
         return NemoError(f'Portal 文件没有可确认的方案二原始路径（目录站 HTTP {response.status_code}），'
                          '请核对原始文件是否公开且仍在目录中。', retry=False)
-    return _http_error(response)
+    return _http_error(response, url, operation)
 
 
 def _probe_size(url, guard=None, *, portal=False):
-    operation = 'NeMO 核对 Portal 原始路径' if portal else 'NeMO 探测文件大小'
+    stage = '核对 Portal 原始路径' if portal else '探测目录文件大小'
+    operation = f'NeMO {stage}'
     headers = {'Accept-Encoding': 'identity'}
     if guard:
         guard()
     try:
+        _wait(url, stage, guard)
         with requests.head(url, timeout=(10, 30), allow_redirects=True,
                            headers=headers) as response:
             if response.status_code == 200:
                 size = _decimal_size(response.headers.get('Content-Length'))
                 if size is not None:
+                    record_request(operation, response=response, url=url, method='HEAD', headers=headers)
                     return size, response.headers.get('Last-Modified')
-            record_failure(operation + '：HEAD 未取得文件大小', response=response, url=url, method='HEAD')
+            record_failure(operation + '：HEAD 未取得文件大小', response=response, url=url, method='HEAD', headers=headers)
             if response.status_code in (401, 404, 410):
-                raise _probe_http_error(response, portal)
+                raise _probe_http_error(response, url, stage, portal)
             if response.status_code in (429, 503) and retry_after_seconds(response):
-                raise _http_error(response)
+                raise _http_error(response, url, stage)
     except requests.exceptions.SSLError as error:
-        record_failure(operation + '失败', error, url=url, method='HEAD')
+        record_failure(operation + '失败', error, url=url, method='HEAD', headers=headers)
         raise source_network_error('NeMO 源站', error, error_type=NemoError) from error
     except requests.RequestException as error:
-        record_failure(operation + '失败', error, url=url, method='HEAD')
+        record_failure(operation + '失败', error, url=url, method='HEAD', headers=headers)
 
     # 目录中的 K/M/G 数字是近似值。HEAD 不可用时仅探测首字节，关闭响应而不读正文。
     if guard:
         guard()
+    headers = {**headers, 'Range': 'bytes=0-0'}
     try:
+        _wait(url, stage, guard)
         with requests.get(url, timeout=(10, 30), stream=True,
-                          headers={**headers, 'Range': 'bytes=0-0'}) as response:
+                          headers=headers) as response:
             range_header = response.headers.get('Content-Range', '')
+            size = None
             if response.status_code == 206:
                 match = re.fullmatch(r'bytes 0-0/([0-9]+)', range_header, flags=re.I)
                 size = _decimal_size(match[1]) if match else None
-                if size:
-                    return size, response.headers.get('Last-Modified')
+                size = size or None
             elif response.status_code == 200 and not range_header:
                 size = _decimal_size(response.headers.get('Content-Length'))
-                if size is not None:
-                    return size, response.headers.get('Last-Modified')
             elif response.status_code == 416 and range_header.lower() == 'bytes */0':
-                return 0, response.headers.get('Last-Modified')
-            record_failure(operation + '失败', response=response, url=url, method='GET')
+                size = 0
+            if size is not None:
+                record_request(operation, response=response, url=url, method='GET', headers=headers)
+                return size, response.headers.get('Last-Modified')
+            record_failure(operation + '失败', response=response, url=url, method='GET', headers=headers)
             if response.status_code not in (200, 206, 416):
-                raise _probe_http_error(response, portal)
+                raise _probe_http_error(response, url, stage, portal)
             raise NemoError(f'NeMO 目录站未返回可核验的文件大小（HTTP {response.status_code}）。')
     except requests.RequestException as error:
-        record_failure(operation + '失败', error, url=url, method='GET')
+        record_failure(operation + '失败', error, url=url, method='GET', headers=headers)
         raise source_network_error('NeMO 源站', error, error_type=NemoError) from error
 
 
@@ -230,13 +306,13 @@ def confirm_portal_path(item, guard):
     item['source_meta'] = json.dumps(meta, ensure_ascii=False)
 
 
-def directory_page(job):
+def directory_page(job, *, guard=None):
     state = json.loads(job['cursor']) if job.get('cursor') else {'queue': [DIRECTORY]}
     queue = list(state.get('queue') or [DIRECTORY])
     if not queue:
         return [], None
     cursor = queue.pop(0)
-    response = _request(cursor)
+    response = _request(cursor, guard=guard)
     entries = []
     seen = set(queue)
     directory_rows = re.findall(r'<tr[^>]*>(.*?)</tr>', response.text, flags=re.I | re.S)
@@ -260,21 +336,21 @@ def directory_page(job):
         modified = re.search(r'\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}', row)
         size = _decimal_size(size_text)
         if size is None:
-            size, _ = _probe_size(url)
+            size, _ = _probe_size(url, guard)
         entries.append(_item(job, {'size': size, 'last_modified': modified.group() if modified else ''}, url))
     return entries, json.dumps({'queue': queue}) if queue else None
 
 
-def page(job):
+def page(job, *, guard=None):
     cursor = json.loads(job['cursor']) if job.get('cursor') else {}
     if cursor.get('source') == 'portal':
-        return portal_page(job)
+        return portal_page(job, guard=guard)
     try:
-        return directory_page(job)
+        return directory_page(job, guard=guard)
     except NemoError as error:
         if cursor or not error.retry or error.retry_after:
             raise
-        return portal_page(job)
+        return portal_page(job, guard=guard)
 
 
 def read_range(item, offset, size, guard, received=None):
@@ -301,15 +377,18 @@ def download(item, path, guard, received=None):
     meta = json.loads(item['source_meta'])
     expected = meta.get('md5')
     failures = []
+    headers = {'Accept-Encoding': 'identity'}
     for url in meta.get('source_urls') or [meta['source_url']]:
         digest = hashlib.md5(usedforsecurity=False)
         remaining = item['size']
+        response = None
         try:
-            with requests.get(url, headers={'Accept-Encoding': 'identity'}, stream=True,
-                              timeout=(10, 60)) as response:
+            _wait(url, '下载文件正文', guard)
+            with requests.get(url, headers=headers, stream=True, timeout=(10, 60)) as response:
                 if response.status_code != 200:
-                    record_failure('NeMO 下载源文件失败', response=response, url=url, method='GET', received=0)
-                    raise _http_error(response)
+                    record_failure('NeMO 下载源文件失败', response=response, url=url, method='GET', headers=headers, received=0)
+                    raise _http_error(response, url, '下载文件正文')
+                record_request('NeMO 下载源文件', response=response, url=url, method='GET', headers=headers)
                 with path.open('wb') as output:
                     for chunk in response.raw.stream(1024 * 1024, decode_content=False):
                         guard()
@@ -329,9 +408,11 @@ def download(item, path, guard, received=None):
             item['verified_md5'] = actual
             return url
         except (requests.RequestException, StreamError) as error:
-            record_failure('NeMO 下载源文件失败', error, url=url, method='GET', received=item['size'] - remaining)
+            record_failure('NeMO 下载源文件失败', error, response=response, url=url, method='GET', headers=headers,
+                           received=item['size'] - remaining)
             failures.append(source_network_error('NeMO 源站', error, error_type=NemoError))
         except NemoError as error:
             failures.append(error)
     # 任一已登记的镜像有机会恢复，就采用可恢复的失败重排以及最长的源站等待时间。
-    raise max(reversed(failures), key=lambda failure: (failure.retry, failure.retry_after))
+    raise max(reversed(failures),
+              key=lambda failure: (isinstance(failure, NemoRateLimited), failure.retry, failure.retry_after))

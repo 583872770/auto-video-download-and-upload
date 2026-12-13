@@ -32,6 +32,10 @@ class KS3StorageTests(unittest.TestCase):
         self.assertNotIn('fixture-secret', entry['details'])
 
     def test_ks3_wire_headers_and_seekable_multipart_payloads(self):
+        from webapp.tasks.datasets.activity import FileActivity
+        from webapp.tasks.datasets.destinations.ks3 import observe_ks3
+        from webapp.tasks.datasets.external_log import collect
+
         config = dict(ks3_endpoint='https://ks3-jr-beijing.ksyuncs.com', ks3_region='JR_BEIJING',
                       ks3_access_key_id='fixture', ks3_access_key_secret='secret')
         requests = []
@@ -59,9 +63,11 @@ class KS3StorageTests(unittest.TestCase):
             return AWSResponse(request.url, 200, headers or {}, raw)
 
         track = Mock()
+        activity = FileActivity()
         with closing(ks3_storage.open_ks3(config)) as client, \
              patch.object(client._endpoint.http_session, 'send', side_effect=send), \
-             patch.object(ks3_storage, 'PART_SIZE', 3):
+             patch.object(ks3_storage, 'PART_SIZE', 3), collect(activity):
+            observe_ks3(client)
             source = BytesIO(b'abcdef')
 
             def read(offset, size):
@@ -70,6 +76,12 @@ class KS3StorageTests(unittest.TestCase):
             ks3_storage.write_object(client, 'fixture-bucket', 'data/file', 6, read,
                                      lambda: None, {'hf-xet-hash': 'fixture-hash'}, None, track=track)
         self.assertEqual(len(requests), 4)
+        details = [entry['details'] for entry in activity.snapshot()['logs'] if entry['message'] == '金山云 KS3 请求']
+        self.assertEqual(len(details), 4)
+        self.assertIn('请求 URL：https://fixture-bucket.ks3-jr-beijing.ksyuncs.com/data/file', details[1])
+        self.assertIn('partNumber=1', details[1])
+        self.assertIn('uploadId=[已隐藏]', details[1])
+        self.assertNotIn('Authorization', ''.join(details))
         track.assert_called_once_with('data/file', 'fixture')
         track.return_value.assert_called_once_with()
 

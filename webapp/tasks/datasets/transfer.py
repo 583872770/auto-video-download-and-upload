@@ -5,6 +5,7 @@ import time
 import uuid
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
+from contextvars import copy_context
 
 from sqlalchemy import and_, or_, select
 
@@ -23,6 +24,7 @@ from webapp.tasks.datasets.external_log import collect, record_failure, secret_v
 from webapp.tasks.datasets.destinations import DATASET_DESTINATIONS, storage_settings
 from webapp.tasks.datasets.destinations.placeholders import save_placeholder, verify_test
 from webapp.tasks.datasets.sources import dataset_source
+from webapp.tasks.datasets.sources.nemo_http import NemoRateLimited, SourcePacing, source_pacing
 from webapp.tasks.datasets.cleanup import clean_next
 from webapp.tasks.storage.configuration import CLOUD_MODES
 
@@ -295,11 +297,13 @@ def settle(store, job, item, owner, error=None, *, space=False, destination_bloc
                 except OSError as failure:
                     space = is_disk_full(failure)
                     error = TransferError('等待当前实例的磁盘空间。' if space else '无法写入测试空文件，请检查保存目录。')
+        rate_limited = isinstance(error, NemoRateLimited)
+        unspent_attempt = space or destination_blocked or stopped or rate_limited
         if stopped:
             state = 'queued'
         elif error is None:
             state = 'complete'
-        elif space or destination_blocked or (error.retry and item['attempts'] < 5):
+        elif unspent_attempt or (error.retry and item['attempts'] < 5):
             state = 'queued'
         else:
             state = 'failed'
@@ -314,7 +318,7 @@ def settle(store, job, item, owner, error=None, *, space=False, destination_bloc
         values = dict(
             state=state, owner=None, lease_until=0,
             instance_id=None if stopped else instance,
-            available_at=retry_at, attempts=item['attempts'] - int(space or destination_blocked or stopped), error=message)
+            available_at=retry_at, attempts=item['attempts'] - int(unspent_attempt), error=message)
         if meta is not None and state in ('complete', 'failed'):
             meta['downloaded_at'] = int(stamp)
             if source_url:
@@ -331,6 +335,8 @@ def settle(store, job, item, owner, error=None, *, space=False, destination_bloc
             outcome = '目标位置需要处理，文件已返回待领取队列。'
         else:
             outcome = f'本次执行结束，文件将在 {int(values["available_at"] - stamp)} 秒后重新参与领取。'
+            if rate_limited:
+                outcome += '限流等待不占用自动重试次数。'
         save_file_run(db, store, item, activity, stamp, outcome, error=message)
         if state == 'complete':
             # 租约已在同一事务内校验。回执跟随成功结算提交，由实际完成的实例记账。
@@ -413,7 +419,7 @@ def run_one(store, settings, claimed, received=None, cancellation=None, activity
                 destination = DATASET_DESTINATIONS.get(mode)
                 if destination and destination.probe and job['cursor'] is None:
                     destination.probe(job, secret)
-                entries, cursor = source.page(job, secret)
+                entries, cursor = source.page(job, secret, guard=guard)
                 guard()
                 save_page(store, job, owner, entries, cursor)
                 return
@@ -492,6 +498,9 @@ def start_worker(store, settings):
         with file_lock(store.directory / 'dataset-worker.lock') as owned:
             if not owned:
                 return
+            # 一个实例的清单和文件线程共享源站请求节奏。
+            pacing = SourcePacing()
+            source_pacing.set(pacing)
             meter = metrics.DownloadMeter()
             next_sample = 0
             had_activity = False
@@ -511,7 +520,8 @@ def start_worker(store, settings):
                 def submit(work):
                     job, item, owner = work
                     activity = FileActivity(item['started_at']) if item is not None else None
-                    future = pool.submit(run_one, store, settings, work, meter.received, cancellation, activity)
+                    future = pool.submit(copy_context().run, run_one, store, settings, work,
+                                         meter.received, cancellation, activity)
                     pending[future] = job['id']
                     if activity is not None:
                         activities[future] = (owner, activity)
@@ -568,7 +578,11 @@ def start_worker(store, settings):
                                     if work:
                                         scan_future = submit(work)
                             used = len(pending) - int(scan_future in pending)
+                            # 目录站退避期间先留在队列，避免重复领取、申请空间和结算。
+                            uses_nemo_source = selected.source_type == 'nemo' and selected.state != 'finalizing'
                             for _ in range(capacity - used):
+                                if uses_nemo_source and pacing.directory_waiting():
+                                    break
                                 with pending_lock:
                                     work = claim(store, selected.id, scan=False if streaming_scan else None)
                                     if work is None:

@@ -51,6 +51,7 @@ usePolling(following, load, 3000);
       <p v-if="result.error" :class="result.retry_at ? 'muted' : 'form-error'" :role="result.retry_at ? 'status' : 'alert'">
         {{ datasetFileNotice(result) }}
       </p>
+      <p v-if="result.logs.length" class="muted">请求详情会隐藏签名、凭据和未公开的参数值。</p>
       <DatasetFileLog :entries="result.logs" :live="result.live" expanded />
     </template>
     <p v-else-if="activity.loading.value" role="status">正在读取日志…</p>

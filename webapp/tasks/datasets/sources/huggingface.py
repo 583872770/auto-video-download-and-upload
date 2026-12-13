@@ -1,12 +1,12 @@
 """Hugging Face Bucket 配置、清单和 Xet 下载。"""
 import hashlib
 import re
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import requests
 
 from webapp.tasks.datasets.errors import TransferError, source_http_error, source_network_error
-from webapp.tasks.datasets.external_log import record_failure
+from webapp.tasks.datasets.external_log import record_failure, record_request
 from webapp.tasks.datasets.sources.base import DatasetSource
 from webapp.tasks.storage.tos import object_key
 from webapp.tasks.storage.workspace import MIB
@@ -83,6 +83,8 @@ def download(job, item, token, path, *, received=None):
         path.touch()
         return
     api = HfApi(endpoint=HF)
+    url = f'{HF}/buckets/{job["source"]}/resolve/{quote(item["path"], safe="")}'
+    record_request('Hugging Face SDK 查询文件信息', url=url, method='HEAD', headers={'Accept-Encoding': 'identity'})
     metadata = api.get_bucket_file_metadata(job['source'], item['path'], token=token or False)
     headers = build_hf_headers(token=token or False)
     transferred = 0
@@ -143,7 +145,7 @@ class HuggingFaceSource(DatasetSource):
     def preview(self, read):
         return bucket_info(self.source_id(read), read('hf_token', 2048))
 
-    def page(self, job, secret):
+    def page(self, job, secret, *, guard=None):
         return source_page(job, secret.get('hf_token'))
 
     def local_directory(self, identity):

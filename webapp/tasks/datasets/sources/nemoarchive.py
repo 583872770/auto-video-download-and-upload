@@ -19,8 +19,8 @@ class NemoSource(DatasetSource):
     def source_id(self, read):
         return 'directory'
 
-    def page(self, job, secret):
-        return nemo.page(job)
+    def page(self, job, secret, *, guard=None):
+        return nemo.page(job, guard=guard)
 
     def scan_result(self, cursor):
         progress = json.loads(cursor or '{}')

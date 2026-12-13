@@ -7,7 +7,7 @@ from urllib.parse import quote, urlsplit
 import requests
 
 from webapp.tasks.datasets.errors import TransferError, source_http_error, source_network_error
-from webapp.tasks.datasets.external_log import record_failure
+from webapp.tasks.datasets.external_log import record_failure, record_request
 from webapp.tasks.datasets.sources.huggingface import HF
 from webapp.tasks.storage.workspace import MIB
 
@@ -28,6 +28,8 @@ def resolve(job, item, token):
         with requests.get(url, headers=headers, stream=True, allow_redirects=False, timeout=(8, 30)) as response:
             if response.status_code >= 400:
                 record_failure('Hugging Face 查询下载地址失败', response=response, url=url, method='GET')
+            else:
+                record_request('Hugging Face 查询下载地址', response=response, url=url, method='GET')
             if response.status_code in (404, 405) and not response.headers.get('X-Xet-Hash'):
                 raise RangeUnavailable()
             if response.status_code not in (200, 302, 303, 307, 308):
@@ -51,12 +53,16 @@ def resolve(job, item, token):
 def read_range(url, item, offset, size, guard, *, get=None, received=None):
     get = requests.get if get is None else get
     end = offset + size - 1
+    headers = {'Range': f'bytes={offset}-{end}', 'Accept-Encoding': 'identity'}
+    response = None
     guard()
     try:
-        with get(url, headers={'Range': f'bytes={offset}-{end}', 'Accept-Encoding': 'identity'},
+        with get(url, headers=headers,
                           stream=True, allow_redirects=False, timeout=(8, 30)) as response:
             if response.status_code != 206:
-                record_failure('Hugging Face 未返回请求的文件分段', response=response, url=url, method='GET')
+                record_failure('Hugging Face 未返回请求的文件分段', response=response, url=url, method='GET', headers=headers)
+            else:
+                record_request('Hugging Face 读取文件分段', response=response, url=url, method='GET', headers=headers)
             if response.status_code in (200, 405, 416, 501):
                 raise RangeUnavailable()
             if response.status_code in (401, 403):
@@ -82,7 +88,7 @@ def read_range(url, item, offset, size, guard, *, get=None, received=None):
                 raise TransferError('源文件分段内容不完整。')
             return data
     except requests.RequestException as error:
-        record_failure('Hugging Face 读取文件分段中断', error, url=url, method='GET')
+        record_failure('Hugging Face 读取文件分段中断', error, response=response, url=url, method='GET', headers=headers)
         raise source_network_error('Hugging Face 文件服务', error) from None
 
 

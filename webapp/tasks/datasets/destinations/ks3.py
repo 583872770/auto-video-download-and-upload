@@ -6,10 +6,18 @@ import requests
 
 from webapp.disk_budget import DiskBudget
 from webapp.tasks.datasets.cleanup import track_upload, workspace_task
-from webapp.tasks.datasets.external_log import record_failure
+from webapp.tasks.datasets.external_log import current, record_failure, record_request
 from webapp.tasks.datasets.sources import huggingface, huggingface_ranges as ranges, nemo_http as nemo
 from webapp.tasks.storage import ks3
 from webapp.tasks.storage.workspace import MIB
+
+
+def observe_ks3(client):
+    if current.get() is not None:
+        def observe(request, **kwargs):
+            record_request('金山云 KS3 请求', request=request)
+
+        client.meta.events.register('before-send.s3', observe)
 
 
 def publish_to_ks3(store, settings, job, item, storage, token, guard, received, report):
@@ -21,6 +29,7 @@ def publish_to_ks3(store, settings, job, item, storage, token, guard, received, 
     track = partial(track_upload, store, job)
 
     with closing(ks3.open_ks3(storage)) as client:
+        observe_ks3(client)
         def write():
             try:
                 if ks3.part_size(size) > ranges.MAX_PART:
@@ -56,6 +65,7 @@ def publish_nemo_to_ks3(store, settings, job, item, storage, token, guard, recei
     if item['content_hash']:
         metadata['nemo-md5'] = item['content_hash']
     with closing(ks3.open_ks3(storage)) as client:
+        observe_ks3(client)
         def write():
             nonlocal source_url
             with DiskBudget(store.directory, settings()[0]).lease(
