@@ -13,12 +13,13 @@ from webapp.tasks.datasets.errors import TransferError
 from webapp.tasks.storage.workspace import MIB
 from webapp.account_secrets import AccountSecrets
 from webapp.config.schema import DEFAULTS
-from webapp.database import dataset_delivery_receipts, settings as settings_table
+from webapp.database import dataset_delivery_receipts, dataset_file_runs, settings as settings_table
 from webapp.database import download_instance_tasks as assignments, dataset_jobs as jobs, dataset_objects as objects
 from webapp.disk_budget import DiskPressure, file_lock, is_disk_full
 from webapp.fleet import database_time
 from webapp.tasks.admission import DATASET_ACTIVE_STATES
 from webapp.tasks.datasets.activity import FileActivity, save_file_run
+from webapp.tasks.datasets.external_log import collect, record_failure, secret_values
 from webapp.tasks.datasets.destinations import DATASET_DESTINATIONS, storage_settings
 from webapp.tasks.datasets.destinations.placeholders import save_placeholder, verify_test
 from webapp.tasks.datasets.sources import dataset_source
@@ -103,11 +104,13 @@ def claim(store, job_id, *, local_manifest=False, scan=None):
         if scan is True or (job['state'] != 'transferring' and not streaming_scan):
             return None
         available = objects.c.job_id == job_id
-        expired = select(objects).where(available, objects.c.state == 'running',
+        history = select(dataset_file_runs.c.logs).where(dataset_file_runs.c.object_seq == objects.c.seq).scalar_subquery()
+        file_with_history = select(objects, history.label('previous_logs'))
+        expired = file_with_history.where(available, objects.c.state == 'running',
             objects.c.lease_until <= stamp).order_by(objects.c.lease_until, objects.c.seq).limit(1)
         item = db.execute(expired).mappings().first()
         if not item:
-            queued = select(objects).where(available, objects.c.state == 'queued',
+            queued = file_with_history.where(available, objects.c.state == 'queued',
                 objects.c.available_at <= stamp).order_by(objects.c.available_at, objects.c.seq).limit(1)
             item = db.execute(queued).mappings().first()
         if not item:
@@ -274,8 +277,10 @@ def settle(store, job, item, owner, error=None, *, space=False, destination_bloc
                     finished_at=None if pending else stamp, error=str(error) if error else None))
                 return
             retry = error.retry
+            # 复用无租约时的扫描时间作为退避截止，下一次继续处理同一个游标。
             db.execute(target.values(state='scanning' if retry else 'scan_failed', scan_owner=None, scan_instance_id=None,
-                                     scan_until=clock(db, store) + 45 if retry else 0, error=str(error)))
+                                     scan_until=clock(db, store) + max(45, error.retry_after) if retry else 0,
+                                     error=str(error)))
             return
         stamp = clock(db, store)
         meta = None
@@ -299,11 +304,17 @@ def settle(store, job, item, owner, error=None, *, space=False, destination_bloc
         else:
             state = 'failed'
         instance = store.fleet.id if store.fleet else 'local'
+        message = str(error) if error and not stopped else None
+        if state == 'failed' and error.retry:
+            message += '已用完自动重试次数，可从文件清单手动重试。'
+        retry_at = 0
+        if state == 'queued' and not stopped:
+            delay = min(300, 5 * 2 ** min(item['attempts'], 6))
+            retry_at = stamp + max(delay, error.retry_after)
         values = dict(
             state=state, owner=None, lease_until=0,
             instance_id=None if stopped else instance,
-            available_at=stamp + min(300, 5 * 2 ** min(item['attempts'], 6)) if state == 'queued' and not stopped else 0,
-            attempts=item['attempts'] - int(space or destination_blocked or stopped), error=str(error) if error else None)
+            available_at=retry_at, attempts=item['attempts'] - int(space or destination_blocked or stopped), error=message)
         if meta is not None and state in ('complete', 'failed'):
             meta['downloaded_at'] = int(stamp)
             if source_url:
@@ -319,8 +330,8 @@ def settle(store, job, item, owner, error=None, *, space=False, destination_bloc
         elif destination_blocked:
             outcome = '目标位置需要处理，文件已返回待领取队列。'
         else:
-            outcome = '本次执行结束，文件已返回待领取队列。'
-        save_file_run(db, store, item, activity, stamp, outcome)
+            outcome = f'本次执行结束，文件将在 {int(values["available_at"] - stamp)} 秒后重新参与领取。'
+        save_file_run(db, store, item, activity, stamp, outcome, error=message)
         if state == 'complete':
             # 租约已在同一事务内校验。回执跟随成功结算提交，由实际完成的实例记账。
             db.execute(dataset_delivery_receipts.insert().values(object_seq=item['seq'],
@@ -351,6 +362,8 @@ def run_one(store, settings, claimed, received=None, cancellation=None, activity
     job, item, owner = claimed
     if item is not None and activity is None:
         activity = FileActivity(item['started_at'])
+    if item is not None:
+        activity.event(f'第 {item["attempts"]} 次尝试，文件清单大小 {item["size"]:,} 字节。')
     error = None
     space = False
     destination_blocked = False
@@ -362,7 +375,7 @@ def run_one(store, settings, claimed, received=None, cancellation=None, activity
         if activity is not None:
             activity.stage(state)
 
-    with heartbeat(store, job, item, owner) as check_lease:
+    with heartbeat(store, job, item, owner) as check_lease, collect(activity) as trace:
         def guard():
             check_lease()
             if cancellation is not None and cancellation.is_set():
@@ -379,6 +392,8 @@ def run_one(store, settings, claimed, received=None, cancellation=None, activity
             guard()
             source = dataset_source(job['source_type'])
             secret = AccountSecrets().decrypt(job)
+            if trace is not None:
+                trace.secrets = tuple(sorted(set(secret_values(secret)), key=len, reverse=True))
             token = source.transfer_credentials(secret)
             storage = storage_settings(job, secret)
             if item is None:
@@ -428,6 +443,8 @@ def run_one(store, settings, claimed, received=None, cancellation=None, activity
         except Exception as failure:
             from webapp.tasks.storage.ks3 import KS3UploadError
             status = getattr(failure, 'status_code', getattr(failure, 'status', None))
+            if not isinstance(failure, KS3UploadError):
+                record_failure('文件处理异常', failure)
             if is_disk_full(failure):
                 error = TransferError('等待当前实例的磁盘空间。')
                 space = True

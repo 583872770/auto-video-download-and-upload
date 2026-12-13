@@ -5,7 +5,8 @@ from urllib.parse import urlsplit
 
 import requests
 
-from webapp.tasks.datasets.errors import TransferError
+from webapp.tasks.datasets.errors import TransferError, source_http_error, source_network_error
+from webapp.tasks.datasets.external_log import record_failure
 from webapp.tasks.datasets.sources.base import DatasetSource
 from webapp.tasks.storage.tos import object_key
 from webapp.tasks.storage.workspace import MIB
@@ -27,13 +28,17 @@ def source_request(url, token):
     headers = {'Authorization': 'Bearer ' + token} if token else {}
     try:
         with requests.get(url, headers=headers, timeout=(8, 35), allow_redirects=False) as response:
-            if response.status_code in (401, 403, 404):
-                raise TransferError('无法读取源桶，请核对地址及 Hugging Face Token。', retry=False)
             if response.status_code != 200:
-                raise TransferError(f'Hugging Face 返回 HTTP {response.status_code}，请稍后重试。')
-            return response.json(), response.links.get('next', {}).get('url')
-    except (requests.RequestException, ValueError):
-        raise TransferError('Hugging Face 暂时无法响应，请检查网络后重试。') from None
+                record_failure('Hugging Face 读取源桶失败', response=response, url=url, method='GET')
+                raise source_http_error('Hugging Face 源桶', response, access_hint='请核对 Token 和读取权限',
+                                        missing_hint='请核对组织名、桶名和可见性')
+            try:
+                return response.json(), response.links.get('next', {}).get('url')
+            except ValueError:
+                raise TransferError('Hugging Face 源桶返回了无法读取的清单。') from None
+    except requests.RequestException as error:
+        record_failure('Hugging Face 读取源桶失败', error, url=url, method='GET')
+        raise source_network_error('Hugging Face 源桶', error) from None
 
 
 def bucket_info(source, token):
@@ -94,10 +99,14 @@ def download(job, item, token, path, *, received=None):
                 transferred = total
 
     # 与 Bucket SDK 共用 Xet 会话，并固定下载清单中登记的内容标识。
-    with get_xet_session().new_file_download_group(
-            token_refresh_url=metadata.xet_file_data.refresh_route, token_refresh_headers=headers,
-            custom_headers=xet_headers_without_auth(headers), progress_callback=progress) as group:
-        group.start_download_file(XetFileInfo(item['content_hash'], item['size']), str(path.absolute()))
+    try:
+        with get_xet_session().new_file_download_group(
+                token_refresh_url=metadata.xet_file_data.refresh_route, token_refresh_headers=headers,
+                custom_headers=xet_headers_without_auth(headers), progress_callback=progress) as group:
+            group.start_download_file(XetFileInfo(item['content_hash'], item['size']), str(path.absolute()))
+    except RuntimeError as error:
+        record_failure('Hugging Face Xet 下载失败', error, include_message=True)
+        raise TransferError('Hugging Face Xet 下载失败，详情见文件日志。') from None
     if path.stat().st_size != item['size']:
         raise TransferError('下载文件的大小与清单不一致。')
 

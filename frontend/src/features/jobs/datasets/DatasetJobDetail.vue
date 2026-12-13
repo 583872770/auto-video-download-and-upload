@@ -16,13 +16,16 @@ import { datasetSourceUi } from './sourceFields';
 import {
   datasetBytes,
   datasetEndpoint,
+  datasetFileNotice,
   datasetFileTime,
+  datasetJobNotice,
   datasetStatus,
+  type DatasetFileStatus,
   type DatasetInstance,
   type DatasetJob,
 } from './model';
 
-interface DatasetFile {
+interface DatasetFile extends DatasetFileStatus {
   seq: number;
   path: string;
   size: number;
@@ -30,7 +33,6 @@ interface DatasetFile {
   started_at: number | null;
   finished_at: number | null;
   instance_id: string | null;
-  error: string | null;
 }
 const DatasetSavedFiles = defineAsyncComponent(() => import('./DatasetSavedFiles.vue'));
 const route = useRoute();
@@ -218,7 +220,9 @@ const rate = computed(() => {
           :max="job.total"
           aria-label="文件处理进度"
         />
-        <p v-if="job.error" class="form-error" role="alert">{{ job.error }}</p>
+        <p v-if="job.error" :class="job.scan_retry_at ? 'muted' : 'form-error'" :role="job.scan_retry_at ? 'status' : 'alert'">
+          {{ datasetJobNotice(job) }}
+        </p>
         <p v-if="job.unmapped_count" class="form-error" role="status">
           Portal 有 {{ job.unmapped_count.toLocaleString('zh-CN') }} 条记录缺少可映射到方案二的路径，未列入交付。
         </p>
@@ -268,7 +272,7 @@ const rate = computed(() => {
                 <td>{{ file.attempts }}</td>
                 <td>{{ datasetFileTime(file.started_at) }}</td>
                 <td>{{ datasetFileTime(file.finished_at) }}</td>
-                <td>{{ file.error || '—' }}</td>
+                <td>{{ datasetFileNotice(file) || '—' }}</td>
                 <td>
                   <div class="actions">
                     <button @click="logFile = file">查看日志</button>

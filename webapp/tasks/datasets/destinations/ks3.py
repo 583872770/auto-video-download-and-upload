@@ -6,6 +6,7 @@ import requests
 
 from webapp.disk_budget import DiskBudget
 from webapp.tasks.datasets.cleanup import track_upload, workspace_task
+from webapp.tasks.datasets.external_log import record_failure
 from webapp.tasks.datasets.sources import huggingface, huggingface_ranges as ranges, nemo_http as nemo
 from webapp.tasks.storage import ks3
 from webapp.tasks.storage.workspace import MIB
@@ -42,7 +43,8 @@ def publish_to_ks3(store, settings, job, item, storage, token, guard, received, 
                     report('saving')
                     ks3.write_file(client, bucket, key, temporary, size, guard, metadata, content_type, track=track)
 
-        ks3.checked_publish(client, bucket, key, size, metadata, write)
+        ks3.checked_publish(client, bucket, key, size, metadata, write,
+                            on_error=partial(record_failure, '金山云 KS3 上传或校验异常'))
 
 
 def publish_nemo_to_ks3(store, settings, job, item, storage, token, guard, received, report):
@@ -66,7 +68,8 @@ def publish_nemo_to_ks3(store, settings, job, item, storage, token, guard, recei
                 ks3.write_file(client, bucket, key, temporary, item['size'], guard, {**metadata, **checksum}, item.get('content_type'),
                            track=partial(track_upload, store, job))
 
-        result = ks3.checked_publish(client, bucket, key, item['size'], metadata, write)
+        result = ks3.checked_publish(client, bucket, key, item['size'], metadata, write,
+                                     on_error=partial(record_failure, '金山云 KS3 上传或校验异常'))
         headers = result.get('ResponseMetadata', {}).get('HTTPHeaders', {})
         item['verified_md5'] = headers.get('x-kss-meta-nemo-md5', result.get('Metadata', {}).get('nemo-md5'))
     return source_url

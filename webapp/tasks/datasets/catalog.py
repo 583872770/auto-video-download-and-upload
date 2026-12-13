@@ -21,8 +21,9 @@ def public(row, assigned):
         storage.update(tos_access_key_id_configured=True, tos_access_key_secret_configured=True)
     kind = row['source_type']
     unmapped = dataset_source(kind).scan_warnings(row['cursor'])
+    scan_retry_at = row['scan_until'] if row['state'] == 'scanning' and row['error'] and not row['scan_owner'] else None
     return {key: row[key] for key in keys} | dict(task_type=kind, storage=storage,
-        unmapped_count=unmapped, paused=int(row['paused'] or 'running' not in assigned))
+        unmapped_count=unmapped, scan_retry_at=scan_retry_at, paused=int(row['paused'] or 'running' not in assigned))
 
 
 display_jobs = select(jobs, func.coalesce(profiles.c.customer, '').label('customer'),

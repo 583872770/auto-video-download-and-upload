@@ -6,6 +6,7 @@ import { datasetSourceUi } from '../jobs/datasets/sourceFields';
 import {
   datasetBytes,
   datasetInstanceStatus,
+  datasetJobNotice,
   type DatasetSelection,
 } from '../jobs/datasets/model';
 import { storageNames } from '../jobs/storage/modes';
@@ -66,10 +67,12 @@ const progress = computed(() => (100 * finished.value) / Math.max(1, props.job.t
       <strong>{{ finished.toLocaleString() }} / {{ job.total.toLocaleString() }}</strong>
       <progress id="dataset-file-progress" :value="progress" max="100" />
     </div>
-    <p v-else-if="job.state === 'scanning' && !job.paused" class="muted">
+    <p v-else-if="job.state === 'scanning' && !job.paused && !job.error" class="muted">
       {{ concurrentScan ? '正在扫描目录，发现文件后开始处理。' : '正在读取文件清单，清单生成后开始传输。' }}
     </p>
-    <p v-if="job.error" role="alert" class="form-error">{{ job.error }}</p>
+    <p v-if="job.error" :class="job.scan_retry_at ? 'muted' : 'form-error'" :role="job.scan_retry_at ? 'status' : 'alert'">
+      {{ datasetJobNotice(job) }}
+    </p>
     <div class="actions">
       <RouterLink
         id="download-job-detail"

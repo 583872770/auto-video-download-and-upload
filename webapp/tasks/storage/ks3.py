@@ -182,7 +182,7 @@ def write_file(client, bucket, key, path, size, guard, metadata, content_type, *
         write_object(client, bucket, key, size, read, guard, metadata, content_type, track=track)
 
 
-def checked_publish(client, bucket, key, size, metadata, write):
+def checked_publish(client, bucket, key, size, metadata, write, *, on_error=None):
     if not key or len(key.encode('utf-8')) > 1024 or any(marker in key for marker in ('@base@', '@style@')):
         raise KS3UploadError('KS3 对象键无效或超过 1024 字节，请检查对象前缀和文件路径。', retryable=False)
 
@@ -203,18 +203,24 @@ def checked_publish(client, bucket, key, size, metadata, write):
             return result
         try:
             write()
-        except (ClientError, BotoCoreError):
+        except (ClientError, BotoCoreError) as error:
             if result := verified():
+                if on_error:
+                    on_error(error)
                 return result
             raise
         if not (result := verified()):
             raise KS3UploadError('金山云 KS3 上传后未找到目标文件。')
         return result
     except ClientError as error:
+        if on_error:
+            on_error(error)
         code = status(error)
         raise KS3UploadError('金山云 KS3 上传或校验失败，请检查 Endpoint、地域、桶权限和网络。',
                              status_code=code, retryable=code not in (400, 401, 403, 404, 409, 412, 413)) from None
-    except BotoCoreError:
+    except BotoCoreError as error:
+        if on_error:
+            on_error(error)
         raise KS3UploadError('金山云 KS3 连接失败，请检查网络。') from None
 
 

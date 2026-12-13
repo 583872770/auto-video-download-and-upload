@@ -10,6 +10,8 @@ export const datasetEndpoint = '/api/jobs/datasets';
 export interface DatasetFileLogEntry {
   time: number;
   message: string;
+  level?: 'info' | 'error';
+  details?: string;
 }
 
 const fileClock = new Intl.DateTimeFormat('zh-CN', {
@@ -20,6 +22,24 @@ const fileClock = new Intl.DateTimeFormat('zh-CN', {
 
 export function datasetFileTime(value: number | null) {
   return value == null ? '—' : fileClock.format(value * 1000);
+}
+
+export interface DatasetFileStatus {
+  state: string;
+  error: string | null;
+  retry_at: number | null;
+}
+
+export function datasetFileStatus(file: DatasetFileStatus) {
+  if (file.state === 'queued' && file.retry_at) return '待自动重试';
+  return ({ queued: '待领取', running: '处理中', failed: '失败', complete: '已完成' })[file.state] || file.state;
+}
+
+export function datasetFileNotice(file: DatasetFileStatus) {
+  if (file.state === 'queued' && file.retry_at) {
+    return `${file.error} 最早可于 ${datasetFileTime(file.retry_at)} 重新领取。`;
+  }
+  return file.error;
 }
 
 export interface DatasetInstance {
@@ -39,6 +59,7 @@ export interface DatasetJob {
   prefix: string;
   state: string;
   error: string | null;
+  scan_retry_at?: number | null;
   unmapped_count?: number;
   total: number;
   total_bytes: number;
@@ -75,9 +96,11 @@ export function datasetStatus(job: DatasetJob) {
   return (
     {
       draft: '待启动',
-      scanning: job.total > 0 && bootstrap().datasetSources[job.task_type].concurrentScan
-        ? '扫描目录并处理已发现文件'
-        : '生成文件清单',
+      scanning: job.scan_retry_at
+        ? '清单等待自动重试'
+        : job.total > 0 && bootstrap().datasetSources[job.task_type].concurrentScan
+          ? '扫描目录并处理已发现文件'
+          : '生成文件清单',
       scan_failed: '清单生成失败',
       transferring: job.storage_mode === 'test' ? '测试处理中' : '传输中',
       finalizing: job.error ? '交付清单待重试' : '生成交付清单',
@@ -85,6 +108,11 @@ export function datasetStatus(job: DatasetJob) {
       failed: '部分文件失败',
     }[job.state] || job.state
   );
+}
+
+export function datasetJobNotice(job: DatasetJob) {
+  if (job.state !== 'scanning' || !job.scan_retry_at || !job.error || job.paused) return job.error;
+  return `${job.error} 系统最早可于 ${datasetFileTime(job.scan_retry_at)} 继续扫描。`;
 }
 
 export function datasetBytes(bytes: number | null) {

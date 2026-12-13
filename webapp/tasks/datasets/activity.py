@@ -23,6 +23,9 @@ MESSAGES = {
     'stopping': '正在停止并释放文件租约。',
 }
 TRANSFER_STAGES = ('downloading', 'testing', 'streaming')
+ATTEMPT_LOG_LIMIT = 24
+HISTORY_LOG_LIMIT = 128
+HISTORY_BYTE_LIMIT = 48 * 1024
 
 
 class FileActivity:
@@ -31,7 +34,11 @@ class FileActivity:
         self.lock = threading.Lock()
         self.started_at = time.time() if started_at is None else started_at
         self.state = 'preparing'
-        self.logs = deque([dict(time=self.started_at, message=MESSAGES[self.state])], maxlen=8)
+        self.logs = deque([dict(time=self.started_at, message=MESSAGES[self.state])], maxlen=ATTEMPT_LOG_LIMIT)
+
+    def event(self, message, *, level='info', details=''):
+        with self.lock:
+            self.logs.append(dict(time=time.time(), message=message, level=level, details=details))
 
     def stage(self, state):
         with self.lock:
@@ -45,13 +52,25 @@ class FileActivity:
             return dict(state=self.state, started_at=self.started_at, download_bps=speed, logs=list(self.logs))
 
 
-def save_file_run(db, store, item, activity, finished_at, message):
+def save_file_run(db, store, item, activity, finished_at, message, *, error=None):
     # 结算已校验租约。同一事务保存文件结果和原始阶段日志，旧执行者无法覆盖新执行的记录。
     if activity is None:
         activity = FileActivity(item['started_at'])
-    logs = [*activity.snapshot()['logs'], dict(time=finished_at, message=message)]
+    outcome = dict(time=finished_at, message=message)
+    if error:
+        outcome.update(level='error', details=error[:360])
+    entries = [*json.loads(item.get('previous_logs') or '[]'), *activity.snapshot()['logs'], outcome]
+    # Text 列按字节限制。保留最近的执行记录，让历史重试有界且不影响结算。
+    logs = deque()
+    used = 2
+    for entry in reversed(entries[-HISTORY_LOG_LIMIT:]):
+        line = json.dumps(entry, ensure_ascii=False)
+        used += len(line.encode('utf-8')) + 1
+        if used > HISTORY_BYTE_LIMIT:
+            break
+        logs.appendleft(line)
     db.execute(store.db.upsert(dataset_file_runs, dict(object_seq=item['seq'], started_at=activity.started_at,
-        finished_at=finished_at, logs=json.dumps(logs, ensure_ascii=False)), ['object_seq']))
+        finished_at=finished_at, logs='[' + ','.join(logs) + ']'), ['object_seq']))
 
 
 def live_samples(store, rows):
@@ -62,7 +81,7 @@ def live_samples(store, rows):
 
 
 def file_records(*, include_logs=False):
-    fields = ('seq', 'path', 'size', 'state', 'instance_id', 'attempts', 'error', 'owner', 'lease_until')
+    fields = ('seq', 'path', 'size', 'state', 'instance_id', 'attempts', 'error', 'owner', 'lease_until', 'available_at')
     columns = [*(objects.c[field] for field in fields), dataset_file_runs.c.started_at,
                func.coalesce(dataset_file_runs.c.finished_at, receipts.c.completed_at).label('finished_at')]
     if include_logs:
@@ -119,13 +138,15 @@ def file_history(store, rows, now, *, include_logs=False, samples=None):
         public = dict(row)
         owner = public.pop('owner')
         lease_until = public.pop('lease_until')
+        available_at = public.pop('available_at')
+        public['retry_at'] = (available_at or None) if row['state'] == 'queued' and row['error'] else None
         saved_logs = public.pop('logs', None)
         if row['state'] == 'running':
-            # 新一次执行只显示当前租约的时间和日志，避免把上一次记录显示成实时数据。
+            # 当前时间取实时租约，已结算的尝试仅在打开日志时追加到时间线。
             sample = samples.get(owner, {}) if lease_until > now else {}
             public.update(started_at=sample.get('started_at'), finished_at=None)
             if include_logs:
-                public.update(logs=sample.get('logs', []), live=lease_until > now)
+                public.update(logs=[*json.loads(saved_logs or '[]'), *sample.get('logs', [])], live=lease_until > now)
         elif include_logs:
             public.update(logs=json.loads(saved_logs) if saved_logs else [], live=False)
         yield public
@@ -152,5 +173,5 @@ def active_files(store, instance, job_id):
         files.append(dict(seq=row['seq'], path=row['path'], size=row['size'], attempts=row['attempts'],
             state=state, download_bps=sample['download_bps'] if sample else None,
             started_at=sample.get('started_at') if sample else None,
-            logs=sample['logs'] if sample else []))
+            logs=sample['logs'][-8:] if sample else []))
     return dict(job_id=job_id, files=files)

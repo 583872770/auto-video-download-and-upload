@@ -1,6 +1,7 @@
 """数据集 TOS 发布、分片上传与回收。"""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from contextvars import copy_context
 from functools import partial
 from threading import Event
 
@@ -8,6 +9,7 @@ import requests
 
 from webapp.tasks.datasets.cleanup import multipart, track_upload, workspace_task
 from webapp.tasks.datasets.errors import TransferError
+from webapp.tasks.datasets.external_log import record_failure
 from webapp.tasks.datasets.sources import huggingface, huggingface_ranges as ranges
 from webapp.tasks.storage.tos import object_key, open_tos, write_file
 from webapp.tasks.storage.workspace import MIB
@@ -45,10 +47,11 @@ def publish_to_tos(store, settings, job, item, storage, token, guard, received, 
                     upload(client, job, item, path, check_upload, track=track)
         except (TransferError, DiskPressure, LeaseLost, TransferStopped):
             raise
-        except Exception:
+        except Exception as error:
             # 成功提交后的网络中断可通过同名对象的校验恢复结算。
             if not existing(client, job, item):
                 raise
+            record_failure('TOS 上传异常，已重新核对目标对象', error)
         else:
             if not existing(client, job, item):
                 raise TransferError('上传完成后未找到目标对象。')
@@ -97,6 +100,7 @@ def upload(client, job, item, path, guard, *, track=None):
                    content_type=item['content_type'], guard=guard, track=track)
     except TosClientError as error:
         if error.message.startswith('Check CRC failed'):
+            record_failure('TOS 校验上传内容失败', error)
             raise TransferError('目标对象 CRC 校验失败，请检查目标对象后重试。', retry=False) from None
         raise
 
@@ -119,6 +123,7 @@ def transfer_ranges(client, job, item, token, guard, open_client, *, received=No
             client.put_object(bucket, key, content=data, content_length=size, forbid_overwrite=True, **options)
         except TosClientError as error:
             if error.message.startswith('Check CRC failed'):
+                record_failure('TOS 校验上传内容失败', error)
                 raise TransferError('目标对象 CRC 校验失败，请检查目标对象后重试。', retry=False) from None
             raise
         return
@@ -155,7 +160,9 @@ def transfer_ranges(client, job, item, token, guard, open_client, *, received=No
     with multipart(key, upload.upload_id, lambda: client.abort_multipart_upload(bucket, key, upload.upload_id), track):
         # 每路复用源站与目标连接。每路只持有一个分片，上传慢时自然限制读取。
         with ThreadPoolExecutor(max_workers=ranges.RANGES_PER_OBJECT) as pool:
-            parts = [part for lane in pool.map(upload_ranges, range(1, ranges.RANGES_PER_OBJECT + 1)) for part in lane]
+            lanes = [pool.submit(copy_context().run, upload_ranges, first)
+                     for first in range(1, ranges.RANGES_PER_OBJECT + 1)]
+            parts = [part for lane in lanes for part in lane.result()]
         parts.sort(key=lambda item: item.part_number)
         guard()
         client.complete_multipart_upload(bucket, key, upload.upload_id, parts, forbid_overwrite=True)

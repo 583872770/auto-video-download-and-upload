@@ -10,6 +10,27 @@ from webapp.tasks.storage import ks3 as ks3_storage
 
 
 class KS3StorageTests(unittest.TestCase):
+    def test_error_log_keeps_cloud_result_and_filters_credentials(self):
+        from webapp.tasks.datasets.activity import FileActivity
+        from webapp.tasks.datasets.external_log import collect, record_failure
+
+        missing = ClientError({'ResponseMetadata': {'HTTPStatusCode': 404}}, 'HeadObject')
+        forbidden = ClientError({'ResponseMetadata': {'HTTPStatusCode': 403, 'RequestId': 'ks3-req-8'},
+            'Error': {'Code': 'AccessDenied', 'Message': 'Account fixture-secret cannot write'}}, 'PutObject')
+        client = Mock()
+        client.head_object.side_effect = missing
+        activity = FileActivity()
+        with collect(activity) as trace:
+            trace.secrets = ('fixture-secret',)
+            with self.assertRaises(ks3_storage.KS3UploadError):
+                ks3_storage.checked_publish(client, 'fixture', 'file', 1, {}, Mock(side_effect=forbidden),
+                    on_error=lambda error: record_failure('KS3 写入异常', error))
+        entry = activity.snapshot()['logs'][-1]
+        self.assertEqual(entry['message'], 'KS3 写入异常（HTTP 403）')
+        for expected in ('PutObject', 'AccessDenied', 'ks3-req-8', 'cannot write'):
+            self.assertIn(expected, entry['details'])
+        self.assertNotIn('fixture-secret', entry['details'])
+
     def test_ks3_wire_headers_and_seekable_multipart_payloads(self):
         config = dict(ks3_endpoint='https://ks3-jr-beijing.ksyuncs.com', ks3_region='JR_BEIJING',
                       ks3_access_key_id='fixture', ks3_access_key_secret='secret')

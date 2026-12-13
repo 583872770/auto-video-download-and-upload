@@ -58,9 +58,12 @@ def publish_oss(bucket, key, job, item, token, guard, store, settings, storage, 
                         # 与内存路径共用禁止覆盖和终止分片逻辑，避免 SDK 续传默认行为覆盖同名对象。
                         part_size = max(storage['oss_part_size_mb'] * MIB, (size + 9999) // 10000)
                         upload_oss_parts(bucket, key, size, part_size, read, guard, headers, track=track)
-    except oss2.exceptions.OssError:
+    except oss2.exceptions.OssError as error:
         if not oss_existing(bucket, key, item):
             raise
+        from webapp.tasks.datasets.external_log import record_failure
+
+        record_failure('OSS 上传异常，已重新核对目标对象', error)
     if not oss_existing(bucket, key, item):
         raise TransferError('上传完成后未找到 OSS 对象。')
 
