@@ -97,6 +97,8 @@ def rpc_allowed():
 
     if re.fullmatch(r'/api/tasks/[a-f0-9]{32}/logs', path):
         return method in ('GET', 'HEAD')
+    if re.fullmatch(r'/api/jobs/datasets/[a-f0-9]{32}/saved-files', path):
+        return method in ('GET', 'HEAD', 'DELETE')
 
     return False
 

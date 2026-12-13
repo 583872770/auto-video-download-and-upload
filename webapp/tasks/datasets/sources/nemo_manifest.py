@@ -12,7 +12,7 @@ from sqlalchemy import select
 
 from webapp.database import dataset_objects as objects, settings as state_table
 from webapp.tasks.datasets.cleanup import track_upload, workspace_task
-from webapp.tasks.datasets.destinations.local import local_root
+from webapp.tasks.datasets.destinations.local import local_root, shared_delivery_lock
 from webapp.tasks.datasets.errors import TransferError
 from webapp.tasks.datasets.sources.nemo_http import DELIVERY_DIRECTORY, DIRECTORY, METADATA_FILE
 from webapp.tasks.storage.workspace import MIB
@@ -79,6 +79,11 @@ def publish_local(store, root, payload, job, digest, lease, guard, check_publica
         raise TransferError('组学交付目录包含符号链接。', retry=False)
     root.mkdir(parents=True, exist_ok=True)
     lease.check_media_space(root)
+    with shared_delivery_lock(root):
+        commit_local_manifest(store, root, payload, job, digest, lease, guard, check_publication)
+
+
+def commit_local_manifest(store, root, payload, job, digest, lease, guard, check_publication):
     target = root / METADATA_FILE
     if target.is_symlink() or (target.exists() and not target.is_file()):
         raise TransferError('已有组学交付清单的路径不可安全写入。', retry=False)
@@ -90,16 +95,15 @@ def publish_local(store, root, payload, job, digest, lease, guard, check_publica
                 guard()
                 checksum.update(chunk)
         previous = checksum.hexdigest()
-    if previous == digest:
-        return
-
     identity = local_manifest_prefix(job['id']) + job['manifest_instance']
     check_publication()
     with store.connect() as db:
         known = db.execute(select(state_table.c.value).where(state_table.c.key == identity)).scalar()
-        if previous and (not known or previous not in json.loads(known)):
+        if previous and previous != digest and (not known or previous not in json.loads(known)):
             raise TransferError('此目录已有其他交付的 metadatas.jsonl。', retry=False)
         db.execute(store.db.upsert(state_table, dict(key=identity, value=json.dumps([previous, digest])), ['key']))
+    if previous == digest:
+        return
 
     def commit(staged):
         check_publication()

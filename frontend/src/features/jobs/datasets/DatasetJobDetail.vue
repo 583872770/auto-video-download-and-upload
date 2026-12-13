@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import ListPagination from '../../../components/ListPagination.vue';
 import { isCloudStorage, storageNames } from '../storage/modes';
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { api } from '../../../api';
 import { bootstrap } from '../../../bootstrap';
@@ -32,6 +32,7 @@ interface DatasetFile {
   instance_id: string | null;
   error: string | null;
 }
+const DatasetSavedFiles = defineAsyncComponent(() => import('./DatasetSavedFiles.vue'));
 const route = useRoute();
 const props = defineProps<{ initialJob: CustomerTask }>();
 const router = useRouter();
@@ -47,6 +48,7 @@ const files = useResource<{ items: DatasetFile[]; page: number; total_pages: num
 const tabs = {
   overview: '任务概览',
   files: '文件清单',
+  'file-management': '文件管理',
   ...(admin ? { settings: '任务设置' } : {}),
 };
 const tab = computed(() =>
@@ -303,6 +305,12 @@ const rate = computed(() => {
           :path="logFile.path"
           @close="logFile = undefined"
         />
+      </section>
+      <DatasetSavedFiles v-if="tab === 'file-management' && (job.storage_mode === 'test' || job.storage_mode === 'local')"
+        :endpoint="endpoint + '/saved-files'" />
+      <section v-else-if="tab === 'file-management'" class="card">
+        <h2>文件管理</h2>
+        <p>此任务的文件保存在云端，请在对应的对象存储中管理。</p>
       </section>
       <section v-if="tab === 'settings'" class="card">
         <h2>任务信息与保存设置</h2>

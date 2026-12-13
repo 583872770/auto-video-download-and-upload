@@ -4,10 +4,11 @@ import hashlib
 import os
 import shutil
 import tempfile
+from contextlib import contextmanager, nullcontext
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from Utils.config import video_directory
-from webapp.disk_budget import DiskBudget, DiskPressure
+from webapp.disk_budget import DiskBudget, DiskPressure, file_lock
 from webapp.tasks.datasets.cleanup import workspace_task
 from webapp.tasks.datasets.errors import TransferError
 from webapp.tasks.datasets.sources import dataset_source
@@ -19,14 +20,41 @@ def local_root(job, storage, base):
     return root / dataset_source(job['source_type']).local_directory(job['id'])
 
 
-def publish_local(store, settings, job, item, storage, token, guard, received, report):
-    raw = item['path']
+@contextmanager
+def shared_delivery_lock(root):
+    # 锁文件放在交付目录之外。共用目录的复用、发布和清理用同一把锁。
+    lock = root.parent / f'.{root.name}.frameflow.lock'
+    if lock.resolve() != lock or lock.is_symlink():
+        raise ValueError('组学交付锁的路径包含链接。')
+    with file_lock(lock, blocking=True) as acquired:
+        if not acquired:
+            raise TransferError('组学交付目录暂时繁忙，请稍后重试。')
+        yield
+
+
+def link_local(source, target, publication_lock, guard):
+    with publication_lock():
+        guard()
+        os.link(source, target)
+
+
+def relative_parts(raw):
+    if not isinstance(raw, str) or len(raw) > 4096:
+        raise ValueError('文件路径无效。')
     parts = raw.split('/')
     if ('\\' in raw or any(part in ('', '.', '..') or any(ord(c) < 32 for c in part) for part in parts)
             or PurePosixPath(raw).is_absolute() or PureWindowsPath(raw).drive
             or os.name == 'nt' and any(PureWindowsPath(part).is_reserved() or ':' in part
                                       or part.endswith(('.', ' ')) for part in parts)):
-        raise TransferError('源对象路径无法安全保存在当前实例的文件系统。', retry=False)
+        raise ValueError('文件路径无法安全保存在当前实例的文件系统。')
+    return parts
+
+
+def publish_local(store, settings, job, item, storage, token, guard, received, report):
+    try:
+        parts = relative_parts(item['path'])
+    except ValueError as error:
+        raise TransferError(str(error), retry=False) from error
     runtime, base = settings()
     root = local_root(job, storage, base)
     target = root.joinpath(*parts)
@@ -37,7 +65,11 @@ def publish_local(store, settings, job, item, storage, token, guard, received, r
     source = dataset_source(job['source_type'])
     verify_digest = source.verify_local_digest
     md5 = item['content_hash'] if verify_digest else ''
-    if target.exists():
+    publication_lock = (lambda: shared_delivery_lock(root)) if job['source_type'] == 'nemo' else nullcontext
+    with publication_lock():
+        already_saved = target.exists()
+    if already_saved:
+        # 领取记录已能保护复用中的文件，核验大文件不占用目录锁。
         validate_local(target, item, guard, md5, verify_digest=verify_digest)
         return
     # 使用实例共享的临时额度，同盘发布不复制内容。跨盘时在目标磁盘上完成副本后再发布。
@@ -51,7 +83,7 @@ def publish_local(store, settings, job, item, storage, token, guard, received, r
         guard()
         report('saving')
         try:
-            os.link(temporary, target)
+            link_local(temporary, target, publication_lock, guard)
         except FileExistsError:
             # 旧执行者可能在失去租约前已经发布此清单对象。
             validate_local(target, item, guard, md5, verify_digest=verify_digest)
@@ -67,9 +99,8 @@ def publish_local(store, settings, job, item, storage, token, guard, received, r
                 staged = Path(output.name)
             try:
                 shutil.copyfile(temporary, staged)
-                guard()
                 try:
-                    os.link(staged, target)
+                    link_local(staged, target, publication_lock, guard)
                 except FileExistsError:
                     validate_local(target, item, guard, md5, verify_digest=verify_digest)
                     return source_url

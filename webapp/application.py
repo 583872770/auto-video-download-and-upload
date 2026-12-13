@@ -184,7 +184,7 @@ def build_application(import_name, config_path=None, state_dir=None, *, start_wo
     from webapp.workbench import register_workbench
     register_jobs(app, context.store, context.settings, preflight.job_preflight)
     from webapp.routes.datasets import register_datasets
-    register_datasets(app, context.store)
+    register_datasets(app, context.store, context.settings)
     from webapp.routes.video_delivery import register_delivery
     register_delivery(app, context.store)
     register_workbench(app, context.store, context.settings, preflight.job_preflight)

@@ -5,9 +5,12 @@ import { useLeaveGuard } from '../../composables/leaveGuard';
 import ScopePanel from '../../components/ScopePanel.vue';
 import WorkspaceDialog from '../../components/WorkspaceDialog.vue';
 import { jobEndpoint, type CustomerTask } from './contracts';
-import { datasetEndpoint } from './datasets/model';
+import { datasetEndpoint, type DatasetJob } from './datasets/model';
 const props = defineProps<{
-  job: Pick<CustomerTask, 'id' | 'name' | 'customer'> & { task_type?: CustomerTask['task_type'] };
+  job: Pick<CustomerTask, 'id' | 'name' | 'customer'> & {
+    task_type?: CustomerTask['task_type'];
+    storage_mode?: DatasetJob['storage_mode'];
+  };
   action: 'clear' | 'delete';
 }>();
 const emit = defineEmits<{ close: []; completed: [] }>();
@@ -71,7 +74,13 @@ async function submit() {
       清空会暂停此任务并取消未完成导入，历史账单和磁盘文件保留。
     </p>
     <p v-else-if="dataset" class="notice">
-      请先暂停正在运行的任务，并等待在途文件处理完毕。删除后任务立即下线，后台清理任务资料、临时文件和未完成上传。离线实例恢复后继续清理。已交付文件和历史回执保留。此操作无法撤销。
+      请先暂停正在运行的任务，并等待在途文件处理完毕。删除后，后台清理任务资料、临时文件和未完成上传。离线实例恢复后继续清理。
+      <template v-if="job.storage_mode === 'local'">
+        各执行实例上属于此任务的本地交付文件也会删除。组学数据中其他任务共用的文件会保留。
+      </template>
+      <template v-else-if="job.storage_mode === 'test'">测试空文件会保留。</template>
+      <template v-else>云端已交付文件会保留。</template>
+      历史回执会保留。此操作无法撤销。
     </p>
     <p v-else class="notice">
       删除会取消此任务的未完成下载和导入，并清除工作台关联，历史账单和已下载文件保留。删除后无法在任务中心恢复。

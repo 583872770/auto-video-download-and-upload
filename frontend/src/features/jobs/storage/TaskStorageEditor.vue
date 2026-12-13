@@ -17,6 +17,7 @@ const modes = [
   ['test', '使用测试临时空间，保留处理结果'],
 ] as const;
 const dataset = computed(() => Boolean(props.datasetCapability));
+const datasetTest = computed(() => dataset.value && storage.value.storage_mode === 'test');
 const fixedDirectory = computed(() => props.datasetCapability?.fixedCloudDirectory);
 const availableModes = computed(() =>
   modes.filter(([mode]) => props.datasetCapability?.storageModes.includes(mode) ?? true),
@@ -24,12 +25,14 @@ const availableModes = computed(() =>
 const showLocalPath = computed(
   () =>
     storage.value.storage_mode === 'local' ||
+    datasetTest.value ||
     (!dataset.value && storage.value.storage_mode !== 'test'),
 );
 const directory = computed(() =>
   [
     storage.value.path.replace(/[\\/]+$/, ''),
     storage.value.dir.replace(/^[\\/]+|[\\/]+$/g, ''),
+    datasetTest.value ? 'test-datasets/{任务ID}' : '',
     props.datasetCapability?.localDirectory ?? (storage.value.shard_downloads ? '{视频ID}' : ''),
   ]
     .filter(Boolean)
@@ -61,7 +64,7 @@ const objectStore = computed(() => (cloud.value === 'ks3' ? 'ks3' : 'tos'));
           :disabled="destinationLocked"
         /><span
           ><strong>{{ storageNames[value] }}</strong
-          ><small>{{ help }}</small></span
+          ><small>{{ value === 'test' && dataset ? '核验后保留源目录和空文件' : help }}</small></span
         ></label
       >
     </div>
@@ -225,9 +228,9 @@ const objectStore = computed(() => (cloud.value === 'ks3' ? 'ks3' : 'tos'));
       <span>保存位置预览</span
       ><code v-if="showLocalPath"
         >{{ directory }}/{{ dataset ? '{源文件相对路径}' : '文件' }}</code
-      ><strong v-if="storage.storage_mode === 'test'"
-        >执行实例的测试临时空间 · 完成后自动清理</strong
-      >
+      ><strong v-if="storage.storage_mode === 'test'">{{ dataset
+        ? '真实下载并核验 · 保留源目录和空文件'
+        : '执行实例的测试临时空间 · 完成后自动清理' }}</strong>
       <code v-if="cloud"
         >{{ cloud }}://{{
           [

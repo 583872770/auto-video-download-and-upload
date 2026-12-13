@@ -20,6 +20,7 @@ from webapp.fleet import database_time
 from webapp.tasks.admission import DATASET_ACTIVE_STATES
 from webapp.tasks.datasets.activity import FileActivity, save_file_run
 from webapp.tasks.datasets.destinations import DATASET_DESTINATIONS, storage_settings
+from webapp.tasks.datasets.destinations.placeholders import save_placeholder, verify_test
 from webapp.tasks.datasets.sources import dataset_source
 from webapp.tasks.datasets.cleanup import clean_next
 from webapp.tasks.storage.configuration import CLOUD_MODES
@@ -250,7 +251,7 @@ def local_manifest_job(store, instance):
 
 
 def settle(store, job, item, owner, error=None, *, space=False, destination_blocked=False, stopped=False,
-           source_url=None, activity=None):
+           source_url=None, activity=None, placeholder=None):
     with transaction(store) as db:
         saved = checked_job(db, store, job, item, owner)
         target = jobs.update().where(jobs.c.id == job['id'])
@@ -280,6 +281,15 @@ def settle(store, job, item, owner, error=None, *, space=False, destination_bloc
         meta = None
         if not stopped:
             meta, error = dataset_source(saved['source_type']).settlement_metadata(db, item, error)
+            if error is None and placeholder is not None:
+                # 先核对清单最新摘要和租约，再保存空文件。数据库提交中断后可复用空文件重试。
+                try:
+                    save_placeholder(placeholder)
+                except TransferError as failure:
+                    error = failure
+                except OSError as failure:
+                    space = is_disk_full(failure)
+                    error = TransferError('等待当前实例的磁盘空间。' if space else '无法写入测试空文件，请检查保存目录。')
         if stopped:
             state = 'queued'
         elif error is None:
@@ -345,6 +355,7 @@ def run_one(store, settings, claimed, received=None, cancellation=None, activity
     space = False
     destination_blocked = False
     source_url = None
+    placeholder = None
     mode = job['storage_mode']
 
     def report(state):
@@ -397,7 +408,8 @@ def run_one(store, settings, claimed, received=None, cancellation=None, activity
             source.prepare_file(item, guard)
             if mode == 'test':
                 report('testing')
-                source.test_file(store, settings, job, item, token, guard, on_received)
+                source_url, placeholder = verify_test(store, settings, job, item, storage, token, guard, on_received)
+                guard()
             else:
                 publish = source.publisher(mode)
                 source_url = publish(store, settings, job, item, storage, token, guard, on_received, report)
@@ -431,13 +443,13 @@ def run_one(store, settings, claimed, received=None, cancellation=None, activity
             else:
                 # SDK 异常可能携带已签名地址，不写入接口、数据库或日志。
                 error = TransferError(f'数据集传输失败（{type(failure).__name__}），请检查凭据、网络和运行环境。')
-        if error is not None and cancellation is not None and cancellation.is_set():
+        if cancellation is not None and cancellation.is_set() and (error is not None or placeholder is not None):
             report('stopping')
             settle(store, job, item, owner, stopped=True, activity=activity)
         else:
             report('disk_wait' if space else 'settling')
             settle(store, job, item, owner, error, space=space, destination_blocked=destination_blocked,
-                   source_url=source_url, activity=activity)
+                   source_url=source_url, activity=activity, placeholder=placeholder)
 
 
 def worker_capacity(resources):

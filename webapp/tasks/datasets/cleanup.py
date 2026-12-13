@@ -1,10 +1,12 @@
-"""回收已删除数据集的工作区和已登记的未完成上传。"""
+"""回收已删除数据集的本地交付、工作区和已登记的未完成上传。"""
 import hashlib
 import json
 import logging
 import os
 from pathlib import Path
 import re
+import shutil
+import stat
 import uuid
 from contextlib import contextmanager
 
@@ -92,17 +94,88 @@ def workspace_task(job_id):
     return 'dataset:' + job_id
 
 
-def clear_local_partials(store, job, storage, base):
+def clear_local_delivery(store, job, storage, base, instance):
     from webapp.tasks.datasets.destinations.local import local_root
 
     job_id = job['id']
     if not re.fullmatch(r'[a-f0-9]{32}', job_id):
         raise ValueError('任务编号无效，无法安全清理。')
     root = local_root(job, storage, base)
+    if root.resolve() != root or root.is_symlink():
+        raise ValueError('任务目录包含链接，无法安全清理。')
     if not root.exists():
         return
-    if root.resolve() != root:
-        raise ValueError('任务目录包含链接，无法安全清理。')
+    if job['source_type'] == 'nemo':
+        clear_nemo_delivery(store, job, root, base, instance)
+        clear_local_partials(store, job, root)
+    else:
+        # Hugging Face 按任务编号隔离。清除整个任务目录也能回收发布后未及结算的文件。
+        shutil.rmtree(root)
+
+
+def clear_nemo_delivery(store, job, root, base, instance):
+    from webapp.tasks.datasets.destinations.local import local_root, shared_delivery_lock
+    from webapp.tasks.datasets.destinations.placeholders import checked_path
+    from webapp.tasks.datasets.sources.nemo_http import METADATA_FILE
+    from webapp.tasks.datasets.sources.nemo_manifest import local_manifest_prefix
+
+    def shared_jobs(db):
+        candidates = db.execute(select(jobs.c.id, jobs.c.source_type, profiles.c.storage).join(
+            profiles, profiles.c.job_id == jobs.c.id).where(jobs.c.id != job['id'], jobs.c.state != 'deleted',
+            jobs.c.source_type == 'nemo', jobs.c.storage_mode == 'local')).mappings()
+        return [other['id'] for other in candidates if local_root(other, json.loads(other['storage']), base) == root]
+
+    def regular_file(relative):
+        try:
+            target = checked_path(root, relative)
+            info = target.lstat()
+        except (FileNotFoundError, NotADirectoryError, ValueError):
+            return None
+        if stat.S_ISREG(info.st_mode) and not getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return target
+        return None
+
+    # 站点目录允许共用。只处理此实例已经结算的文件，并和发布端串行核对同路径归属。
+    after = 0
+    while True:
+        with store.connect() as db:
+            files = db.execute(select(objects.c.seq, objects.c.path, objects.c.path_hash).where(
+                objects.c.job_id == job['id'], objects.c.instance_id == instance, objects.c.state == 'complete',
+                objects.c.seq > after).order_by(objects.c.seq).limit(500)).all()
+        if not files:
+            break
+        with shared_delivery_lock(root):
+            with store.connect() as db:
+                protected = set(db.execute(select(objects.c.path).where(objects.c.job_id.in_(shared_jobs(db)),
+                    objects.c.instance_id == instance, objects.c.state.in_(('running', 'complete')),
+                    objects.c.path_hash.in_([file.path_hash for file in files]))).scalars())
+            for file in files:
+                if file.path != METADATA_FILE and file.path not in protected:
+                    target = regular_file(file.path)
+                    if target is not None:
+                        target.unlink(missing_ok=True)
+        after = files[-1].seq
+
+    with shared_delivery_lock(root):
+        target = regular_file(METADATA_FILE)
+        if target is None:
+            return
+        identity = local_manifest_prefix(job['id']) + instance
+        with store.connect() as db:
+            known = db.execute(select(settings.c.value).where(settings.c.key == identity)).scalar()
+            if not known:
+                return
+            other_keys = [local_manifest_prefix(other) + instance for other in shared_jobs(db)]
+            other_values = db.execute(select(settings.c.value).where(settings.c.key.in_(other_keys))).scalars().all()
+        with target.open('rb') as stream:
+            digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+        # 清单发布前先记录新旧摘要。文件仍符合本任务的摘要才可删除，共用同一份清单时保留。
+        if digest in json.loads(known) and all(digest not in json.loads(value) for value in other_values):
+            target.unlink(missing_ok=True)
+
+
+def clear_local_partials(store, job, root):
+    job_id = job['id']
 
     def walk_error(error):
         raise error
@@ -169,8 +242,9 @@ def clean_next(store, configuration, busy_jobs=lambda: ()):
                 raise OSError('数据集工作区暂不可清理。')
             if job['storage_mode'] == 'local':
                 with store.connect() as db:
-                    storage = db.execute(select(profiles.c.storage).where(profiles.c.job_id == job['id'])).scalar_one()
-                clear_local_partials(store, job, json.loads(storage), base)
+                    storage = db.execute(select(profiles.c.storage).where(profiles.c.job_id == job['id'])).scalar()
+                if storage is not None:
+                    clear_local_delivery(store, job, json.loads(storage), base, instance)
     except Exception as error:
         # 外部系统异常时保留清理记录和必要凭据。日志只记录错误类型。
         LOGGER.warning('数据集 %s 在实例 %s 的清理将在稍后重试（%s）。', job['id'], instance, type(error).__name__)

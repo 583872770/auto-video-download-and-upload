@@ -69,7 +69,7 @@ class DatasetSource:
 
         with DiskBudget(store.directory, settings()[0]).lease(
                 'test', task=workspace_task(job['id']), reserve=max(MIB, item['size'])) as lease:
-            self.download(job, item, token, lease.path / 'payload', guard, received)
+            return self.download(job, item, token, lease.path / 'payload', guard, received)
 
     def publisher(self, mode):
         """使用对应保存器，需要特殊对象键或校验规则的来源可覆盖。"""

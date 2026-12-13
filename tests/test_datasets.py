@@ -4,6 +4,7 @@ import gzip
 import hashlib
 import json
 import os
+from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
@@ -246,6 +247,12 @@ class DatasetPageTests(unittest.TestCase):
                     self.assertFalse(any((self.store.directory / 'test-downloads').glob('*/payload')))
                     delivery = target / 'customer' / 'nemoarchive' / 'data.nemoarchive.org'
                     output = delivery / 'collection' / 'subfolder' / filename
+                    if mode == 'test':
+                        copy = target / 'customer' / 'test-datasets' / identity / output.relative_to(target / 'customer')
+                        if payload == expected:
+                            self.assertEqual(copy.read_bytes(), b'')
+                        else:
+                            self.assertFalse(copy.exists())
                     if mode == 'local':
                         self.assertEqual(output.read_bytes(), expected)
                         manifest = delivery / 'metadatas.jsonl'
@@ -255,7 +262,7 @@ class DatasetPageTests(unittest.TestCase):
                             web_file_path=nemo.DIRECTORY + item['path'], os_file_path=str(output), status='成功'))
                         partial = output.with_name(f'.frameflow-{identity}-ijklmnop.partial')
                         partial.write_bytes(b'incomplete')
-                        clear_local_partials(self.store, job, storage, self.root)
+                        clear_local_partials(self.store, job, delivery)
                         self.assertFalse(partial.exists())
                         self.assertEqual(output.read_bytes(), expected)
                     else:
@@ -657,7 +664,7 @@ class DatasetPageTests(unittest.TestCase):
                     ([object_row(identity, 2, 100)], None),
                  ]), patch('webapp.tasks.datasets.sources.huggingface_ranges.verify_source') as verify, \
                  patch('webapp.disk_budget.DiskBudget') as disk:
-                settings = lambda: ({}, None)
+                settings = lambda: ({}, self.root)
                 run_one(self.store, settings, claim(self.store, identity))
                 run_one(self.store, settings, claim(self.store, identity))
                 run_one(self.store, settings, claim(self.store, identity))
@@ -668,6 +675,32 @@ class DatasetPageTests(unittest.TestCase):
         result = self.client.get(f'/api/jobs/{identity}').json
         self.assertEqual((result['state'], result['total'], result['completed'], result['completed_bytes']),
                          ('complete', 2, 2, 2**20 + 101))
+        saved_files = f'{url}/{identity}/saved-files'
+        root = self.client.get(saved_files)
+        self.assertEqual([(row['name'], row['kind']) for row in root.json['items']], [('data', 'directory')])
+        directory = Path(root.json['root']) / 'data'
+        for name in ('1.tar', '2.tar'):
+            self.assertEqual((directory / name).read_bytes(), b'')
+
+        unrelated = directory / 'unmanaged.tar'
+        unrelated.write_bytes(b'real file')
+        rows = self.client.get(saved_files, query_string={'directory': 'data'}).json['items']
+        self.assertEqual([(row['name'], row['size']) for row in rows],
+                         [('1.tar', 0), ('2.tar', 0), ('unmanaged.tar', 9)])
+        self.assertEqual(self.client.get(saved_files, query_string={'directory': '../'}).status_code, 400)
+        self.assertEqual(self.client.delete(saved_files, json={'path': 'data/1.tar'}).status_code, 403)
+        for relative, status in [('data', 409), ('../other.tar', 400), ('data/1.tar', 200)]:
+            response = self.client.delete(saved_files, json={'path': relative}, headers=self.headers)
+            self.assertEqual(response.status_code, status, response.json)
+        self.assertFalse((directory / '1.tar').exists())
+        self.assertEqual(unrelated.read_bytes(), b'real file')
+        self.assertEqual(self.client.get(f'/api/jobs/{identity}').json['completed'], 2)
+
+        deleted = self.client.post(path, json={'action': 'delete', 'confirmation': data['name']}, headers=self.headers)
+        self.assertEqual(deleted.status_code, 202, deleted.json)
+        clean_next(self.store, settings)
+        self.assertEqual((directory / '2.tar').read_bytes(), b'')
+        self.assertEqual(unrelated.read_bytes(), b'real file')
 
     def test_test_mode_falls_back_to_test_workspace_and_reclaims_it(self):
         from webapp.tasks.datasets.sources.huggingface import verify_source
@@ -717,6 +750,29 @@ class DatasetPageTests(unittest.TestCase):
                 run_one(self.store, settings, claimed, activity=activity)
                 source.assert_called_once()
             self.assertEqual((target / 'customer' / 'huggingface' / identity / item['path']).read_bytes(), b'data')
+            directory = target / 'customer' / 'huggingface' / identity
+            (directory / 'subdir').mkdir()
+            (directory / 'extra.txt').write_bytes(b'extra')
+            (directory / '.frameflow-example1.partial').write_bytes(b'partial')
+            files_url = endpoint + '/saved-files'
+            with patch('webapp.tasks.datasets.saved_files.PAGE_SIZE', 2):
+                first = self.client.get(files_url).json
+                self.assertEqual(first['root'], str(directory))
+                self.assertEqual((first['directories'], first['files']), (2, 2))
+                self.assertEqual([row['name'] for row in first['items']], ['data', 'subdir'])
+                second = self.client.get(files_url, query_string={'after': first['next_cursor']}).json
+                self.assertEqual([row['name'] for row in second['items']], ['.frameflow-example1.partial', 'extra.txt'])
+                self.assertFalse(second['items'][0]['actionable'])
+            downloaded = self.client.get(files_url, query_string={'directory': 'data'}).json['items']
+            self.assertEqual([(row['name'], row['size']) for row in downloaded], [('1.tar', 4)])
+            found = self.client.get(files_url, query_string={'search': 'EXTRA'}).json['items']
+            self.assertEqual([(row['name'], row['size']) for row in found], [('extra.txt', 5)])
+            self.assertGreater(found[0]['modified_at'], 0)
+            self.assertEqual(self.client.delete(files_url, json={'path': '.frameflow-example1.partial'},
+                                                headers=self.headers).status_code, 409)
+            self.assertEqual(self.client.delete(files_url, json={'path': item['path']},
+                                                headers=self.headers).status_code, 200)
+            self.assertFalse((directory / item['path']).exists())
             self.assertEqual(self.client.get(f'/api/jobs/{identity}').json['state'], 'complete')
             sample = activity.snapshot()
             self.store.progress_cache.publish_dataset_activity('local', {})
@@ -735,6 +791,65 @@ class DatasetPageTests(unittest.TestCase):
             legacy = self.client.get(log_url).json
             self.assertEqual((legacy['started_at'], legacy['finished_at'], legacy['logs']),
                              (None, detail['finished_at'], []))
+
+    def test_saved_files_protects_shared_nemo_delivery_directory(self):
+        endpoint = '/api/jobs/datasets'
+        storage = dict(storage_mode='local', path=str(self.root / 'nemo-output'))
+        with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
+            for name in ('Dataset A', 'Dataset B'):
+                created = self.client.post(endpoint, json=dict(source_type='nemo', customer='Fixture',
+                    name=name, storage=storage), headers=self.headers)
+                self.assertEqual(created.status_code, 201, created.json)
+        url = f"{endpoint}/{created.json['id']}/saved-files"
+        root = Path(storage['path']) / 'nemoarchive' / 'data.nemoarchive.org'
+        root.mkdir(parents=True)
+        target = root / 'metadatas.jsonl'
+        target.write_bytes(b'{}\n')
+        page = self.client.get(url).json
+        self.assertTrue(page['shared'])
+        self.assertEqual([(row['name'], row['size']) for row in page['items']], [(target.name, 3)])
+        self.assertEqual(self.client.delete(url, json=dict(path=target.name), headers=self.headers).status_code, 409)
+        self.assertTrue(target.is_file())
+
+    def test_delete_nemo_local_delivery_preserves_shared_and_unmanaged_files(self):
+        from webapp.tasks.datasets.metrics import session_key
+        from webapp.tasks.datasets.sources.nemo_manifest import local_manifest_prefix
+
+        endpoint = '/api/jobs/datasets'
+        storage = dict(storage_mode='local', path=str(self.root / 'nemo-output'))
+        root = Path(storage['path']) / 'nemoarchive' / 'data.nemoarchive.org'
+        (root / 'data').mkdir(parents=True)
+        for filename in ('1.tar', '2.tar', '3.tar', 'unmanaged.tar'):
+            (root / 'data' / filename).write_bytes(b'data')
+        manifest = root / 'metadatas.jsonl'
+        manifest.write_bytes(b'{}\n')
+        names = ('Dataset A', 'Dataset B')
+        identities = []
+        with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
+            for name in names:
+                created = self.client.post(endpoint, json=dict(source_type='nemo', customer='Fixture',
+                    name=name, storage=storage), headers=self.headers)
+                self.assertEqual(created.status_code, 201, created.json)
+                identities.append(created.json['id'])
+        with self.store.connect() as db:
+            for identity, records in zip(identities, ((1, 2), (2,))):
+                db.execute(settings.insert().values(key=session_key(identity, 'local'), value='{}'))
+                db.execute(settings.insert().values(key=local_manifest_prefix(identity) + 'local',
+                    value=json.dumps([hashlib.sha256(b'{}\n').hexdigest()])))
+                db.execute(dataset_objects.insert(), [dict(object_row(identity, number), state='complete',
+                    instance_id='local') for number in records])
+            db.execute(dataset_objects.insert().values(**dict(object_row(identities[0], 3), state='failed',
+                instance_id='local')))
+        for name, identity in zip(names, identities):
+            deleted = self.client.post(f'{endpoint}/{identity}/control', headers=self.headers,
+                json={'action': 'delete', 'confirmation': name})
+            self.assertEqual(deleted.status_code, 202, deleted.json)
+            clean_next(self.store, lambda: ({}, self.root))
+            self.assertFalse((root / 'data' / '1.tar').exists())
+            self.assertEqual((root / 'data' / '2.tar').exists(), name == names[0])
+            self.assertEqual(manifest.exists(), name == names[0])
+            self.assertTrue((root / 'data' / '3.tar').exists())
+            self.assertTrue((root / 'data' / 'unmanaged.tar').exists())
 
     def test_oss_dataset_streams_verified_bytes_without_staging(self):
         from oss2.exceptions import NoSuchKey
@@ -882,6 +997,35 @@ class DatasetPageTests(unittest.TestCase):
 class DatasetFleetTests(unittest.TestCase):
     setUp = test_fleet.FleetTests.setUp
     setup_fleet = test_fleet.FleetTests.setup_fleet
+
+    def test_test_file_manager_reads_and_deletes_on_the_selected_instance(self):
+        from webapp.tasks.datasets.destinations.placeholders import test_root
+
+        storage = dict(storage_mode='test', path='test-output')
+        endpoint = '/api/jobs/datasets'
+        with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
+            created = self.client.post(endpoint, json=dict(source='nvidia/fixture', customer='Fixture',
+                name='Saved files', storage=storage), headers=self.headers)
+        self.assertEqual(created.status_code, 201, created.json)
+        identity = created.json['id']
+        endpoint += f'/{identity}/saved-files'
+        job = dict(id=identity, source_type='huggingface')
+        for instance in ('alpha', 'beta'):
+            test_fleet.FleetTests.serve(self, instance)
+            root = test_root(job, storage, self.root / instance)
+            root.mkdir(parents=True)
+            (root / 'same-name.tar').touch()
+
+        alpha = {**self.headers, 'X-Instance-ID': 'alpha'}
+        beta = {**self.headers, 'X-Instance-ID': 'beta'}
+        for headers in (alpha, beta):
+            result = self.client.get(endpoint, headers=headers)
+            self.assertEqual(result.status_code, 200, result.json)
+            self.assertEqual([(row['name'], row['size']) for row in result.json['items']], [('same-name.tar', 0)])
+        result = self.client.delete(endpoint, json={'path': 'same-name.tar'}, headers=alpha)
+        self.assertEqual(result.status_code, 200, result.json)
+        self.assertEqual(self.client.get(endpoint, headers=alpha).json['items'], [])
+        self.assertEqual(len(self.client.get(endpoint, headers=beta).json['items']), 1)
 
     def test_file_list_paginates_after_sorting_by_start_time(self):
         endpoint = '/api/jobs/datasets'
@@ -1166,22 +1310,35 @@ class DatasetFleetTests(unittest.TestCase):
         delivered.write_bytes(b'delivered')
         partial = delivered.parent / '.frameflow-broken12.partial'
         partial.write_bytes(b'partial')
+        other_instance = self.root / 'beta' / 'results' / 'customer' / 'huggingface' / identity / 'expired.tar'
+        other_instance.parent.mkdir(parents=True)
+        other_instance.write_bytes(b'unsettled')
         with DiskBudget(self.a.directory, runtime).lease('downloads', task=workspace_task(identity), reserve=1) as lease:
             workspace = lease.path
             (workspace / 'payload').write_bytes(b'unfinished')
             lease.preserve = True
         with patch.dict(os.environ, environment):
-            with patch('webapp.tasks.datasets.cleanup.clear_local_partials', side_effect=OSError):
+            with patch('webapp.tasks.datasets.cleanup.clear_local_delivery', side_effect=OSError) as clear:
                 clean_next(self.a, lambda: (runtime, self.root / 'alpha'), lambda: (identity,))
-            self.assertTrue(workspace.exists())
+                clear.assert_not_called()
+                self.assertTrue(workspace.exists())
+                with self.assertLogs('webapp.tasks.datasets.cleanup', level='WARNING'):
+                    clean_next(self.a, lambda: (runtime, self.root / 'alpha'))
+            self.assertTrue(delivered.exists())
+            with self.manager.connect() as db:
+                queued = dataset_cleanup.c.instance_id == 'alpha'
+                self.assertGreater(db.execute(select(dataset_cleanup.c.retry_at).where(queued)).scalar_one(), 0)
+                db.execute(dataset_cleanup.update().where(queued).values(retry_at=0))
             clean_next(self.a, lambda: (runtime, self.root / 'alpha'))
             self.assertFalse(partial.exists())
             self.assertFalse(workspace.exists())
-            self.assertEqual(delivered.read_bytes(), b'delivered')
+            self.assertFalse(root.exists())
+            self.assertTrue(other_instance.exists())
             with self.manager.connect() as db:
                 self.assertIsNotNone(db.execute(select(dataset_jobs.c.id)
                     .where(dataset_jobs.c.id == identity)).scalar())
             clean_next(self.b, lambda: (runtime, self.root / 'beta'))
+            self.assertFalse(other_instance.exists())
         with self.manager.connect() as db:
             self.assertIsNone(db.execute(select(dataset_jobs.c.id).where(dataset_jobs.c.id == identity)).scalar())
             self.assertIsNone(db.execute(select(dataset_objects.c.seq).where(dataset_objects.c.job_id == identity)).scalar())

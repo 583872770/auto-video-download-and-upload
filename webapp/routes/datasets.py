@@ -1,5 +1,8 @@
 import json
+import hashlib
+import re
 import uuid
+from urllib.parse import urlencode
 
 from flask import abort, g, jsonify, request
 from sqlalchemy import select
@@ -15,6 +18,10 @@ from webapp.database import (batches, dataset_job_profiles as profiles, dataset_
 from webapp.statistics import stamp
 from webapp.tasks.datasets.transfer import clock, transaction
 from webapp.tasks.datasets.destinations import storage_settings
+from webapp.tasks.datasets.destinations.local import relative_parts
+from webapp.tasks.datasets.destinations.placeholders import checked_path
+from webapp.tasks.datasets.saved_files import entry_action, file_kind, list_directory, saved_root
+from webapp.tasks.datasets.sources.nemo_http import METADATA_FILE
 from webapp.fleet import DOWNLOAD_ROLES, ONLINE_SECONDS
 
 
@@ -47,7 +54,7 @@ def validate_task_settings(data):
         raise ValueError('请在下载工作台或下载实例选择任务，并在实例设置中配置文件并发。')
 
 
-def register_datasets(app, store):
+def register_datasets(app, store, configuration):
     def choices(db):
         if not store.fleet:
             return [dict(id='local', name='本机', online=True)]
@@ -135,6 +142,77 @@ def register_datasets(app, store):
                 abort(404, description='文件不存在。')
             now = clock(db, store) if row['state'] == 'running' else 0
         return jsonify(next(file_history(store, [row], now, include_logs=True)))
+
+    @app.route('/api/jobs/datasets/<identity>/saved-files', methods=['GET', 'DELETE'])
+    def dataset_saved_files(identity):
+        if not re.fullmatch(r'[a-f0-9]{32}', identity):
+            abort(404)
+        deleting = request.method == 'DELETE'
+        if deleting:
+            administrator('仅管理员可以删除任务文件。')
+        directory = request.args.get('directory', '')
+        after = request.args.get('after', '')
+        search = field(request.args, 'search', 255)
+        if len(after) > 4096 or after and not after.startswith(('0:', '1:')):
+            raise ValueError('目录分页参数无效。')
+        if directory:
+            relative_parts(directory)
+        body = form() if deleting else None
+        if deleting:
+            relative_parts(body.get('path'))
+
+        # 目录在执行实例的磁盘中，代理前先检查用户权限。实例凭据只可访问本地资源。
+        if store.fleet and not g.fleet_rpc:
+            from webapp.fleet_routes import rpc, selected_id
+
+            instance = selected_id()
+            if instance != store.fleet.id:
+                query = urlencode(dict(directory=directory, after=after, search=search))
+                return jsonify(rpc(store.fleet, instance, request.path + '?' + query,
+                                   method='DELETE' if deleting else 'GET', data=body))
+
+        with (transaction(store) if deleting else store.connect()) as db:
+            candidates = select(jobs.c.id, jobs.c.source_type, jobs.c.storage_mode, jobs.c.scan_until,
+                                profiles.c.storage).join(profiles, profiles.c.job_id == jobs.c.id).where(
+                jobs.c.state != 'deleted')
+            statement = candidates.where(jobs.c.id == identity)
+            job = db.execute(statement.with_for_update() if deleting else statement).mappings().first()
+            if not job:
+                abort(404, description='任务不存在。')
+            if job['storage_mode'] not in ('local', 'test'):
+                raise Conflict('此任务的文件保存在云端，请在对象存储中管理。')
+            base = configuration()[1]
+            root = saved_root(job, json.loads(job['storage']), base)
+            shared = False
+            if job['source_type'] == 'nemo' and job['storage_mode'] == 'local':
+                # 方案二目录可以由多个任务共用，共用时只浏览，保护其他任务的交付件。
+                others = candidates.where(jobs.c.id != identity, jobs.c.source_type == 'nemo',
+                                          jobs.c.storage_mode == 'local')
+                shared = any(saved_root(other, json.loads(other['storage']), base) == root
+                             for other in db.execute(others).mappings())
+            try:
+                if not deleting:
+                    return jsonify(root=str(root), shared=shared, **list_directory(root, directory, after, search))
+                if shared:
+                    raise Conflict('多个任务使用此目录，当前只能浏览。')
+                path = body['path']
+                target = checked_path(root, path)
+                kind = file_kind(target.lstat())
+                if kind != 'file' or not entry_action(target.name, kind):
+                    raise Conflict('此路径不是可删除的普通文件。')
+                # 文件领取和结算也先锁任务行，避免删除尚在写入或待结算的文件。
+                now = clock(db, store)
+                if job['source_type'] == 'nemo' and path == METADATA_FILE and job['scan_until'] > now:
+                    raise Conflict('交付清单正在生成，请稍后删除。')
+                busy = db.execute(select(objects.c.seq).where(objects.c.job_id == identity,
+                    objects.c.path_hash == hashlib.sha256(path.encode()).hexdigest(), objects.c.state == 'running',
+                    objects.c.lease_until > now)).scalar()
+                if busy is not None:
+                    raise Conflict('文件仍在处理，请等处理完成后删除。')
+                target.unlink()
+            except (FileNotFoundError, NotADirectoryError):
+                abort(404, description='文件或目录已不存在，请刷新。')
+        return jsonify(ok=True)
 
     @app.post('/api/jobs/datasets/<identity>/control')
     def dataset_control(identity):
