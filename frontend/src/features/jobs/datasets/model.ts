@@ -78,6 +78,7 @@ export interface DatasetSelection extends DatasetJob {
   selected_here: boolean;
   in_flight: boolean;
   stopping: boolean;
+  scan_only?: boolean;
 }
 
 export function datasetInstanceStatus(job: DatasetSelection) {
@@ -85,6 +86,9 @@ export function datasetInstanceStatus(job: DatasetSelection) {
   if (['scanning', 'transferring', 'finalizing'].includes(job.state)) {
     if (!job.selected_here) return '未加入';
     if (job.paused) return job.in_flight ? '暂停领取 · 正在收尾' : '已暂停领取';
+    if (job.scan_only && job.state !== 'scanning')
+      return job.in_flight ? '目录扫描完成 · 在途文件收尾' : '目录扫描完成 · 下载已关闭';
+    if (job.scan_only && !job.scan_retry_at) return '仅扫描目录';
   }
   return datasetStatus(job);
 }

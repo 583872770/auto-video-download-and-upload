@@ -62,7 +62,7 @@ def publish_oss(bucket, key, job, item, token, guard, store, settings, storage, 
     except oss2.exceptions.OssError as error:
         if not oss_existing(bucket, key, item):
             raise
-        record_failure('OSS 上传异常，已重新核对目标对象', error)
+        record_failure('OSS 上传异常，已重新核对目标对象', error, file_only=True)
     if not oss_existing(bucket, key, item):
         raise TransferError('上传完成后未找到 OSS 对象。')
 

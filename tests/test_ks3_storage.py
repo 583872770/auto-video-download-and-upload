@@ -64,9 +64,10 @@ class KS3StorageTests(unittest.TestCase):
 
         track = Mock()
         activity = FileActivity()
+        count_result = Mock()
         with closing(ks3_storage.open_ks3(config)) as client, \
              patch.object(client._endpoint.http_session, 'send', side_effect=send), \
-             patch.object(ks3_storage, 'PART_SIZE', 3), collect(activity):
+             patch.object(ks3_storage, 'PART_SIZE', 3), collect(activity, count_result=count_result):
             observe_ks3(client)
             source = BytesIO(b'abcdef')
 
@@ -76,8 +77,12 @@ class KS3StorageTests(unittest.TestCase):
             ks3_storage.write_object(client, 'fixture-bucket', 'data/file', 6, read,
                                      lambda: None, {'hf-xet-hash': 'fixture-hash'}, None, track=track)
         self.assertEqual(len(requests), 4)
-        details = [entry['details'] for entry in activity.snapshot()['logs'] if entry['message'] == '金山云 KS3 请求']
+        logs = activity.snapshot()['logs']
+        details = [entry['details'] for entry in logs if entry['message'].endswith('：发起请求')]
         self.assertEqual(len(details), 4)
+        self.assertIn('KS3 上传分片：请求成功（HTTP 200）', [entry['message'] for entry in logs])
+        self.assertEqual(count_result.call_count, 4)
+        count_result.assert_any_call('KS3 上传分片', 'success', '200')
         self.assertIn('请求 URL：https://fixture-bucket.ks3-jr-beijing.ksyuncs.com/data/file', details[1])
         self.assertIn('partNumber=1', details[1])
         self.assertIn('uploadId=[已隐藏]', details[1])

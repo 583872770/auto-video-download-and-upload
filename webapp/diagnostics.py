@@ -122,11 +122,15 @@ def worker_name(slot):
     return f'processing-{abs(slot)-2}' if slot < -1 else 'maintenance' if slot == -1 else str(slot)
 
 
+def runtime_slots():
+    return ['supervisor', 'maintenance', *(f'processing-{n}' for n in range(8)), *map(str, range(96))]
+
+
 def runtime_log(directory, slot='supervisor', config=None):
     from pathlib import Path
     from webapp.disk_budget import safe_path, MIB
     from webapp.maintenance import BoundedLog
-    if str(slot) not in {'supervisor', 'maintenance', *(f'processing-{n}' for n in range(8)), *(str(number) for number in range(96))}:
+    if str(slot) not in runtime_slots():
         raise ValueError('无效的日志进程编号')
     root = Path(directory).resolve()
     path = safe_path(root / 'logs' / 'instance' / f'{slot}.log', root)
@@ -141,7 +145,7 @@ def read_runtime_logs(directory, *, since=None):
     root = Path(directory).resolve()
     sections = []
     # Fixed allowlist and 3 KiB per file: the response is bounded too.
-    for slot in ['supervisor', 'maintenance', *(f'processing-{n}' for n in range(8)), *range(96)]:
+    for slot in runtime_slots():
         try:
             path = safe_path(root / 'logs' / 'instance' / f'{slot}.log', root)
             with path.open('rb') as stream:

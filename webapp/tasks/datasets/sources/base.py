@@ -51,9 +51,6 @@ class DatasetSource:
     def obsolete_entry(self, metadata):
         return False
 
-    def prepare_file(self, item, guard):
-        pass
-
     def local_directory(self, identity):
         raise NotImplementedError
 

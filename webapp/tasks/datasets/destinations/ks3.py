@@ -13,12 +13,43 @@ from webapp.tasks.storage import ks3
 from webapp.tasks.storage.workspace import MIB
 
 
-def observe_ks3(client):
-    if current.get() is not None:
-        def observe(request, **kwargs):
-            record_request('金山云 KS3 请求', request=request)
+KS3_OPERATIONS = {
+    'HeadObject': '检查对象',
+    'PutObject': '上传对象',
+    'CreateMultipartUpload': '初始化分片上传',
+    'UploadPart': '上传分片',
+    'CompleteMultipartUpload': '合并上传分片',
+    'AbortMultipartUpload': '取消分片上传',
+}
 
-        client.meta.events.register('before-send.s3', observe)
+
+def observe_ks3(client, subject=''):
+    if current.get() is None:
+        return
+
+    def purpose(operation):
+        return f'KS3 {KS3_OPERATIONS.get(operation, operation)}{subject}'
+
+    def send(request, event_name, **kwargs):
+        record_request(f'{purpose(event_name.rsplit(".", 1)[-1])}：发起请求', request=request)
+
+    def receive(response, caught_exception, operation, request_dict, **kwargs):
+        label = purpose(operation.name)
+        address = dict(url=request_dict.get('url'), method=request_dict.get('method'))
+        if response is None:
+            record_failure(f'{label}：请求失败', caught_exception, **address, count_result=True)
+            return
+        http, parsed = response
+        if 200 <= http.status_code < 300 and not parsed.get('Error'):
+            record_request(f'{label}：请求成功', response=parsed, **address, result='success')
+        elif 300 <= http.status_code < 400:
+            record_request(f'{label}：收到重定向', response=parsed, **address, result='redirected')
+        else:
+            record_failure(f'{label}：请求失败', response=parsed, **address, count_result=True)
+
+    client.meta.events.register('before-send.s3', send)
+    # 按 HTTP 尝试记录响应，包含 SDK 内部重试。回调不参与 SDK 的重试决定。
+    client.meta.events.register('needs-retry.s3', receive)
 
 
 def publish_to_ks3(store, settings, job, item, storage, token, guard, received, report):
@@ -54,7 +85,7 @@ def publish_to_ks3(store, settings, job, item, storage, token, guard, received, 
                     ks3.write_file(client, bucket, key, temporary, size, guard, metadata, content_type, track=track)
 
         ks3.checked_publish(client, bucket, key, size, metadata, write,
-                            on_error=partial(record_failure, '金山云 KS3 上传或校验异常'))
+                            on_error=partial(record_failure, '金山云 KS3 上传或校验异常', file_only=True))
 
 
 def publish_nemo_to_ks3(store, settings, job, item, storage, token, guard, received, report):
@@ -87,10 +118,11 @@ def publish_nemo_to_ks3(store, settings, job, item, storage, token, guard, recei
 
         def publish(write):
             return ks3.checked_publish(client, bucket, key, item['size'], metadata, write,
-                                       on_error=partial(record_failure, '金山云 KS3 上传或校验异常'))
+                                       on_error=partial(record_failure, '金山云 KS3 上传或校验异常', file_only=True))
 
-        if json.loads(item['source_meta']).get('size_estimated'):
-            # 核验已有对象之前先确定精确大小和实际摘要，避免把目录估算值用于去重。
+        meta = json.loads(item['source_meta'])
+        if meta.get('size_estimated') or meta.get('portal_candidate'):
+            # 先用正文确认大小、摘要和方案二路径，再核验已有对象。
             with downloaded() as temporary:
                 metadata['nemo-md5'] = item['verified_md5']
                 result = publish(partial(upload, temporary))
@@ -107,4 +139,5 @@ def publish_nemo_to_ks3(store, settings, job, item, storage, token, guard, recei
 
 def abort_ks3(job, storage, item):
     with closing(ks3.open_ks3(storage)) as client:
+        observe_ks3(client)
         ks3.abort_upload(client, storage['ks3_bucket'], item['object_key'], item['upload_id'])

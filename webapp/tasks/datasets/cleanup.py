@@ -203,6 +203,7 @@ def clear_local_partials(store, job, root):
 def clean_next(store, configuration, busy_jobs=lambda: (), *, clash=None):
     from webapp.account_secrets import AccountSecrets
     from webapp.tasks.datasets.destinations import DATASET_DESTINATIONS, storage_settings
+    from webapp.tasks.datasets.external_log import collect, secret_values
     from webapp.tasks.datasets.transfer import clock, current_instance, transaction
     from webapp.disk_budget import DiskBudget
     from webapp.network_proxy import use_proxy
@@ -236,8 +237,13 @@ def clean_next(store, configuration, busy_jobs=lambda: (), *, clash=None):
             abort = DATASET_DESTINATIONS[job['storage_mode']].abort
             if abort is None:
                 raise ValueError('此保存方式没有分片清理方法。')
-            with use_proxy(configuration()[0], clash):
-                abort(job, storage_settings(job, AccountSecrets().decrypt(job)), item)
+            secrets = AccountSecrets().decrypt(job)
+            count_result = store.workbench_log.count_result if job['source_type'] == 'nemo' else None
+            with (use_proxy(configuration()[0], clash),
+                  collect(None, publish=store.workbench_log.write,
+                          count_result=count_result) as trace):
+                trace.secrets = tuple(sorted(set(secret_values(secrets)), key=len, reverse=True))
+                abort(job, storage_settings(job, secrets), item)
         else:
             config, base = configuration()
             if not DiskBudget(store.directory, config).cleanup_dataset(workspace_task(job['id'])):

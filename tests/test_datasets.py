@@ -51,6 +51,39 @@ def start_dataset(test, job, headers, previous=None):
 class DatasetPageTests(unittest.TestCase):
     setUp = test_scale.ScaleTests.setUp
 
+    @patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='})
+    def test_nemo_scan_only_preserves_files_for_download_after_reenabling(self):
+        config = self.client.put('/api/config', json={'nemo_download_enabled': False}, headers=self.headers)
+        self.assertEqual(config.status_code, 200, config.json)
+        created = self.client.post('/api/jobs/datasets', json=dict(source_type='nemo', customer='Fixture',
+            name='Scan only', storage=dict(storage_mode='test')), headers=self.headers)
+        self.assertEqual(created.status_code, 201, created.json)
+        identity = created.json['id']
+        started = start_dataset(self, identity, self.headers)
+        self.assertEqual(started.status_code, 200, started.json)
+
+        scan, _, owner = claim(self.store, identity, scan=True, nemo_download_enabled=False)
+        save_page(self.store, scan, owner, [object_row(identity, 1)], json.dumps({'queue': ['next-page']}))
+        self.assertIsNone(claim(self.store, identity, scan=False, nemo_download_enabled=False))
+        scan, _, owner = claim(self.store, identity, scan=True, nemo_download_enabled=False)
+        save_page(self.store, scan, owner, [object_row(identity, 2)], None)
+        self.assertIsNone(claim(self.store, identity, nemo_download_enabled=False))
+
+        workbench = self.client.get('/api/jobs/workbench', headers=self.headers).json['dataset']
+        self.assertEqual((workbench['state'], workbench['total'], workbench['busy'], workbench['scan_only']),
+                         ('transferring', 2, 0, True))
+        capacity = self.client.get('/api/config/dataset-capacity?source_type=nemo', headers=self.headers).json
+        self.assertEqual((capacity['effective_limit'], capacity['inflight']), (0, 0))
+
+        config = self.client.put('/api/config', json={'nemo_download_enabled': True}, headers=self.headers)
+        self.assertEqual(config.status_code, 200, config.json)
+        self.assertFalse(self.client.get('/api/jobs/workbench', headers=self.headers).json['dataset']['scan_only'])
+        work = claim(self.store, identity)
+        self.assertEqual(work[1]['attempts'], 1)
+        settle(self.store, *work)
+        settle(self.store, *claim(self.store, identity))
+        self.assertEqual(self.client.get(f'/api/jobs/{identity}').json['state'], 'complete')
+
     def test_source_storage_capabilities_apply_on_create_and_edit(self):
         endpoint = '/api/jobs/datasets'
         with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
@@ -116,8 +149,8 @@ class DatasetPageTests(unittest.TestCase):
         save_page(self.store, active_scan, scan_owner, [], None)
         self.assertEqual(self.client.get(f'/api/jobs/{identity}').json['state'], 'complete')
 
-    def test_nemo_directory_unavailable_uses_portal_scanner_after_start(self):
-        from webapp.tasks.datasets.sources.nemo_http import NemoError
+    def test_nemo_first_directory_error_retries_same_page_without_using_portal(self):
+        from webapp.tasks.datasets.sources import nemo_http as nemo
 
         data = dict(source_type='nemo', customer='Fixture', name='NeMO', storage=dict(
             storage_mode='ks3', ks3_endpoint='ks3-cn-beijing.ksyuncs.com', ks3_region='BEIJING',
@@ -135,12 +168,27 @@ class DatasetPageTests(unittest.TestCase):
             self.assertEqual(selection.status_code, 200, selection.json)
             started = workbench_action(self, identity, 'start', self.headers)
             self.assertEqual(started.status_code, 200, started.json)
-            with patch('webapp.tasks.datasets.sources.nemo_http.portal_page', return_value=([], None)) as portal, \
-                 patch('webapp.tasks.datasets.sources.nemo_http.directory_page', side_effect=NemoError('offline')) as directory:
+            listing = SimpleNamespace(status_code=200, text='''<h1>Index of /</h1><table>
+              <tr><td><a href="file.txt">file.txt</a></td><td align="right">5</td></tr>
+              <tr><th><hr></th></tr></table></body></html>''')
+            with (patch.object(nemo, 'portal_page') as portal,
+                  patch.object(nemo.requests, 'get', side_effect=[
+                      nemo.requests.exceptions.SSLError('TLS connection interrupted'), listing]) as request):
                 run_one(self.store, lambda: ({}, self.root), claim(self.store, identity))
-            portal.assert_called_once()
-            directory.assert_called_once()
-            self.assertEqual(self.client.get(f'/api/jobs/{identity}').json['state'], 'finalizing')
+                saved = self.client.get(f'/api/jobs/{identity}').json
+                self.assertEqual(saved['state'], 'scanning')
+                self.assertIn('TLS', saved['error'])
+                self.assertIsNotNone(saved['scan_retry_at'])
+                self.assertIsNone(claim(self.store, identity))
+                with self.store.connect() as db:
+                    cursor = db.execute(select(dataset_jobs.c.cursor).where(dataset_jobs.c.id == identity)).scalar_one()
+                    self.assertIsNone(cursor)
+                    db.execute(dataset_jobs.update().where(dataset_jobs.c.id == identity).values(scan_until=0))
+                run_one(self.store, lambda: ({}, self.root), claim(self.store, identity))
+            self.assertEqual([call.args[0] for call in request.call_args_list], [nemo.DIRECTORY, nemo.DIRECTORY])
+            portal.assert_not_called()
+            saved = self.client.get(f'/api/jobs/{identity}').json
+            self.assertEqual((saved['state'], saved['total'], saved['error']), ('transferring', 1, None))
 
     def test_nemo_directory_scan_keeps_pending_pages_on_source_error(self):
         from webapp.tasks.datasets.sources import nemo_http as nemo
@@ -359,17 +407,21 @@ class DatasetPageTests(unittest.TestCase):
         self.assertEqual(records[0]['web_file_path'], url)
 
     def test_nemo_directory_preserves_paths_and_uses_rounded_sizes_without_probes(self):
+        from webapp.tasks.datasets.external_log import collect
         from webapp.tasks.datasets.sources import nemo_http as nemo
 
         base = nemo.DIRECTORY + 'collection/project/'
-        listing = SimpleNamespace(status_code=200, text='''<table>
+        listing = SimpleNamespace(status_code=200, text='''<h1>Index of /collection/project</h1><table>
           <tr><td><a href="../">Parent Directory</a></td></tr>
           <tr><td><a href="child/">child/</a></td></tr>
           <tr><td><a href="file%20name.txt">file name.txt</a></td>
           <td align="right">2021-03-19 09:42</td><td align="right">1.2K</td></tr>
-        </table>''')
+          <tr><th><hr></th></tr>
+        </table></body></html>''')
+        log = self.store.workbench_log
         with (patch.object(nemo.requests, 'head') as head,
-              patch.object(nemo.requests, 'get', return_value=listing) as get):
+              patch.object(nemo.requests, 'get', return_value=listing) as get,
+              collect(None, publish=log.write, count_result=log.count_result)):
             entries, cursor = nemo.directory_page(dict(id='fixture', cursor=json.dumps({'queue': [base]})))
         self.assertEqual(json.loads(cursor), {'queue': [base + 'child/']})
         self.assertEqual([(row['path'], row['size']) for row in entries], [('collection/project/file name.txt', 1228)])
@@ -377,17 +429,41 @@ class DatasetPageTests(unittest.TestCase):
         self.assertTrue(json.loads(entries[0]['source_meta'])['size_estimated'])
         head.assert_not_called()
         get.assert_called_once_with(base, timeout=(10, 60), headers=nemo.BROWSER_HEADERS)
+        runtime = self.client.get('/api/disk/logs?view=workbench').json
+        self.assertIn('【扫描目录】请求成功（HTTP 200）', runtime['text'])
+        self.assertEqual(runtime['request_stats'][0]['success'], 1)
 
-    def test_nemo_portal_probe_backs_off_on_head_rate_limit_without_retry_header(self):
+    def test_nemo_directory_rejects_truncated_index_and_invalid_table_entries(self):
         from webapp.tasks.datasets.sources import nemo_http as nemo
 
-        head = Mock(status_code=429, headers={})
-        with (patch.object(nemo.requests, 'head', return_value=nullcontext(head)),
-              patch.object(nemo.requests, 'get') as request,
+        start = '<h1>Index of /pending</h1><table>'
+        finish = '<tr><th><hr></th></tr></table></body></html>'
+        valid = '<tr><td><a href="sample.txt">sample.txt</a></td></tr>'
+        job = dict(id='fixture', cursor=json.dumps({'queue': [nemo.DIRECTORY + 'pending/']}))
+        for body in (start + valid, '<table>' + valid + finish, start + '<tr><td>sample.txt</td></tr>' + finish):
+            with (self.subTest(body=body), patch.object(nemo, '_request', return_value=SimpleNamespace(text=body)),
+                  self.assertRaises(nemo.NemoError) as error):
+                nemo.directory_page(job)
+            self.assertTrue(error.exception.retry)
+        redirected = SimpleNamespace(text=start + valid + finish, url=nemo.DIRECTORY)
+        with patch.object(nemo, '_request', return_value=redirected), self.assertRaisesRegex(nemo.NemoError, '其他地址'):
+            nemo.directory_page(job)
+
+    def test_nemo_portal_download_backs_off_on_rate_limit_without_extra_request(self):
+        from webapp.tasks.datasets.sources import nemo_http as nemo
+
+        meta = dict(size=4, gs_path='gs://nemo-public/biccn_unbundled/project/source.txt')
+        url = nemo._source_url(meta)
+        item = nemo._item({'id': 'fixture'}, meta, url)
+        response = Mock(status_code=429, headers={})
+        with (patch.object(nemo.requests, 'head') as head,
+              patch.object(nemo.requests, 'get', return_value=nullcontext(response)) as request,
               self.assertRaises(nemo.NemoRateLimited) as raised):
-            nemo._probe_size(nemo.DIRECTORY + 'file.tgz', portal=True)
+            nemo.download(item, self.root / 'file.txt', Mock())
         self.assertEqual(raised.exception.retry_after, 45)
-        request.assert_not_called()
+        head.assert_not_called()
+        request.assert_called_once_with(url, headers=nemo._source_headers(url, identity=True),
+                                        stream=True, timeout=(10, 60))
 
     def test_nemo_estimated_size_requires_length_or_source_checksum(self):
         from webapp.tasks.datasets.sources import nemo_http as nemo
@@ -437,6 +513,10 @@ class DatasetPageTests(unittest.TestCase):
             self.assertEqual(saved['state'], 'scanning')
             self.assertIn('HTTP 429', saved['error'])
             self.assertIn('读取目录列表', saved['error'])
+            log = self.client.get('/api/disk/logs?view=workbench').json['text']
+            self.assertIn('【扫描目录】发起请求', log)
+            self.assertIn('【扫描目录】请求失败（HTTP 429）', log)
+            self.assertIn(nemo.DIRECTORY + 'pending/', log)
             self.assertGreaterEqual(saved['scan_retry_at'], before + 175)
             with self.store.connect() as db:
                 self.assertEqual(db.execute(select(dataset_jobs.c.cursor).where(dataset_jobs.c.id == identity))
@@ -448,8 +528,10 @@ class DatasetPageTests(unittest.TestCase):
         from webapp.tasks.datasets.activity import FileActivity
         from webapp.tasks.datasets.external_log import collect
         from webapp.tasks.datasets.sources import nemo_http as nemo
+        from webapp.tasks.datasets.transfer import nemo_proxy_ready
 
         pacing = nemo.SourcePacing()
+        pacing.configure(0, 0, True)
         token = nemo.source_pacing.set(pacing)
         try:
             with patch.object(nemo.time, 'monotonic', return_value=100) as clock:
@@ -461,8 +543,17 @@ class DatasetPageTests(unittest.TestCase):
                     with self.assertRaisesRegex(nemo.NemoRateLimited, '读取目录列表'):
                         nemo._request(nemo.DIRECTORY)
                     self.assertTrue(pacing.directory_waiting())
+                    nemo._http_error(response, nemo.DIRECTORY, '并发文件请求')
+                    clash = Mock()
+                    clash.rotate_nemo_after_limit.return_value = ('节点 A', '节点 B')
+                    config, publish = {'proxy_mode': 'clash'}, Mock()
+                    self.assertFalse(nemo_proxy_ready(pacing, config, clash, {'active'}, publish))
+                    clash.rotate_nemo_after_limit.assert_not_called()
+                    self.assertTrue(nemo_proxy_ready(pacing, config, clash, set(), publish))
+                    self.assertIn('【代理轮换】', publish.call_args.kwargs['message'])
                     activity = FileActivity()
-                    with collect(activity), self.assertRaisesRegex(nemo.NemoRateLimited, '下载文件正文') as rejected:
+                    request_log = Mock()
+                    with collect(activity, publish=request_log), self.assertRaisesRegex(nemo.NemoRateLimited, '下载文件') as rejected:
                         item = nemo._item({'id': 'fixture'}, {'size': 4}, nemo.DIRECTORY + 'file.tgz')
                         nemo.download(item, self.root / 'file.tgz', Mock())
                     self.assertEqual(rejected.exception.retry_after, 30)
@@ -470,6 +561,9 @@ class DatasetPageTests(unittest.TestCase):
                     self.assertIn('未发出请求', blocked['message'])
                     self.assertIn('剩余冷却（秒）：30', blocked['details'])
                     request.assert_called_once()
+                    request_log.assert_not_called()
+                    self.assertTrue(nemo_proxy_ready(pacing, config, clash, set(), publish))
+                    clash.rotate_nemo_after_limit.assert_called_once()
                     pacing.wait(nemo.PORTAL, '读取 Portal 清单')
                     clock.return_value = 130
                     self.assertFalse(pacing.directory_waiting())
@@ -480,7 +574,118 @@ class DatasetPageTests(unittest.TestCase):
         finally:
             nemo.source_pacing.reset(token)
 
-    def test_nemo_request_interval_updates_waiting_requests_and_keeps_cooldown(self):
+    def test_nemo_pending_request_uses_new_interval_after_save(self):
+        from webapp.tasks.datasets.sources import nemo_http as nemo
+
+        pacing = nemo.SourcePacing()
+        pacing.configure(1000, 1000, True)
+        with patch.object(nemo.time, 'monotonic', return_value=100) as clock:
+            def advance(delay):
+                clock.return_value += delay
+                pacing.configure(500, 500, True)
+
+            with patch.object(nemo.time, 'sleep', side_effect=advance):
+                pacing.wait(nemo.DIRECTORY, '读取目录列表')
+                self.assertEqual(clock.return_value, 100.5)
+
+    def test_nemo_concurrent_requests_share_one_sample_per_dispatch(self):
+        from webapp.tasks.datasets.sources import nemo_http as nemo
+
+        pacing = nemo.SourcePacing()
+        pacing.configure(500, 1000, True)
+        url = nemo.DIRECTORY + 'file.tgz'
+        with (patch.object(nemo.time, 'monotonic', return_value=100) as clock,
+              patch.object(nemo, 'randint', side_effect=(500, 1000)) as random_wait):
+            second_waiting = False
+
+            def advance(delay):
+                nonlocal second_waiting
+                if not second_waiting:
+                    second_waiting = True
+                    pacing.wait(url, '下载文件正文')
+                    self.assertEqual(clock.return_value, 100.5)
+                    return
+                clock.return_value += delay
+
+            with patch.object(nemo.time, 'sleep', side_effect=advance):
+                pacing.wait(nemo.DIRECTORY, '读取目录列表')
+            self.assertEqual(clock.return_value, 101.5)
+            self.assertEqual([entry.args for entry in random_wait.call_args_list], [(500, 1000), (500, 1000)])
+
+    def test_nemo_disabling_rate_limit_wait_keeps_retry_after_and_scan_source(self):
+        from webapp.tasks.datasets.sources import nemo_http as nemo
+
+        pacing = nemo.SourcePacing()
+        limited = Mock(status_code=429, headers={})
+        token = nemo.source_pacing.set(pacing)
+        try:
+            with (patch.object(nemo.time, 'monotonic', return_value=100) as clock,
+                  patch.object(nemo, 'randint') as random_wait):
+                self.assertEqual(pacing.limit(nemo.DIRECTORY, 12), 12)
+                pacing.configure(500, 1000, False)
+                self.assertTrue(pacing.directory_waiting())
+                clock.return_value = 112
+                failure = nemo._http_error(limited, nemo.DIRECTORY, '读取目录列表')
+                self.assertEqual(failure.retry_after, 45)
+                self.assertTrue(pacing.directory_waiting())
+                with (patch.object(nemo, 'directory_page', side_effect=failure),
+                      patch.object(nemo, 'portal_page') as portal,
+                      self.assertRaises(nemo.NemoRateLimited)):
+                    nemo.page({'cursor': None})
+                portal.assert_not_called()
+                clock.return_value = 113
+                self.assertEqual(nemo._http_error(limited, nemo.DIRECTORY, '读取目录列表').retry_after, 44)
+                clock.return_value = 157
+                pacing.wait(nemo.DIRECTORY, '读取目录列表')
+                limited.headers['Retry-After'] = '5'
+                self.assertEqual(nemo._http_error(limited, nemo.DIRECTORY, '读取目录列表').retry_after, 5)
+                self.assertTrue(pacing.directory_waiting())
+
+                pacing.configure(500, 1000, False, retry_after_enabled=False)
+                self.assertTrue(pacing.directory_waiting())
+                clock.return_value = 162
+                limited.headers['Retry-After'] = '180'
+                pacing.rotation_pending.clear()
+                failure = nemo._http_error(limited, nemo.DIRECTORY + 'file.tgz', '下载文件正文')
+                self.assertEqual(failure.retry_after, 45)
+                self.assertTrue(pacing.rotation_pending.is_set())
+                clock.return_value = 163
+                self.assertEqual(nemo._http_error(limited, nemo.DIRECTORY, '读取目录列表').retry_after, 44)
+                clock.return_value = 207
+                pacing.configure(500, 1000, False, retry_after_enabled=True)
+                self.assertEqual(nemo._http_error(limited, nemo.DIRECTORY, '读取目录列表').retry_after, 180)
+                random_wait.assert_not_called()
+        finally:
+            nemo.source_pacing.reset(token)
+
+    def test_nemo_scan_and_file_retry_use_rate_limit_delay(self):
+        from webapp.tasks.datasets import transfer
+        from webapp.tasks.datasets.sources import nemo_http as nemo
+
+        endpoint = '/api/jobs/datasets'
+        with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
+            created = self.client.post(endpoint, json=dict(source_type='nemo', name='Rate limit', customer='Fixture',
+                storage=dict(storage_mode='test')), headers=self.headers)
+            self.assertEqual(created.status_code, 201, created.json)
+            identity = created.json['id']
+            self.assertEqual(start_dataset(self, identity, self.headers).status_code, 200)
+            with patch.object(transfer, 'clock', return_value=1000):
+                scan, _, owner = claim(self.store, identity)
+                item = nemo._item(scan, {'size': 4}, nemo.DIRECTORY + 'file.tgz')
+                save_page(self.store, scan, owner, [item], json.dumps({'queue': [nemo.DIRECTORY + 'pending/']}))
+                with self.store.connect() as db:
+                    db.execute(dataset_objects.update().where(dataset_objects.c.job_id == identity).values(attempts=4))
+                scan_work = claim(self.store, identity, scan=True)
+                file_work = claim(self.store, identity, scan=False)
+                rate_limited = nemo.NemoRateLimited('HTTP 429', retry_after=30)
+                settle(self.store, *scan_work, rate_limited)
+                settle(self.store, *file_work, rate_limited)
+                self.assertIsNone(claim(self.store, identity))
+            self.assertEqual(self.client.get(f'/api/jobs/{identity}').json['scan_retry_at'], 1030)
+            queued = self.client.get(f'{endpoint}/{identity}/objects?state=queued').json['items']
+            self.assertEqual((queued[0]['retry_at'], queued[0]['attempts']), (1030, 4))
+
+    def test_nemo_millisecond_pacing_and_zero_preserve_source_cooldown(self):
         from webapp.tasks.datasets.sources import nemo_http as nemo
 
         pacing = nemo.SourcePacing()
@@ -489,26 +694,21 @@ class DatasetPageTests(unittest.TestCase):
             def advance(delay):
                 clock.return_value += delay
 
-            with patch.object(nemo.time, 'sleep', side_effect=advance):
+            with patch.object(nemo.time, 'sleep', side_effect=advance) as sleep:
+                pacing.configure(1, 1, True)
                 pacing.wait(nemo.DIRECTORY, '读取目录列表')
-                pacing.configure(12)
                 pacing.wait(url, '下载文件正文')
-                self.assertEqual(clock.return_value, 112)
+                self.assertEqual(sleep.call_count, 2)
+                self.assertAlmostEqual(clock.return_value, 100.002)
                 pacing.limit(url, 30)
-                pacing.configure(4)
-                with self.assertRaises(nemo.NemoRateLimited) as limited:
-                    pacing.wait(nemo.DIRECTORY, '读取目录列表')
-                self.assertEqual(limited.exception.retry_after, 30)
-                pacing.wait(nemo.PORTAL, '读取 Portal 清单')
-                self.assertEqual(clock.return_value, 112)
-                clock.return_value = 142
+                pacing.configure(0, 0, True)
+                with self.assertRaises(nemo.NemoRateLimited):
+                    pacing.wait(url, '下载文件正文')
+                clock.return_value += 30
+                sleep.reset_mock()
                 pacing.wait(nemo.DIRECTORY, '读取目录列表')
                 pacing.wait(url, '下载文件正文')
-                self.assertEqual(clock.return_value, 150)
-                clock.return_value = 442
-                pacing.wait(nemo.DIRECTORY, '读取目录列表')
-                pacing.wait(url, '下载文件正文')
-                self.assertEqual(clock.return_value, 446)
+                sleep.assert_not_called()
 
     def test_nemo_download_distinguishes_terminal_http_errors_and_short_transfers(self):
         from webapp.tasks.datasets.activity import FileActivity
@@ -531,7 +731,7 @@ class DatasetPageTests(unittest.TestCase):
                     response.raw.stream.assert_not_called()
                 else:
                     failure = activity.snapshot()['logs'][-1]
-                    self.assertEqual(failure['message'], 'NeMO 文件校验失败（HTTP 200）')
+                    self.assertEqual(failure['message'], '下载文件：文件校验失败（HTTP 200）')
                     for detail in ('已接收字节：2', '预期大小（字节）：4', '传输提前结束', '核验正文大小和 MD5'):
                         self.assertIn(detail, failure['details'])
 
@@ -559,7 +759,7 @@ class DatasetPageTests(unittest.TestCase):
         self.assertEqual(target.read_bytes(), original)
         self.assertEqual(item['verified_md5'], digest)
 
-    def test_nemo_portal_scan_uses_id_cursor_and_counts_unmapped_paths(self):
+    def test_nemo_portal_scan_keeps_cursor_until_every_path_is_mapped(self):
         from webapp.tasks.datasets.sources import nemo_http as nemo
 
         job = {'id': 'fixture'}
@@ -567,50 +767,61 @@ class DatasetPageTests(unittest.TestCase):
                  'file.gs': 'gs://nemo-public/biccn_unbundled/grant/sample.txt'}
         missing = {'file.file_id': 'nemo:alc-b', 'file.size': 5}
         first = Mock()
-        first.json.return_value = {'data': {'hits': [known, missing], 'pagination': {'total': 3}}}
+        first.json.return_value = {'data': {'hits': [known], 'pagination': {'total': 2}}}
         second = Mock()
-        second.json.return_value = {'data': {'hits': [], 'pagination': {'total': 0}}}
-        with patch('webapp.tasks.datasets.sources.nemo_http._request', side_effect=[first, second]) as request:
+        second.json.return_value = {'data': {'hits': [missing], 'pagination': {'total': 1}}}
+        third = Mock()
+        third.json.return_value = {'data': {'hits': [{**missing,
+            'file.gs': 'gs://nemo-public/biccn_unbundled/grant/recovered.txt'}], 'pagination': {'total': 1}}}
+        with patch.object(nemo, '_request', side_effect=[first, second, third]) as request:
             entries, cursor = nemo.portal_page(job)
             self.assertEqual([entry['path'] for entry in entries], ['biccn/grant/sample.txt'])
-            self.assertEqual(json.loads(cursor)['unmapped'], 1)
             self.assertFalse(json.loads(cursor)['done'])
+            with self.assertRaisesRegex(nemo.NemoError, 'nemo:alc-b') as failure:
+                nemo.portal_page({**job, 'cursor': cursor})
+            self.assertFalse(failure.exception.retry)
             entries, cursor = nemo.portal_page({**job, 'cursor': cursor})
-            self.assertEqual(entries, [])
+            self.assertEqual([entry['path'] for entry in entries], ['biccn/grant/recovered.txt'])
             self.assertTrue(json.loads(cursor)['done'])
             filters = parse_qs(urlsplit(request.call_args.args[0]).query)['filters'][0]
-            self.assertEqual(json.loads(filters)['content']['value'], 'nemo:alc-b')
+            self.assertEqual(json.loads(filters)['content']['value'], 'nemo:alc-a')
 
-    def test_nemo_portal_candidate_must_confirm_original_path(self):
+    def test_nemo_portal_candidate_uses_the_body_request_to_confirm_original_path(self):
         from webapp.tasks.datasets.activity import FileActivity
         from webapp.tasks.datasets.external_log import collect
         from webapp.tasks.datasets.sources import nemo_http as nemo
 
         meta = dict(size=4, gs_path='gs://nemo-public/biccn_unbundled/project/source.txt')
-        item = nemo._item({'id': 'fixture'}, meta, nemo._source_url(meta))
-        head = Mock(status_code=404)
-        with patch('webapp.tasks.datasets.sources.nemo_http.requests.head', return_value=nullcontext(head)):
-            with self.assertRaisesRegex(nemo.NemoError, '没有可确认的方案二原始路径'):
-                nemo.confirm_portal_path(item, Mock())
-        head = Mock(status_code=200, headers={'Content-Length': '4', 'Last-Modified': 'Fri, 19 Mar 2021 09:42:00 GMT'})
-        with patch('webapp.tasks.datasets.sources.nemo_http.requests.head', return_value=nullcontext(head)):
-            nemo.confirm_portal_path(item, Mock())
-        self.assertFalse(json.loads(item['source_meta'])['portal_candidate'])
-        self.assertEqual(json.loads(item['source_meta'])['last_modified'], '2021-03-19 09:42')
+        url = nemo._source_url(meta)
+        target = self.root / 'source.txt'
+        item = nemo._item({'id': 'fixture'}, meta, url)
+        missing = Mock(status_code=404, headers={})
+        with (patch.object(nemo.requests, 'head') as head,
+              patch.object(nemo.requests, 'get', return_value=nullcontext(missing)) as request,
+              self.assertRaisesRegex(nemo.NemoError, '没有可确认的方案二原始路径')):
+            nemo.download(item, target, Mock())
+        head.assert_not_called()
+        request.assert_called_once()
+        self.assertTrue(json.loads(item['source_meta'])['portal_candidate'])
+        self.assertFalse(target.exists())
 
-        item = nemo._item({'id': 'fixture'}, meta, nemo._source_url(meta))
-        activity = FileActivity()
-        head = Mock(status_code=405, headers={})
-        first_byte = Mock(status_code=206, headers={'Content-Range': 'bytes 0-0/4'})
-        with (collect(activity), patch.object(nemo.requests, 'head', return_value=nullcontext(head)),
-              patch.object(nemo.requests, 'get', return_value=nullcontext(first_byte)) as probe):
-            nemo.confirm_portal_path(item, Mock())
-        self.assertEqual(probe.call_args.kwargs['headers']['Range'], 'bytes=0-0')
-        entries = activity.snapshot()['logs']
-        self.assertTrue(any('HEAD 未取得文件大小（HTTP 405）' in entry['message'] for entry in entries))
-        self.assertIn('请求方法：GET', entries[-1]['details'])
-        self.assertIn('Range=bytes=0-0', entries[-1]['details'])
-        self.assertIn('确认大小（字节）：4', entries[-1]['details'])
+        for length in ({'Content-Length': '4'}, {}):
+            with self.subTest(headers=length):
+                item = nemo._item({'id': 'fixture'}, meta, url)
+                activity = FileActivity()
+                response = Mock(status_code=200, headers={**length, 'Last-Modified': 'Fri, 19 Mar 2021 09:42:00 GMT'})
+                response.raw.stream.return_value = [b'data']
+                with (collect(activity), patch.object(nemo.requests, 'head') as head,
+                      patch.object(nemo.requests, 'get', return_value=nullcontext(response)) as request):
+                    self.assertEqual(nemo.download(item, target, Mock()), url)
+                head.assert_not_called()
+                request.assert_called_once_with(url, headers=nemo._source_headers(url, identity=True),
+                                                stream=True, timeout=(10, 60))
+                self.assertEqual(target.read_bytes(), b'data')
+                settled = json.loads(item['source_meta'])
+                self.assertFalse(settled['portal_candidate'])
+                self.assertEqual(settled['last_modified'], '2021-03-19 09:42')
+                self.assertIn('请求方法：GET', activity.snapshot()['logs'][-1]['details'])
 
     def test_delete_draft_only_removes_the_confirmed_task(self):
         data = dict(source='nvidia/fixture', customer='Fixture', name='Same name', storage={'storage_mode': 'test'})
@@ -1038,6 +1249,13 @@ class DatasetPageTests(unittest.TestCase):
             detail = next(entry['details'] for entry in interim['logs'] if 'HTTP 429' in entry['message'])
             for expected in ('GET', 'data.nemoarchive.org', 'RateLimited', 'nemo-req-17', 'Retry-After', 'Slow down'):
                 self.assertIn(expected, detail)
+            log = self.client.get('/api/disk/logs?view=workbench').json['text']
+            self.assertIn('【下载文件】发起请求', log)
+            self.assertEqual(log.count('HTTP 429'), 1)
+            self.assertIn('【下载文件】请求失败（HTTP 429）', log)
+            self.assertNotIn('【数据集任务】', log)
+            self.assertIn('查询参数：limit=25 & X-Amz-Signature=[已隐藏]', log)
+            self.assertNotIn('private-signature', log)
             self.assertIn(f'请求 URL：{redirected}', detail)
             self.assertIn(f'重定向前 URL：{url}', detail)
             self.assertIn('查询参数：limit=25 & X-Amz-Signature=[已隐藏]', detail)
@@ -1063,7 +1281,7 @@ class DatasetPageTests(unittest.TestCase):
             self.assertEqual(retries['state'], 'complete')
             self.assertTrue(any('HTTP 429' in entry['message'] for entry in retries['logs']))
             self.assertTrue(any('第 5 次尝试' in entry['message'] for entry in retries['logs']))
-            success = next(entry['details'] for entry in retries['logs'] if entry['message'] == 'NeMO 下载源文件（HTTP 200）')
+            success = next(entry['details'] for entry in retries['logs'] if entry['message'] == '下载文件：收到响应（HTTP 200）')
             self.assertIn(f'请求 URL：{url}', success)
             started = next(entry['details'] for entry in retries['logs'] if '发起请求' in entry['message'])
             self.assertIn('请求排队（毫秒）', started)
@@ -1072,6 +1290,10 @@ class DatasetPageTests(unittest.TestCase):
             for detail in ('已接收字节：4', '实际 MD5', '正文读写耗时（毫秒）', '正文平均速度（字节/秒）'):
                 self.assertIn(detail, finished)
             self.assertNotIn('private-', json.dumps(retries, ensure_ascii=False))
+            runtime = self.client.get('/api/disk/logs?view=workbench').json
+            self.assertIn('【下载文件】请求成功，正文下载和校验完成（HTTP 200）', runtime['text'])
+            self.assertIn({'purpose': '下载文件', 'success': 1, 'failed': 1, 'limited': 1, 'redirected': 0},
+                          runtime['request_stats'])
 
     def test_delete_nemo_local_delivery_preserves_shared_and_unmanaged_files(self):
         from webapp.tasks.datasets.metrics import session_key

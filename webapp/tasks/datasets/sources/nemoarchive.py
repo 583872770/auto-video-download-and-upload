@@ -40,9 +40,6 @@ class NemoSource(DatasetSource):
     def obsolete_entry(self, metadata):
         return nemo.legacy_layout(metadata)
 
-    def prepare_file(self, item, guard):
-        nemo.confirm_portal_path(item, guard)
-
     def local_directory(self, identity):
         return nemo.DELIVERY_DIRECTORY
 

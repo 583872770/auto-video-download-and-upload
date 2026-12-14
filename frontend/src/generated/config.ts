@@ -8,6 +8,7 @@ export interface ConsoleConfig {
   min_free_gb: number;
   log_retention_days: number;
   max_log_mb: number;
+  workbench_log_lines: number;
   fragment_concurrency: number;
   youtube_source_address: string;
   youtube_start_interval: number;
@@ -21,7 +22,11 @@ export interface ConsoleConfig {
   download_auto_reduce: boolean;
   dataset_file_concurrency: number;
   nemo_file_concurrency: number;
-  nemo_request_interval_seconds: number;
+  nemo_download_enabled: boolean;
+  nemo_request_interval_enabled: boolean;
+  nemo_request_interval_min_ms: number;
+  nemo_request_interval_max_ms: number;
+  nemo_retry_after_enabled: boolean;
   youtube_hourly_start_limit: number;
   youtube_daily_start_limit: number;
   postprocess_limit: number;
@@ -118,6 +123,10 @@ export const constraints: Partial<Record<ConfigKey, readonly [number, number]>> 
     1,
     1000
   ],
+  "workbench_log_lines": [
+    1,
+    2000
+  ],
   "fragment_concurrency": [
     1,
     16
@@ -154,9 +163,13 @@ export const constraints: Partial<Record<ConfigKey, readonly [number, number]>> 
     0,
     2147483647
   ],
-  "nemo_request_interval_seconds": [
-    1,
-    600
+  "nemo_request_interval_min_ms": [
+    0,
+    600000
+  ],
+  "nemo_request_interval_max_ms": [
+    0,
+    600000
   ],
   "youtube_hourly_start_limit": [
     0,
@@ -228,6 +241,7 @@ export const defaultConfig: ConsoleConfig = {
   "min_free_gb": 2,
   "log_retention_days": 0,
   "max_log_mb": 10,
+  "workbench_log_lines": 500,
   "fragment_concurrency": 8,
   "youtube_source_address": "",
   "youtube_start_interval": 50,
@@ -241,7 +255,11 @@ export const defaultConfig: ConsoleConfig = {
   "download_auto_reduce": false,
   "dataset_file_concurrency": 64,
   "nemo_file_concurrency": 64,
-  "nemo_request_interval_seconds": 2,
+  "nemo_download_enabled": true,
+  "nemo_request_interval_enabled": true,
+  "nemo_request_interval_min_ms": 500,
+  "nemo_request_interval_max_ms": 1000,
+  "nemo_retry_after_enabled": true,
   "youtube_hourly_start_limit": 0,
   "youtube_daily_start_limit": 0,
   "postprocess_limit": 8,

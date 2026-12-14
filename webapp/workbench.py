@@ -8,6 +8,7 @@ from flask import jsonify, request
 from sqlalchemy import func, select
 from werkzeug.exceptions import Conflict
 
+from webapp.config.schema import DEFAULTS
 from webapp.database import download_instance_tasks as assignments
 from webapp.database import dataset_jobs, delivery_work, download_resources, instances, settings, tasks
 from webapp.fleet import DOWNLOAD_ROLES, ONLINE_SECONDS, database_time
@@ -370,7 +371,7 @@ def register_workbench(app, store, configuration, preflight):
                 value = compact_status(value, store.progress_cache, 'local')
             else:
                 value = {**value, 'transfer_summary': transfer_summary(value.get('active_tasks', []))}
-                attach_dataset(store, value, preview, 'local', summary_only=summary_only)
+                attach_dataset(store, value, preview, 'local', config=config, summary_only=summary_only)
             return jsonify(value)
         if not fleet.can_manage:
             return jsonify(error='此接口仅供管理端使用。'), 403
@@ -404,7 +405,7 @@ def register_workbench(app, store, configuration, preflight):
         return jsonify(value)
 
 
-def attach_dataset(store, value, preview, instance, *, summary_only=False):
+def attach_dataset(store, value, preview, instance, *, config=None, summary_only=False):
     if value['selection_lock']:
         return
     from webapp.tasks.datasets.catalog import catalog_rows
@@ -430,6 +431,11 @@ def attach_dataset(store, value, preview, instance, *, summary_only=False):
             return
         dataset = rows[0]
         selected_here = bool(selected and selected.id == identity)
+        if dataset['task_type'] == 'nemo':
+            if config is None:
+                saved_config = db.execute(select(instances.c.config).where(instances.c.id == instance)).scalar_one()
+                config = json.loads(saved_config).get('config', {})
+            dataset['scan_only'] = not config.get('nemo_download_enabled', DEFAULTS['nemo_download_enabled'])
         dataset.update(selected_here=selected_here, paused=int(not (selected_here and active)),
                        in_flight=bool(selected_here and draining),
                        stopping=bool(selected_here and draining and selected.selection_state == 'stopping'))

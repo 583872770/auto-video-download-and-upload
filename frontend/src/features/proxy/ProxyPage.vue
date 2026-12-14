@@ -32,6 +32,7 @@ interface Clash {
   probe_sources: Array<{ id: string; name: string }>;
   subscription_locked: boolean;
   rotation_locked: boolean;
+  rotation_lock_reason: string;
   subscriptions: Array<{
     id: string;
     name: string;
@@ -82,6 +83,9 @@ const connectionDirty = computed(
 const rotationDirty = computed(
   () => JSON.stringify(rotation) !== rotationBaseline.value && !!rotationBaseline.value,
 );
+const rotationEditable = computed(
+  () => editable && !op.busy.value && !resource.data.value?.rotation_locked,
+);
 const subscriptionDirty = computed(
   () => JSON.stringify(subscription) !== subscriptionBaseline.value,
 );
@@ -108,16 +112,18 @@ function choose() {
 async function refresh(signal?: AbortSignal) {
   const scope = instances.scope();
   await resource.load((s) => api.request('/api/clash', { scope, signal: s }), signal);
-  if (resource.data.value && !rotationDirty.value) {
-    const r = resource.data.value.rotation;
-    Object.assign(rotation, {
-      enabled: r.enabled,
-      nodes: [...r.nodes],
-      every: r.every,
-      count_failures: r.count_failures,
-    });
-    rotationBaseline.value = JSON.stringify(rotation);
-  }
+  if (!rotationDirty.value) resetRotation();
+}
+function resetRotation() {
+  const saved = resource.data.value?.rotation;
+  if (!saved) return;
+  Object.assign(rotation, {
+    enabled: saved.enabled,
+    nodes: [...saved.nodes],
+    every: saved.every,
+    count_failures: saved.count_failures,
+  });
+  rotationBaseline.value = JSON.stringify(rotation);
 }
 async function loadConnection() {
   const response = await api.request<{ config: typeof connection }>('/api/config', {
@@ -388,7 +394,11 @@ usePolling(
         <h2>订阅管理</h2>
         <fieldset
           :disabled="
-            !editable || op.busy.value || connectionDirty || resource.data.value.subscription_locked
+            !editable ||
+            op.busy.value ||
+            connectionDirty ||
+            rotationDirty ||
+            resource.data.value.subscription_locked
           "
         >
           <label
@@ -455,6 +465,59 @@ usePolling(
       </form>
       <section class="card">
         <h2>订阅节点</h2>
+        <form @submit.prevent="saveRotation">
+          <fieldset :disabled="!rotationEditable">
+            <div class="toolbar">
+              <label class="rotation-toggle">
+                <input v-model="rotation.enabled" type="checkbox" role="switch" />自动轮换
+              </label>
+              <template v-if="rotation.enabled">
+                <label>
+                  YouTube 每处理视频数
+                  <input
+                    v-model.number="rotation.every"
+                    type="number"
+                    min="1"
+                    max="1000"
+                    required
+                  />
+                </label>
+                <label>
+                  <input v-model="rotation.count_failures" type="checkbox" />YouTube
+                  失败任务计入次数
+                </label>
+              </template>
+              <button
+                type="submit"
+                :disabled="!rotationDirty || (rotation.enabled && rotation.nodes.length < 2)"
+              >
+                保存轮换配置
+              </button>
+            </div>
+          </fieldset>
+          <button
+            v-if="rotationDirty"
+            type="button"
+            :disabled="op.busy.value"
+            @click="resetRotation"
+          >
+            放弃轮换修改
+          </button>
+        </form>
+        <p v-if="resource.data.value.rotation_locked" class="muted">
+          {{ resource.data.value.rotation_lock_reason }}
+        </p>
+        <template v-if="rotation.enabled">
+          <p class="muted">
+            在下方勾选至少两个节点。YouTube 按视频数轮换。组学数据遇到 HTTP 429
+            时等在途请求退出后切换节点，并遵守源站冷却时间。
+          </p>
+          <p v-if="rotation.nodes.length">轮换顺序：{{ rotation.nodes.join(' → ') }}</p>
+          <p v-for="worker in resource.data.value.rotation.workers" :key="worker.slot">
+            进程 {{ worker.slot + 1 }}：已处理 {{ worker.completed }}，下一节点
+            {{ worker.next_node }}
+          </p>
+        </template>
         <div class="toolbar">
           <input
             v-model="query"
@@ -482,6 +545,7 @@ usePolling(
           <table>
             <thead>
               <tr>
+                <th v-if="rotation.enabled" scope="col">参与轮换</th>
                 <th>节点</th>
                 <th>协议</th>
                 <th>延迟 / 冷却</th>
@@ -490,6 +554,15 @@ usePolling(
             </thead>
             <tbody>
               <tr v-for="node in nodes" :key="node.name">
+                <td v-if="rotation.enabled">
+                  <input
+                    v-model="rotation.nodes"
+                    type="checkbox"
+                    :aria-label="`${node.name} 参与轮换`"
+                    :value="node.name"
+                    :disabled="!rotationEditable"
+                  />
+                </td>
                 <td>
                   {{ node.name }}{{ node.name === resource.data.value.selected ? '（当前）' : '' }}
                 </td>
@@ -525,40 +598,41 @@ usePolling(
           </table>
         </div>
       </section>
-      <form class="card" @submit.prevent="saveRotation">
-        <h2>YouTube 自动轮换</h2>
-        <fieldset :disabled="!editable || op.busy.value || resource.data.value.rotation_locked">
-          <div class="toolbar">
-            <label><input v-model="rotation.enabled" type="checkbox" />开启自动轮换</label
-            ><label
-              >每处理视频数<input
-                v-model.number="rotation.every"
-                type="number"
-                min="1"
-                max="1000"
-                required /></label
-            ><label
-              ><input v-model="rotation.count_failures" type="checkbox" />失败任务计入次数</label
-            >
-          </div>
-          <div class="check-grid">
-            <label v-for="node in resource.data.value.nodes" :key="node.name"
-              ><input v-model="rotation.nodes" type="checkbox" :value="node.name" />{{
-                node.name
-              }}</label
-            >
-          </div>
-          <p>轮换顺序：{{ rotation.nodes.join(' → ') || '至少选择两个节点' }}</p>
-          <p class="muted">
-            各 YouTube 下载进程按处理的视频数独立轮换，跳过的视频不计数。Hugging Face 和
-            NeMOArchive 使用实例当前节点。
-          </p>
-          <button :disabled="!editable || !rotationDirty">保存轮换配置</button>
-        </fieldset>
-        <p v-for="worker in resource.data.value.rotation.workers" :key="worker.slot">
-          进程 {{ worker.slot + 1 }}：已处理 {{ worker.completed }}，下一节点 {{ worker.next_node }}
-        </p>
-      </form>
     </template>
   </main>
 </template>
+
+<style scoped>
+.toolbar > .rotation-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.rotation-toggle input {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  width: 36px;
+  height: 20px;
+  min-height: 0;
+  padding: 2px;
+  margin: 0;
+  border: 1px solid transparent;
+  border-radius: 20px;
+  background: var(--muted);
+}
+.rotation-toggle input::before {
+  content: '';
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: white;
+}
+.rotation-toggle input:checked {
+  justify-content: flex-end;
+  background: var(--accent);
+}
+.rotation-toggle input:disabled {
+  opacity: 0.6;
+}
+</style>

@@ -97,6 +97,7 @@ export const groups = {
     ),
   ],
   logs: [
+    field('workbench_log_lines', '工作台日志滚动行数', 'maintenance'),
     field('disk_success_log_hours', '成功任务日志保留（小时）', 'maintenance'),
     field('disk_failure_log_days', '失败任务日志保留（天）', 'maintenance'),
     field(
@@ -114,10 +115,41 @@ export const groups = {
     ),
   ],
 } satisfies Record<string, Field[]>;
-export const nemoRequestInterval = field(
-  'nemo_request_interval_seconds',
-  '源站请求间隔（秒）',
+export const nemoDownloadEnabled = field(
+  'nemo_download_enabled',
+  '下载文件',
   'nemo',
-  '本实例扫描目录和下载文件时，对同一域名共用此间隔。遇到 429 会按源站要求冷却并延长请求间隔。',
+  '开启后边扫描边下载。关闭后仅扫描目录，保留文件清单，在途文件继续处理。',
 );
-export const allFields = [...Object.values(groups).flat(), nemoRequestInterval];
+export const nemoRequestIntervalMin = field(
+  'nemo_request_interval_min_ms',
+  '源站请求间隔下限（毫秒）',
+  'nemo',
+  '下限和上限都填 0 时，请求直接发出。',
+);
+export const nemoRequestIntervalMax = field(
+  'nemo_request_interval_max_ms',
+  '源站请求间隔上限（毫秒）',
+  'nemo',
+  '上限至少等于下限。',
+);
+export const nemoRequestIntervalEnabled = field(
+  'nemo_request_interval_enabled',
+  '请求前随机等待',
+  'nemo',
+  '开启后，每次发出请求前从区间抽取等待时间。同一域名的目录扫描和文件下载共用请求节奏。',
+);
+export const nemoRetryAfterEnabled = field(
+  'nemo_retry_after_enabled',
+  '429 按源站返回时间等待',
+  'nemo',
+  '开启时按 Retry-After 冷却。关闭或源站未提供有效等待时间时，新一轮冷却使用 45 秒。',
+);
+export const allFields = [
+  ...Object.values(groups).flat(),
+  nemoDownloadEnabled,
+  nemoRequestIntervalEnabled,
+  nemoRequestIntervalMin,
+  nemoRequestIntervalMax,
+  nemoRetryAfterEnabled,
+];
