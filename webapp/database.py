@@ -299,6 +299,30 @@ Index('ix_dataset_objects_page', dataset_objects.c.job_id, dataset_objects.c.sta
 Index('ix_dataset_objects_lease', dataset_objects.c.job_id, dataset_objects.c.state, dataset_objects.c.lease_until)
 Index('ix_dataset_objects_instance', dataset_objects.c.instance_id, dataset_objects.c.state, dataset_objects.c.lease_until)
 
+nemo_scan_rounds = Table('nemo_scan_rounds', metadata,
+    Column('id', BigInteger().with_variant(Integer, 'sqlite'), primary_key=True, autoincrement=True),
+    Column('job_id', String(32), nullable=False), Column('kind', String(16), nullable=False),
+    Column('started_at', Float, nullable=False), Column('finished_at', Float),
+    Column('baseline', BigInteger, nullable=False), Column('last_seq', BigInteger, nullable=False),
+    Column('review_requested', Integer, nullable=False, server_default='0'),
+    *(Column(key, BigInteger, nullable=False, server_default='0') for key in
+      ('directories', 'succeeded', 'added', 'matched')), schema=dataset_schema)
+Index('ix_nemo_round_job', nemo_scan_rounds.c.job_id, nemo_scan_rounds.c.id)
+
+nemo_scan_directories = Table('nemo_scan_directories', metadata,
+    Column('seq', BigInteger().with_variant(Integer, 'sqlite'), primary_key=True, autoincrement=True),
+    Column('round_id', BigInteger, nullable=False), Column('url_hash', String(64), nullable=False),
+    Column('url', Text, nullable=False), Column('state', String(16), nullable=False),
+    Column('attempts', Integer, nullable=False, server_default='0'), Column('error', Text),
+    Column('started_at', Float), Column('finished_at', Float),
+    Column('files', BigInteger), Column('children', BigInteger), schema=dataset_schema)
+Index('uq_nemo_directory_url', nemo_scan_directories.c.round_id, nemo_scan_directories.c.url_hash, unique=True)
+Index('ix_nemo_directory_queue', nemo_scan_directories.c.round_id, nemo_scan_directories.c.state, nemo_scan_directories.c.seq)
+
+nemo_scan_matches = Table('nemo_scan_matches', metadata,
+    Column('round_id', BigInteger, primary_key=True), Column('object_seq', BigInteger, primary_key=True),
+    schema=dataset_schema)
+
 dataset_file_runs = Table('dataset_file_runs', metadata,
     Column('object_seq', BigInteger, primary_key=True, autoincrement=False),
     Column('started_at', Float, nullable=False),

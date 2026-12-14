@@ -9,7 +9,7 @@ from contextvars import copy_context
 
 from sqlalchemy import and_, or_, select
 
-from webapp.tasks.datasets import metrics
+from webapp.tasks.datasets import metrics, nemo_scan
 from webapp.tasks.datasets.errors import TransferError
 from webapp.tasks.storage.workspace import MIB
 from webapp.account_secrets import AccountSecrets
@@ -103,6 +103,8 @@ def claim(store, job_id, *, local_manifest=False, scan=None, nemo_download_enabl
         if assigned != 'running' or local_manifest:
             return None
         if scan is not False and job['state'] == 'scanning' and job['scan_until'] <= stamp:
+            if job['source_type'] == 'nemo':
+                job = nemo_scan.claim_directory(db, job, stamp)
             db.execute(jobs.update().where(jobs.c.id == job_id)
                        .values(scan_owner=owner, scan_instance_id=instance, scan_until=stamp + LEASE))
             return dict(job), None, owner
@@ -192,12 +194,15 @@ def save_page(store, job, owner, entries, cursor):
         # 对象和分页游标在同一个事务提交。重启后从上次成功提交的页继续。
         fresh = {}
         size_change = 0
+        matched = 0
         for start in range(0, len(entries), 1000):
             page = entries[start:start + 1000]
             keys = [entry['path_hash'] for entry in page]
             existing = {item['path_hash']: item for item in db.execute(select(
-                objects.c.path_hash, objects.c.path, objects.c.size, objects.c.content_hash, objects.c.source_meta
+                objects.c.seq, objects.c.path_hash, objects.c.path, objects.c.size, objects.c.content_hash, objects.c.source_meta
             ).where(objects.c.job_id == job['id'], objects.c.path_hash.in_(keys))).mappings()}
+            if 'scan_round' in job:
+                matched += nemo_scan.record_matches(db, job['scan_round'], (row['seq'] for row in existing.values()))
             for entry in page:
                 key = entry['path_hash']
                 previous = fresh.get(key) or existing.get(key)
@@ -214,9 +219,11 @@ def save_page(store, job, owner, entries, cursor):
         if fresh:
             db.execute(objects.insert(), list(fresh.values()))
         total = saved['total'] + len(fresh)
+        stamp = clock(db, store)
+        if 'scan_round' in job:
+            cursor = nemo_scan.commit_directory(db, job, cursor, len(entries), len(fresh), matched, stamp)
         scan_complete, cursor = source.scan_result(cursor)
         state = 'scanning'
-        stamp = clock(db, store)
         started = saved['transfer_started_at']
         finished = None
         if scan_complete:
@@ -267,6 +274,8 @@ def settle(store, job, item, owner, error=None, *, space=False, destination_bloc
         saved = checked_job(db, store, job, item, owner)
         target = jobs.update().where(jobs.c.id == job['id'])
         if item is None:
+            if stopped or error:
+                nemo_scan.interrupt(db, job, error, stopped, clock(db, store))
             if stopped:
                 db.execute(target.values(scan_owner=None, scan_instance_id=None, scan_until=0))
                 return

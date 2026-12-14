@@ -114,6 +114,14 @@ def register_datasets(app, store, configuration):
                 storage=json.dumps(task_storage.public(storage), ensure_ascii=False)))
         return jsonify(id=identity), 201
 
+    @app.get('/api/jobs/datasets/<identity>/scan')
+    def dataset_scan(identity):
+        from webapp.tasks.datasets.nemo_scan import report
+        with store.db.engine.connect() as db:
+            if store.db.mysql:
+                db.execution_options(isolation_level='REPEATABLE READ')
+            return jsonify(report(db, identity, request.args))
+
     @app.get('/api/jobs/datasets/<identity>/objects')
     def dataset_items(identity):
         mode = request.args.get('state', 'failed')
@@ -231,6 +239,10 @@ def register_datasets(app, store, configuration):
                 administrator('仅管理员可以删除 Hugging Face 任务。')
                 finished = delete_job(db, store, row, data.get('confirmation'))
                 return jsonify(ok=True, cleanup_pending=not finished), 200 if finished else 202
+            elif action == 'review':
+                from webapp.tasks.datasets.nemo_scan import review
+                administrator('仅管理员可以发起组学数据全量复核。')
+                review(db, row, clock(db, store))
             elif action == 'retry_file':
                 from webapp.tasks.datasets.control import retry_file
                 retry_file(db, row, data.get('seq'))

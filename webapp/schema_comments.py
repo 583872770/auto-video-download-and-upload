@@ -38,6 +38,9 @@ TABLE_COMMENTS = {
     'dataset_job_profiles': '数据集客户任务资料表',
     'download_instance_tasks': '下载实例选定的任务，每个实例最多一条',
     'dataset_objects': '数据集对象清单、执行租约及交付结果表',
+    'nemo_scan_rounds': '组学目录扫描和全量复核轮次',
+    'nemo_scan_directories': '每轮组学扫描的目录队列及处理结果',
+    'nemo_scan_matches': '本轮复核再次发现的既有文件序号',
     'dataset_file_runs': '数据集文件最近一次执行的时间和阶段日志',
     'dataset_cleanup': '数据集实例工作区和未完成分片清理记录表',
     'dataset_delivery_receipts': '数据集正式交付及测试核验回执表',
@@ -124,6 +127,13 @@ COMMON_COLUMN_COMMENTS = {
 # Ambiguous fields get a table-specific explanation where the common label is
 # too broad for an operator reading the schema in DataGrip.
 COLUMN_COMMENTS = {
+    'nemo_scan_rounds': {'kind': '首次扫描、续扫或全量复核', 'baseline': '开扫前已登记文件数',
+                         'review_requested': '续扫结束后自动从根目录全量复核',
+                         'last_seq': '开扫前文件序号上界', 'directories': '已发现目录数', 'succeeded': '扫描成功目录数',
+                         'added': '本轮新增文件数', 'matched': '本轮再次发现的既有文件数'},
+    'nemo_scan_directories': {'round_id': '扫描轮次', 'url_hash': '目录地址去重键', 'url': '源站目录地址',
+                              'files': '直属文件数', 'children': '直属子目录数', 'error': '最近一次扫描错误'},
+    'nemo_scan_matches': {'round_id': '复核轮次', 'object_seq': '复核前已登记的文件序号'},
     'dataset_file_runs': {'object_seq': '文件清单对象的全局序号',
                           'started_at': '最近一次执行的领取时间戳', 'finished_at': '该次执行结算时间戳',
                           'logs': '与下载工作台共用的阶段日志 JSON'},

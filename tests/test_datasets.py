@@ -84,6 +84,66 @@ class DatasetPageTests(unittest.TestCase):
         settle(self.store, *claim(self.store, identity))
         self.assertEqual(self.client.get(f'/api/jobs/{identity}').json['state'], 'complete')
 
+    @patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='})
+    def test_nemo_resume_and_review_preserve_receipts_and_compare_paths(self):
+        from webapp.tasks.datasets.sources import nemo_http as nemo
+        endpoint = '/api/jobs/datasets'
+        created = self.client.post(endpoint, json=dict(source_type='nemo', customer='Fixture', name='Review',
+            storage=dict(storage_mode='test')), headers=self.headers)
+        identity = created.json['id']
+        endpoint += '/' + identity
+        self.assertEqual(start_dataset(self, identity, self.headers).status_code, 200)
+
+        def entry(name):
+            return nemo._item({'id': identity}, {'size': 10}, nemo.DIRECTORY + name)
+
+        def report(view='success'):
+            return self.client.get(endpoint + '/scan?view=' + view).json
+
+        def review():
+            return self.client.post(endpoint + '/control', json={'action': 'review'}, headers=self.headers)
+
+        pending = [nemo.DIRECTORY + name for name in ('one/', 'two/', 'one/')]
+        with self.store.connect() as db:
+            db.execute(dataset_jobs.update().where(dataset_jobs.c.id == identity).values(
+                cursor=json.dumps({'queue': pending}), total=1, total_bytes=10))
+            db.execute(dataset_objects.insert().values(**entry('prior')))
+        settle(self.store, *claim(self.store, identity, scan=False))
+        first = claim(self.store, identity, scan=True)
+        self.assertEqual(report()['summary']['kind'], 'resume')
+        self.assertEqual(report('queued')['total'], 1)
+        settle(self.store, *first, error=TransferError('timeout'))
+        self.assertEqual(report('retry')['items'][0]['url'], pending[0])
+        self.assertIsNone(claim(self.store, identity, scan=True))
+        with self.store.connect() as db:
+            db.execute(dataset_jobs.update().where(dataset_jobs.c.id == identity).values(scan_until=0))
+        scan, _, owner = claim(self.store, identity, scan=True)
+        self.assertEqual(json.loads(scan['cursor'])['queue'], pending[:1])
+        save_page(self.store, scan, owner, [entry('gone')], json.dumps({'queue': pending}))
+        self.assertEqual(report()['items'][0]['attempts'], 2)
+        scan, _, owner = claim(self.store, identity, scan=True)
+        self.assertEqual(review().status_code, 200)
+        save_page(self.store, scan, owner, [entry('two/found')], None)
+        self.assertEqual(report()['summary']['kind'], 'review')
+        self.assertEqual(review().status_code, 409)
+        scan, _, owner = claim(self.store, identity, scan=True)
+        self.assertIsNone(scan['cursor'])
+        save_page(self.store, scan, owner, [entry('prior'), entry('new')], json.dumps({'queue': pending[:1]}))
+        self.assertIsNone(report()['summary']['missing'])
+        self.assertEqual(report('missing')['items'], [])
+        scan, _, owner = claim(self.store, identity, scan=True)
+        save_page(self.store, scan, owner, [entry('prior'), entry('two/found')], None)
+        summary = report()['summary']
+        self.assertEqual((summary['baseline'], summary['matched'], summary['missing'], summary['added']), (3, 2, 1, 1))
+        self.assertEqual(report('missing')['items'][0]['path'], 'gone')
+        self.assertEqual(report('added')['items'][0]['path'], 'new')
+        job = self.client.get('/api/jobs/' + identity).json
+        self.assertEqual((job['total'], job['completed']), (4, 1))
+        self.assertEqual(review().status_code, 200)
+        self.assertEqual(report()['summary']['baseline'], 4)
+        with self.store.connect() as db:
+            self.assertEqual(len(db.execute(select(dataset_delivery_receipts)).all()), 1)
+
     def test_source_storage_capabilities_apply_on_create_and_edit(self):
         endpoint = '/api/jobs/datasets'
         with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
@@ -440,7 +500,9 @@ class DatasetPageTests(unittest.TestCase):
         finish = '<tr><th><hr></th></tr></table></body></html>'
         valid = '<tr><td><a href="sample.txt">sample.txt</a></td></tr>'
         job = dict(id='fixture', cursor=json.dumps({'queue': [nemo.DIRECTORY + 'pending/']}))
-        for body in (start + valid, '<table>' + valid + finish, start + '<tr><td>sample.txt</td></tr>' + finish):
+        for body in (start + valid, '<table>' + valid + finish, start + '<tr><td>sample.txt</td></tr>' + finish,
+                     start.replace('pending', 'other') + valid + finish, start + '<tr>invalid</tr>' + finish,
+                     start + valid.replace('</td>', '<a href="other">other</a></td>') + finish):
             with (self.subTest(body=body), patch.object(nemo, '_request', return_value=SimpleNamespace(text=body)),
                   self.assertRaises(nemo.NemoError) as error):
                 nemo.directory_page(job)
@@ -2077,6 +2139,8 @@ class DatasetFleetTests(unittest.TestCase):
 
 
 class MySQLNemoScanTests(test_mysql.StandaloneMySQLFixture, unittest.TestCase):
+    test_nemo_resume_and_review_preserve_receipts_and_compare_paths = (
+        DatasetPageTests.test_nemo_resume_and_review_preserve_receipts_and_compare_paths)
     test_retry_file_preserves_nemo_scan_and_rejects_legacy_layout = (
         DatasetPageTests.test_retry_file_preserves_nemo_scan_and_rejects_legacy_layout)
     test_nemo_can_deliver_before_scan_completes_without_finishing_early = (

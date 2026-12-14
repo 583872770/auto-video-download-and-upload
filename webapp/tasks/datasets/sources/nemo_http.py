@@ -233,7 +233,8 @@ def _item(job, meta, url, *, size_estimated=False):
 def merge_sources(previous, entry):
     first = previous['content_hash']
     second = entry['content_hash']
-    meta = json.loads(previous['source_meta'])
+    original = json.loads(previous['source_meta'])
+    meta = original.copy()
     other = json.loads(entry['source_meta'])
     actual = meta.get('verified_md5')
     first_exact = not meta.get('size_estimated')
@@ -248,9 +249,13 @@ def merge_sources(previous, entry):
         meta['size'] = str(size)
     meta['source_urls'] = list(dict.fromkeys(meta['source_urls'] + other['source_urls']))
     meta['portal_candidate'] = bool(meta.get('portal_candidate') and other.get('portal_candidate'))
-    meta['md5'] = first or second
-    meta['last_modified'] = meta.get('last_modified') or other.get('last_modified', '')
-    return dict(size=size, content_hash=meta['md5'], source_meta=json.dumps(meta, ensure_ascii=False))
+    if first or second:
+        meta['md5'] = first or second
+    if not meta.get('last_modified') and other.get('last_modified'):
+        meta['last_modified'] = other['last_modified']
+    if size == previous['size'] and meta == original:
+        return None
+    return dict(size=size, content_hash=first or second, source_meta=json.dumps(meta, ensure_ascii=False))
 
 
 def portal_page(job, *, guard=None):
@@ -351,11 +356,14 @@ def directory_page(job, *, guard=None):
                 expected.scheme, expected.netloc, unquote(expected.path)):
             raise NemoError('data.nemoarchive.org 返回了其他地址的目录，将重试当前目录。')
     # 代理错误页也可能返回 HTTP 200。核对目录索引及结束标记后才允许提交这一页的游标。
-    index = re.search(r'<h1>\s*Index of\s+[^<]+</h1>\s*<table\b[^>]*>(.*?)</table>\s*</body>\s*</html>\s*\Z',
+    index = re.search(r'<h1>\s*Index of\s+([^<]+)</h1>\s*<table\b[^>]*>(.*?)</table>\s*</body>\s*</html>\s*\Z',
                       response.text, flags=re.I | re.S)
     if not index:
         raise NemoError('data.nemoarchive.org 未返回完整的目录索引，将重试当前目录。')
-    fragments = re.split(r'<tr\b[^>]*>(.*?)</tr>', index.group(1), flags=re.I | re.S)
+    heading = unescape(index.group(1))
+    if unquote(urlsplit(cursor).path).rstrip('/') not in (heading.rstrip('/'), unquote(heading).rstrip('/')):
+        raise NemoError('data.nemoarchive.org 返回了其他目录的索引，将重试当前目录。')
+    fragments = re.split(r'<tr\b[^>]*>(.*?)</tr>', index.group(2), flags=re.I | re.S)
     if any(fragment.strip() for fragment in fragments[::2]):
         raise NemoError('data.nemoarchive.org 的目录条目不完整，将重试当前目录。')
     directory_rows = fragments[1::2]
@@ -366,11 +374,13 @@ def directory_page(job, *, guard=None):
     parent = urljoin(cursor, '../')
     for row in directory_rows:
         if not re.search(r'<td\b', row, flags=re.I):
+            if not re.search(r'<th\b', row, flags=re.I):
+                raise NemoError('data.nemoarchive.org 返回了无法识别的目录行，将重试当前目录。')
             continue
-        link = re.search(r'href=["\']([^"\']+)', row, flags=re.I)
-        if not link:
-            raise NemoError('data.nemoarchive.org 的目录条目缺少链接，将重试当前目录。')
-        url = urljoin(cursor, unescape(link.group(1)))
+        links = re.findall(r'''href\s*=\s*["']([^"']+)["']''', row, flags=re.I)
+        if len(set(links)) != 1:
+            raise NemoError('data.nemoarchive.org 的目录条目缺少唯一链接，将重试当前目录。')
+        url = urljoin(cursor, unescape(links[0]))
         parsed = urlsplit(url)
         if url == parent or url in seen:
             continue

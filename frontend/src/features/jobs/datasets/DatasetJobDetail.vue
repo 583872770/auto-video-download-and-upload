@@ -12,6 +12,7 @@ import TaskConfirmation from '../TaskConfirmation.vue';
 import { jobEndpoint, type CustomerTask } from '../contracts';
 import DatasetJobForm from './DatasetJobForm.vue';
 import DatasetFileLogDialog from './DatasetFileLogDialog.vue';
+import NemoScanReport from './NemoScanReport.vue';
 import { datasetSourceUi } from './sourceFields';
 import {
   datasetBytes,
@@ -52,6 +53,7 @@ const tabs = {
   overview: '任务概览',
   files: '文件清单',
   'file-management': '文件管理',
+  ...(props.initialJob.task_type === 'nemo' ? { scan: '目录扫描' } : {}),
   ...(admin ? { settings: '任务设置' } : {}),
 };
 const tab = computed(() =>
@@ -317,6 +319,8 @@ const rate = computed(() => {
         <h2>文件管理</h2>
         <p>此任务的文件保存在云端，请在对应的对象存储中管理。</p>
       </section>
+      <NemoScanReport v-if="tab === 'scan' && job.task_type === 'nemo'" :key="job.id"
+        :endpoint="endpoint" :admin="admin" :job="job" @changed="refresh()" />
       <section v-if="tab === 'settings'" class="card">
         <h2>任务信息与保存设置</h2>
         <DatasetJobForm :key="job.id" :source-type="job.task_type" :job="job" @saved="saved" />

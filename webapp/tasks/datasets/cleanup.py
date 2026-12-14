@@ -34,6 +34,7 @@ def session_rows(job_id):
 
 
 def finish(db, job_id):
+    from webapp.tasks.datasets import nemo_scan
     from webapp.tasks.datasets.sources.nemo_manifest import local_manifest_prefix
 
     if db.execute(select(queue.c.id).where(queue.c.job_id == job_id).limit(1).with_for_update()).first():
@@ -46,6 +47,8 @@ def finish(db, job_id):
         db.execute(objects.delete().where(objects.c.seq.in_(file_ids)))
         if len(file_ids) == PURGE_BATCH_SIZE:
             return False
+    if not nemo_scan.purge(db, job_id, PURGE_BATCH_SIZE):
+        return False
     db.execute(profiles.delete().where(profiles.c.job_id == job_id))
     db.execute(settings.delete().where(session_rows(job_id) |
         settings.c.key.startswith(local_manifest_prefix(job_id), autoescape=True)))
