@@ -6,7 +6,8 @@ import { RouterLink } from 'vue-router';
 import { api } from '../../api';
 import { usePolling } from '../../composables/polling';
 import { useResource } from '../../composables/resource';
-import { useJobList } from './store';
+import { useJobList, type CleanupProgress } from './store';
+import TaskCleanupProgress from './TaskCleanupProgress.vue';
 import { storeToRefs } from 'pinia';
 import {
   amount,
@@ -24,8 +25,12 @@ import TaskConfirmation from './TaskConfirmation.vue';
 
 type Task = CustomerTask;
 const props = defineProps<{ suspended: boolean }>();
-const { query, lifecycle, cursor, history } = storeToRefs(useJobList());
-const list = useResource<Page<Task>>();
+const jobList = useJobList();
+const { query, lifecycle, cursor, history, cleanupNotice } = storeToRefs(jobList);
+const list = useResource<Page<Task> & { cleanup?: CleanupProgress[] }>();
+watch(list.data, (page) => {
+  if (page?.cleanup) jobList.updateCleanup(page.cleanup);
+});
 const deleting = ref<Task>();
 const editable = bootstrap().role !== 'viewer';
 const admin = !bootstrap().role || bootstrap().role === 'admin';
@@ -96,6 +101,15 @@ function bytesText(task: Task) {
 </script>
 
 <template>
+  <div v-if="admin && cleanupNotice" class="notice section-heading" role="status">
+    <span>{{ cleanupNotice }}</span>
+    <button @click="cleanupNotice = ''">关闭</button>
+  </div>
+  <TaskCleanupProgress
+    v-if="admin && list.data.value?.cleanup?.length"
+    :rows="list.data.value.cleanup"
+    :stale="!!list.error.value"
+  />
   <section class="card task-list-card">
     <div class="section-heading">
       <h2>客户任务</h2>

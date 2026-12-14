@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 import uuid
 
-from flask import Response, abort, jsonify, request, stream_with_context
+from flask import Response, abort, g, jsonify, request, stream_with_context
 from sqlalchemy import func, or_, select
 from werkzeug.exceptions import Conflict
 
@@ -55,8 +55,13 @@ def register_jobs(app, store, settings, preflight):
         if lifecycle not in ('active', 'archived'):
             raise ValueError('不支持的任务筛选。')
         cursor = request.args.get('cursor')
-        return jsonify(catalog(jobs, request.args.get('q', '')[:200].strip(),
-                               store.statistics.cursor(cursor) if cursor else None, lifecycle))
+        result = catalog(jobs, request.args.get('q', '')[:200].strip(),
+                         store.statistics.cursor(cursor) if cursor else None, lifecycle)
+        if (g.get('console_user') or {}).get('role', 'admin') == 'admin':
+            from webapp.tasks.datasets.cleanup import cleanup_progress
+            with store.connect() as db:
+                result['cleanup'] = cleanup_progress(db, store)
+        return jsonify(result)
 
     @app.post('/api/jobs')
     def job_create():

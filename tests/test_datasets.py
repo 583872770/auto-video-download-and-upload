@@ -938,6 +938,15 @@ class DatasetPageTests(unittest.TestCase):
         self.assertTrue(response.json['cleanup_pending'])
         self.assertEqual(self.client.get(f'/api/jobs/{identity}').status_code, 404)
 
+        def progress():
+            # 清理区独立于列表筛选。搜索、翻页和切换归档范围不能让未完成的任务消失。
+            catalog = self.client.get('/api/jobs/catalog?q=unrelated&lifecycle=archived').json
+            self.assertEqual(catalog['items'], [])
+            return catalog['cleanup']
+
+        self.assertEqual((progress()[0]['id'], progress()[0]['files_removed'], progress()[0]['total']),
+                         (identity, 0, 5))
+
         def remaining():
             with self.store.connect() as db:
                 objects = len(db.execute(select(dataset_objects.c.seq).where(
@@ -952,9 +961,32 @@ class DatasetPageTests(unittest.TestCase):
             for expected in (3, 1, 0):
                 clean_next(self.store, config)
                 self.assertEqual(remaining(), expected)
+                if expected:
+                    self.assertEqual(progress()[0]['files_removed'], 5 - expected)
+                else:
+                    self.assertEqual(progress(), [])
         with self.store.connect() as db:
             self.assertIsNone(db.execute(select(dataset_jobs.c.id).where(dataset_jobs.c.id == identity)).scalar())
             self.assertEqual(db.execute(select(dataset_objects.c.job_id)).scalar_one(), another)
+
+    def test_cleanup_progress_includes_scan_history_after_files_are_gone(self):
+        from webapp.tasks.datasets import nemo_scan
+
+        with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
+            created = self.client.post('/api/jobs/datasets', json=dict(source_type='nemo', customer='Fixture',
+                name='Scan cleanup', storage={'storage_mode': 'test'}), headers=self.headers)
+        identity = created.json['id']
+        with self.store.connect() as db:
+            job = db.execute(select(dataset_jobs).where(dataset_jobs.c.id == identity)).mappings().one()
+            nemo_scan.begin(db, job, 1, 'initial', ['a/', 'b/', 'c/'])
+        with patch('webapp.tasks.datasets.cleanup.PURGE_BATCH_SIZE', 2):
+            response = self.client.post(f'/api/jobs/datasets/{identity}/control', headers=self.headers,
+                json={'action': 'delete', 'confirmation': 'Scan cleanup'})
+            self.assertEqual(response.status_code, 202)
+            progress = self.client.get('/api/jobs/catalog').json['cleanup'][0]
+            self.assertEqual((progress['total'], progress['scans_removed'], progress['scans_total']), (0, 2, 4))
+            clean_next(self.store, lambda: ({}, self.root))
+            self.assertEqual(self.client.get('/api/jobs/catalog').json['cleanup'], [])
 
     def test_delete_retries_only_recorded_multipart_uploads(self):
         name = 'Failed upload'
@@ -978,6 +1010,10 @@ class DatasetPageTests(unittest.TestCase):
             client.abort_multipart_upload.side_effect = OSError
             with patch('webapp.tasks.datasets.destinations.tos.tos_client', return_value=client):
                 clean_next(self.store, runtime)
+            progress = self.client.get('/api/jobs/catalog').json['cleanup'][0]
+            self.assertEqual(progress['pending'], 1)
+            self.assertGreater(progress['retry_at'], 0)
+            self.assertNotIn('pending-upload', str(progress))
             with self.store.connect() as db:
                 saved = db.execute(select(dataset_cleanup)).mappings().one()
                 self.assertEqual((saved['object_key'], saved['upload_id']), ('delivery/pending.tar', 'pending-upload'))
@@ -1837,6 +1873,7 @@ class DatasetFleetTests(unittest.TestCase):
 
         response = control('delete')
         self.assertEqual(response.status_code, 202, response.json)
+        self.assertEqual(self.client.get('/api/jobs/catalog').json['cleanup'][0]['pending'], 2)
         with self.assertRaises(LeaseLost):
             settle(self.b, *expired)
         with self.manager.connect() as db:

@@ -6,6 +6,8 @@ import ScopePanel from '../../components/ScopePanel.vue';
 import WorkspaceDialog from '../../components/WorkspaceDialog.vue';
 import { jobEndpoint, type CustomerTask } from './contracts';
 import { datasetEndpoint, type DatasetJob } from './datasets/model';
+import { useJobList } from './store';
+const jobList = useJobList();
 const props = defineProps<{
   job: Pick<CustomerTask, 'id' | 'name' | 'customer'> & {
     task_type?: CustomerTask['task_type'];
@@ -29,17 +31,20 @@ async function submit() {
   busy.value = true;
   error.value = '';
   try {
-    const endpoint =
-      dataset
-        ? datasetEndpoint + '/' + props.job.id
-        : jobEndpoint(props.job.id);
-    await api.request(endpoint + (props.action === 'delete' ? '/control' : '/videos/remove'), {
-      method: 'POST',
-      body:
-        props.action === 'delete'
-          ? { action: 'delete', confirmation: confirmation.value }
-          : { clear: true, scope: scope.value, confirmation: confirmation.value },
-    });
+    const endpoint = dataset ? datasetEndpoint + '/' + props.job.id : jobEndpoint(props.job.id);
+    const result = await api.request<{ cleanup_pending?: boolean }>(
+      endpoint + (props.action === 'delete' ? '/control' : '/videos/remove'),
+      {
+        method: 'POST',
+        body:
+          props.action === 'delete'
+            ? { action: 'delete', confirmation: confirmation.value }
+            : { clear: true, scope: scope.value, confirmation: confirmation.value },
+      },
+    );
+    if (dataset && props.action === 'delete') {
+      jobList.deleted(props.job.id, props.job.name, !!result.cleanup_pending);
+    }
     busy.value = false;
     emit('completed');
   } catch (failure) {
@@ -60,14 +65,7 @@ async function submit() {
     <ScopePanel
       level="task"
       purpose="operate"
-      :target="
-        job.customer +
-        ' / ' +
-        job.name +
-        (dataset
-          ? ' / ' + job.id.slice(0, 8)
-          : '')
-      "
+      :target="job.customer + ' / ' + job.name + (dataset ? ' / ' + job.id.slice(0, 8) : '')"
       description="操作作用于此任务及承接它的全部实例。"
     />
     <p v-if="action === 'clear'" class="notice">
@@ -80,7 +78,7 @@ async function submit() {
       </template>
       <template v-else-if="job.storage_mode === 'test'">测试空文件会保留。</template>
       <template v-else>云端已交付文件会保留。</template>
-      历史回执会保留。此操作无法撤销。
+      历史回执会保留。可在任务中心查看后台清理进度。此操作无法撤销。
     </p>
     <p v-else class="notice">
       删除会取消此任务的未完成下载和导入，并清除工作台关联，历史账单和已下载文件保留。删除后无法在任务中心恢复。

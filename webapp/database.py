@@ -14,7 +14,6 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.pool import NullPool
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.compiler import compiles
-from sqlalchemy.schema import CreateColumn
 from sqlalchemy.sql.expression import ColumnElement
 from webapp.tasks.datasets.sources import DATASET_SOURCES
 from webapp.schema_comments import apply_schema_comments
@@ -207,7 +206,6 @@ download_lists = Table('download_lists', metadata,
     Column('id', String(32), primary_key=True), Column('customer', String(200), nullable=False),
     Column('name', String(200), nullable=False), Column('price', String(32), nullable=False),
     Column('unit', String(8), nullable=False), Column('released', Integer, nullable=False, server_default='0'),
-    Column('tracking_since', String(40), nullable=False),
     *(Column(name, BigInteger, nullable=False, server_default='0') for name in
       ('file_count', 'file_bytes', 'test_file_count', 'test_file_bytes', 'test_succeeded', 'skipped')))
 Index('ix_download_lists_released', download_lists.c.released, download_lists.c.id)
@@ -372,18 +370,15 @@ imports = Table('imports', metadata, Column('id', String(32), primary_key=True),
                 Column('samples', Text, nullable=False, default='[]', server_default=text("('[]')")),
                 Column('finished', Integer, nullable=False, server_default='0'))
 download_sessions = Table('download_sessions', metadata,
-    Column('id', String(32), primary_key=True), Column('seq', BigInteger, nullable=False, unique=True),
-    Column('started_at', String(40), nullable=False), Column('ended_at', String(40)), Column('stop_requested_at', String(40)),
-    Column('status', String(24), nullable=False), Column('label', Text, nullable=False),
+    Column('id', String(32), primary_key=True), Column('status', String(24), nullable=False),
+    Column('started_at', String(40), nullable=False), Column('ended_at', String(40)),
     *(Column(name, BigInteger, nullable=False, server_default='0') for name in
       ('attempted', 'running', 'succeeded', 'failed', 'skipped', 'test_succeeded', 'file_count', 'file_bytes')))
+# 会话内按任务去重计数，视频标识、批次和错误详情统一从任务记录读取。
 session_tasks = Table('download_session_tasks', metadata,
     Column('session_id', String(32), primary_key=True), Column('task_id', String(32), primary_key=True),
-    Column('seq', BigInteger, nullable=False), Column('video_id', String(256)), Column('batch_id', String(32)),
     Column('status', String(24), nullable=False), Column('started_at', String(40), nullable=False),
-    Column('finished_at', String(40)), Column('error', Text))
-Index('ix_session_tasks_recent', session_tasks.c.session_id, session_tasks.c.seq)
-Index('ix_session_tasks_status', session_tasks.c.session_id, session_tasks.c.status, session_tasks.c.seq)
+    Column('finished_at', String(40)))
 deliveries = Table('download_deliveries', metadata,
     Column('id', String(64), primary_key=True), Column('seq', BigInteger, nullable=False, unique=True),
     Column('session_id', String(32), nullable=False), Column('task_id', String(32), nullable=False),
@@ -666,7 +661,9 @@ class Database:
         existing = {schema: set(inspector.get_table_names(schema=schema)) for schema in tables}
         problems = []
         for schema, expected in tables.items():
-            for name in sorted(existing[schema] - expected):
+            # 主库中的 NeMO Manifest 由外部导入工具维护，应用不创建、升级或清理这张表。
+            external = {'nemo_file_urls'} if schema is None else set()
+            for name in sorted(existing[schema] - expected - external):
                 problems.append(f'{name}：不属于当前结构的表')
         for table in metadata.tables.values():
             if table.name not in existing[table.schema]:
@@ -753,36 +750,9 @@ class Database:
         # Startup uses NullPool on MySQL; reuse one connection for reflection
         # instead of paying a remote handshake for every table inspection.
         with engine.connect() as connection:
-            self._migrate_dataset_columns(connection)
             self.validate_schema(connection)
         metadata.create_all(engine)
         with engine.begin() as db:
             stamp = datetime.now().astimezone().isoformat(timespec='seconds')
             for key, value in BOOTSTRAP_SETTINGS.items():
                 self.ensure(db, settings, {'key': key, 'value': stamp if value is None else value})
-
-    def _migrate_dataset_columns(self, connection):
-        """用带默认值的新列接入 NeMO，保留现有任务和对象记录。"""
-        if connection.dialect.name != 'mysql':
-            return
-        inspector = inspect(connection)
-        preparer = connection.dialect.identifier_preparer
-        for column in (dataset_jobs.c.source_type, dataset_objects.c.source_meta):
-            table = column.table
-            if not inspector.has_table(table.name, schema=table.schema):
-                continue
-            columns = inspector.get_columns(table.name, schema=table.schema)
-            if column.name not in {entry['name'] for entry in columns}:
-                definition = CreateColumn(column).compile(dialect=connection.dialect)
-                connection.exec_driver_sql(f'ALTER TABLE {preparer.format_table(table)} ADD COLUMN {definition}')
-        table = download_instance_tasks
-        if not inspector.has_table(table.name, schema=table.schema):
-            return
-        checks = {entry['name'] for entry in inspector.get_check_constraints(table.name, schema=table.schema)}
-        previous = 'ck_download_instance_task_source'
-        if previous in checks:
-            check = next(item for item in table.constraints if isinstance(item, CheckConstraint))
-            # 原子替换约束，升级中断时可从上一次已提交的 DDL 继续执行。
-            definition = connection.dialect.ddl_compiler(connection.dialect, None).process(check)
-            connection.exec_driver_sql(f'ALTER TABLE {preparer.format_table(table)} '
-                                       f'DROP CHECK {preparer.quote(previous)}, ADD {definition}')

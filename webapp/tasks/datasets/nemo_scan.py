@@ -180,16 +180,24 @@ def report(db, identity, args):
                 page=page, total_pages=pages)
 
 
+def cleanup_size(db, identity):
+    # 轮次计数和目录、复核记录在同一事务内更新，删除时只需汇总小表。
+    return int(db.execute(select(func.sum(rounds.c.directories + rounds.c.matched + 1))
+                          .where(rounds.c.job_id == identity)).scalar() or 0)
+
+
 def purge(db, identity, limit):
     current = latest(db, identity)
     if not current:
-        return True
+        return True, 0
+    removed = 0
     for table, key in ((matches, matches.c.object_seq), (directories, directories.c.seq)):
         scope = table.c.round_id == current['id']
         keys = db.execute(select(key).where(scope).limit(limit)).scalars().all()
         if keys:
             db.execute(table.delete().where(scope, key.in_(keys)))
+            removed += len(keys)
             if len(keys) == limit:
-                return False
+                return False, removed
     db.execute(rounds.delete().where(rounds.c.id == current['id']))
-    return latest(db, identity) is None
+    return latest(db, identity) is None, removed + 1

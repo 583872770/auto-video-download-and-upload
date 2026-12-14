@@ -13,7 +13,8 @@ from contextlib import contextmanager
 from sqlalchemy import select
 
 from webapp.database import batches, dataset_cleanup as queue, dataset_job_profiles as profiles
-from webapp.database import dataset_file_runs, dataset_jobs as jobs, dataset_objects as objects, settings
+from webapp.database import dataset_file_runs, dataset_jobs as jobs, dataset_objects as objects, instances, settings
+from webapp.fleet import ONLINE_SECONDS, database_time
 from webapp.tasks.datasets.metrics import session_prefix
 from webapp.tasks.datasets.sources import dataset_source
 
@@ -33,6 +34,43 @@ def session_rows(job_id):
     return settings.c.key.startswith(session_prefix(job_id), autoescape=True)
 
 
+def deletion_cursor(db, job):
+    from webapp.tasks.datasets import nemo_scan
+
+    # 进入删除态前已排除有效租约。此后不再执行扫描或交付，游标只保存分批清理进度。
+    scans = nemo_scan.cleanup_size(db, job['id']) if job['source_type'] == 'nemo' else 0
+    return json.dumps(dict(files_removed=0, scans_removed=0, scans_total=scans))
+
+
+def cleanup_progress(db, store):
+    # 单次查询只读任务和待回收实例，不能在列表轮询时反复统计整张文件清单。
+    statement = select(jobs.c.id, jobs.c.name, jobs.c.source_type, jobs.c.total, jobs.c.cursor,
+        queue.c.instance_id, queue.c.retry_at, instances.c.name.label('instance_name'), instances.c.heartbeat
+    ).select_from(jobs.outerjoin(queue, queue.c.job_id == jobs.c.id)
+                  .outerjoin(instances, instances.c.id == queue.c.instance_id)
+    ).where(jobs.c.state == 'deleted').order_by(jobs.c.created_at, jobs.c.id, queue.c.instance_id)
+    result = {}
+    now = database_time(db, store.db.mysql)
+    for row in db.execute(statement).mappings():
+        if row['id'] not in result:
+            cursor = json.loads(row['cursor'] or '{}')
+            result[row['id']] = dict(id=row['id'], name=row['name'], task_type=row['source_type'],
+                total=row['total'], files_removed=cursor.get('files_removed', 0),
+                scans_removed=cursor.get('scans_removed', 0), scans_total=cursor.get('scans_total', 0),
+                pending=0, offline=[], retry_at=None)
+        item = result[row['id']]
+        if row['instance_id'] is None:
+            continue
+        item['pending'] += 1
+        if store.fleet and (row['heartbeat'] or 0) <= now - ONLINE_SECONDS:
+            name = row['instance_name'] or row['instance_id']
+            if name not in item['offline']:
+                item['offline'].append(name)
+        elif row['retry_at'] > now:
+            item['retry_at'] = min(item['retry_at'] or row['retry_at'], row['retry_at'])
+    return list(result.values())
+
+
 def finish(db, job_id):
     from webapp.tasks.datasets import nemo_scan
     from webapp.tasks.datasets.sources.nemo_manifest import local_manifest_prefix
@@ -42,12 +80,18 @@ def finish(db, job_id):
     # 任务行已被调用方锁定，且已标记删除。每次只清理一批，提交后再继续，避免长事务阻塞其他任务。
     file_ids = db.execute(select(objects.c.seq).where(objects.c.job_id == job_id)
                           .order_by(objects.c.state, objects.c.seq).limit(PURGE_BATCH_SIZE)).scalars().all()
+    done, scans_removed = False, 0
     if file_ids:
         db.execute(dataset_file_runs.delete().where(dataset_file_runs.c.object_seq.in_(file_ids)))
         db.execute(objects.delete().where(objects.c.seq.in_(file_ids)))
-        if len(file_ids) == PURGE_BATCH_SIZE:
-            return False
-    if not nemo_scan.purge(db, job_id, PURGE_BATCH_SIZE):
+    if len(file_ids) < PURGE_BATCH_SIZE:
+        done, scans_removed = nemo_scan.purge(db, job_id, PURGE_BATCH_SIZE)
+    if not done:
+        # 与本批删除一起提交。失败回滚或切换实例后，页面仍只显示已提交的数量。
+        cursor = json.loads(db.execute(select(jobs.c.cursor).where(jobs.c.id == job_id)).scalar_one() or '{}')
+        cursor['files_removed'] = cursor.get('files_removed', 0) + len(file_ids)
+        cursor['scans_removed'] = cursor.get('scans_removed', 0) + scans_removed
+        db.execute(jobs.update().where(jobs.c.id == job_id).values(cursor=json.dumps(cursor)))
         return False
     db.execute(profiles.delete().where(profiles.c.job_id == job_id))
     db.execute(settings.delete().where(session_rows(job_id) |

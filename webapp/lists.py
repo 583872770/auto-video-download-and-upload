@@ -16,7 +16,7 @@ class DownloadLists:
         self.store.db.ensure(db, batches, dict(id=identity, seq=self.store.db.sequence(db, 'batch'),
                                              created_at=stamp(), name=label))
         db.execute(download_lists.insert().values(id=identity, customer=customer.strip(), name=label.strip(),
-            released=0, tracking_since=stamp(), **pricing(data)))
+            released=0, **pricing(data)))
 
     def record_file(self, db, task, size, test):
         if not task.get('batch_id'):
