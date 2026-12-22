@@ -29,7 +29,8 @@ MAX_SUBSCRIPTION = 5 * 1024 * 1024
 MAX_SUBSCRIPTIONS = 20
 MAX_WORKERS = 96
 FIRST_WORKER_LISTENER = MAX_WORKERS + 16
-MAX_LISTENERS = FIRST_WORKER_LISTENER + 1
+NEMO_LISTENER = FIRST_WORKER_LISTENER + 1
+MAX_LISTENERS = NEMO_LISTENER + 1
 _manager_locks = {}
 _manager_locks_guard = threading.Lock()
 _core_children = {}
@@ -694,6 +695,37 @@ class ClashManager:
             snapshot = self.snapshot(expected=node)
             snapshot['rotation_completed'] = completed
             return snapshot
+
+    def nemo_snapshot(self):
+        with self.guard():
+            self.reload()
+            if not self.rotation()['enabled']:
+                return self.snapshot()
+            return ClashManager(self.directory, binary=self.binary, worker_slot=NEMO_LISTENER).snapshot()
+
+    def rotate_nemo_after_limit(self):
+        from webapp.proxy_health import ProxyHealth
+
+        with self.guard():
+            self.reload()
+            rotation = self.rotation()
+            if not rotation['enabled']:
+                return None
+            manager = ClashManager(self.directory, binary=self.binary, worker_slot=NEMO_LISTENER)
+            current = manager.snapshot()['node']
+            names = rotation['nodes']
+            start = (names.index(current) + 1) if current in names else 0
+            available = {node['name'] for node in manager.nodes() if not is_notice(node['name'])}
+            health, now = ProxyHealth(self.directory).read(), time.time()
+            for name in names[start:] + names[:start]:
+                state = health.get(name, {})
+                if (name == current or name not in available
+                        or max(state.get('until', 0), state.get('probe_until', 0)) > now):
+                    continue
+                # 源站限流和节点连接状态分开记录，只切换组学数据的独立监听口。
+                manager.select(name, automatic=True)
+                return current, name
+            raise ClashError('轮换列表中没有其他可用节点。')
 
     def for_worker(self, slot):
         if type(slot) is not int or not 0 <= slot < MAX_WORKERS:

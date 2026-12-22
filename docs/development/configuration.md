@@ -1,6 +1,6 @@
 # 配置定义与维护边界
 
-配置的默认值、整数范围和字段分类统一定义在 `webapp/config/schema.py`，`webapp/config_schema.py` 作为公共导出入口。
+配置的默认值、数值范围和字段分类统一定义在 `webapp/config/schema.py`，`webapp/config_schema.py` 作为公共导出入口。
 该模块仅依赖 Python 标准库，磁盘、OSS、实例和调度模块均可直接引用，避免循环导入。
 
 ## 一项配置在哪里定义
@@ -8,7 +8,7 @@
 `SETTINGS` 中每个键对应一个不可变的 `Setting`：
 
 - `default` / `factory`：默认值；列表用 `factory=list`，通过 `default_settings()` 获取独立副本。
-- `limits`：整数校验范围。布尔值、字符串以及复杂结构继续使用原有校验规则。
+- `limits` 定义整数设置的校验范围。
 - `scope`：历史上的实例本地字段或任务策略字段分类。这不是跨实例共享配置的开关。
 - `download`：是否属于现有下载参数接口允许使用的字段。
 - `resource_override`：是否允许通过实例卡片的资源配置接口覆盖。

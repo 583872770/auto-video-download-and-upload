@@ -132,6 +132,7 @@ def commit_local_manifest(store, root, payload, job, digest, lease, guard, check
 
 
 def publish_ks3(store, job, storage, payload, size, digest, guard, check_publication):
+    from webapp.tasks.datasets.destinations.ks3 import observe_ks3
     from webapp.tasks.storage.ks3 import head, open_ks3, write_file
 
     bucket = storage['ks3_bucket']
@@ -151,6 +152,7 @@ def publish_ks3(store, job, storage, payload, size, digest, guard, check_publica
                    track=partial(track_upload, store, job))
 
     with closing(open_ks3(storage)) as client:
+        observe_ks3(client, '（交付清单）')
         previous = head(client, bucket, key)
         if matches(previous):
             return
@@ -159,6 +161,7 @@ def publish_ks3(store, job, storage, payload, size, digest, guard, check_publica
                 raise TransferError('此 KS3 桶已有其他交付的 metadatas.jsonl。', retry=False)
             check_publication()
             with closing(open_ks3(storage, overwrite=True)) as writer:
+                observe_ks3(writer, '（交付清单）')
                 write(writer)
         else:
             write(client)

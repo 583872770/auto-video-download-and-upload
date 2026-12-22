@@ -163,13 +163,18 @@ def main(*, settings_only=False):
                 mode.select_option('manual')
                 nemo_limit = page.locator('[name="nemo_file_concurrency"]')
                 nemo_limit.fill('5')
+                retry_after = page.get_by_role('switch', name='429 按源站返回时间等待', exact=True)
+                expect(retry_after).to_be_checked()
+                retry_after.uncheck()
                 page.get_by_role('button', name='保存到 beta').click()
                 expect(page.get_by_role('status')).to_contain_text('「beta」实例设置已保存')
                 page.reload()
                 expect(nemo_limit).to_have_value('5')
+                expect(retry_after).not_to_be_checked()
                 for identity, expected in [('alpha', (0, 0)), ('beta', (3, 5))]:
                     config = client.get('/api/config', headers={'X-Instance-ID': identity}).json['config']
                     assert (config['dataset_file_concurrency'], config['nemo_file_concurrency']) == expected
+                    assert config['nemo_retry_after_enabled'] is (identity == 'alpha')
 
                 page.get_by_role('button', name=re.compile('^Hugging Face')).click()
                 capacity_endpoint = re.compile(r'/api/config/dataset-capacity\?source_type=huggingface$')
@@ -336,11 +341,26 @@ def main(*, settings_only=False):
                 expect(page.get_by_role('status')).to_contain_text('订阅已保存')
                 expect(page.get_by_label('订阅链接',exact=True)).to_have_value('')
                 assert 'private-token' not in page.content()
-                page.get_by_role('checkbox', name='开启自动轮换', exact=True).check()
-                page.get_by_role('checkbox', name='beta-one', exact=True).check()
-                page.get_by_role('checkbox', name='beta-two', exact=True).check()
-                page.get_by_role('button', name='保存轮换配置', exact=True).click()
+                nodes_card = page.locator('section.card').filter(
+                    has=page.get_by_role('heading', name='订阅节点', exact=True))
+                rotation_switch = nodes_card.get_by_role('switch', name='自动轮换', exact=True)
+                rotation_save = nodes_card.get_by_role('button', name='保存轮换配置', exact=True)
+                expect(page.get_by_role('heading', name='节点自动轮换', exact=True)).to_have_count(0)
+                expect(nodes_card.get_by_role('columnheader', name='参与轮换')).to_have_count(0)
+                rotation_switch.check()
+                nodes_card.get_by_role('row').filter(has_text='beta-one').get_by_role(
+                    'checkbox', name='beta-one 参与轮换', exact=True).check()
+                expect(rotation_save).to_be_disabled()
+                nodes_card.get_by_role('searchbox', name='搜索节点').fill('beta-two')
+                nodes_card.get_by_role('row').filter(has_text='beta-two').get_by_role(
+                    'checkbox', name='beta-two 参与轮换', exact=True).check()
+                expect(nodes_card.get_by_text('轮换顺序：beta-one → beta-two')).to_be_visible()
+                rotation_save.click()
                 expect(page.get_by_role('status')).to_contain_text('自动轮换配置已保存')
+                page.reload()
+                expect(rotation_switch).to_be_checked()
+                expect(nodes_card.get_by_role('checkbox', name='beta-one 参与轮换', exact=True)).to_be_checked()
+                expect(nodes_card.get_by_role('checkbox', name='beta-two 参与轮换', exact=True)).to_be_checked()
                 with patch('webapp.clash_routes.probe_instance', return_value={
                         'status': 200, 'ms': 12, 'message': '连接成功。', 'node': 'beta-one'}) as probe:
                     for source in ('YouTube', 'Hugging Face', 'NeMOArchive'):

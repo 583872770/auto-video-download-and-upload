@@ -45,8 +45,10 @@ class ConfigurationService:
                 objects.c.lease_until > clock(db, store))).scalar_one()
         config, _ = self.context.settings()
         effective, requested = file_capacity_limits(resource_limits(), config, source_type)
+        downloads_enabled = source_type != 'nemo' or config['nemo_download_enabled']
         return dict(configured_limit=config[source.concurrency_key],
-                    effective_limit=effective, inflight=inflight, memory_limited=effective < requested)
+                    effective_limit=effective if downloads_enabled else 0, inflight=inflight,
+                    memory_limited=downloads_enabled and effective < requested)
 
     def update_config(self, data):
         if self.context.fleet and self.context.fleet.can_manage and not (has_request_context() and g.fleet_rpc):
@@ -92,4 +94,7 @@ class ConfigurationService:
             message = '实例连接已保存，后续领取的任务自动使用当前配置。'
         if 'download_auto_reduce' in data:
             message += '自动降低下载进程上限将在下一次资源采样生效，通常不超过 5 秒。'
+        if 'nemo_download_enabled' in data:
+            message = ('已保存，组学数据将在扫描目录的同时领取文件。' if config['nemo_download_enabled'] else
+                       '已保存，组学数据仅扫描目录，在途文件继续处理。')
         return dict(message=message)

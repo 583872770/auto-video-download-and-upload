@@ -27,18 +27,22 @@ def source_id(value):
 
 def source_request(url, token):
     headers = {'Authorization': 'Bearer ' + token} if token else {}
+    purpose = 'Hugging Face 扫描清单' if urlsplit(url).path.endswith('/tree') else 'Hugging Face 查询源桶'
+    request = {'url': url, 'method': 'GET'}
+    record_request(f'{purpose}：发起请求', **request)
     try:
         with source_response(requests.get, url, headers=headers, timeout=(8, 35), allow_redirects=False) as response:
             if response.status_code != 200:
-                record_failure('Hugging Face 读取源桶失败', response=response, url=url, method='GET')
+                record_failure(f'{purpose}：请求失败', response=response, **request)
                 raise source_http_error('Hugging Face 源桶', response, access_hint='请核对 Token 和读取权限',
                                         missing_hint='请核对组织名、桶名和可见性')
+            record_request(f'{purpose}：请求成功', response=response, **request)
             try:
                 return response.json(), response.links.get('next', {}).get('url')
             except ValueError:
                 raise TransferError('Hugging Face 源桶返回了无法读取的清单。') from None
     except requests.RequestException as error:
-        record_failure('Hugging Face 读取源桶失败', error, url=url, method='GET')
+        record_failure(f'{purpose}：请求失败', error, **request)
         raise source_network_error('Hugging Face 源桶', error) from None
 
 

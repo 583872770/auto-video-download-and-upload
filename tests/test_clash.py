@@ -246,6 +246,22 @@ class ClashTests(unittest.TestCase):
             self.manager.snapshot(expected='节点 / A')
         with opener.open('http://192.0.2.1/download.mp4', timeout=5) as response:
             self.assertEqual(response.read(), video_bytes)
+        self.assertEqual(self.manager.nemo_snapshot()['proxy'], self.manager.proxy_url)
+        self.manager.configure_rotation({'enabled': True, 'nodes': ['节点 / A', '节点 B'],
+                                         'every': 2, 'count_failures': True})
+        video_manager = self.manager.for_worker(0)
+        video_snapshot = video_manager.snapshot()
+        before_nemo = self.manager.nemo_snapshot()
+        self.assertNotEqual(before_nemo['proxy'], self.manager.proxy_url)
+        self.assertNotEqual(before_nemo['proxy'], video_snapshot['proxy'])
+        previous_node, next_node = self.manager.rotate_nemo_after_limit()
+        self.assertEqual(previous_node, before_nemo['node'])
+        self.assertNotEqual(previous_node, next_node)
+        self.assertEqual(self.manager.nemo_snapshot()['node'], next_node)
+        self.assertEqual(self.manager.snapshot()['node'], '节点 B')
+        self.assertEqual(video_manager.snapshot()['node'], video_snapshot['node'])
+        self.manager.configure_rotation({'enabled': False, 'nodes': ['节点 / A', '节点 B'],
+                                         'every': 2, 'count_failures': True})
         store = self.app.extensions['task_store']
         before = (self.manager.directory / 'nodes.yaml').read_bytes()
         fixture['content'] = yaml.safe_dump({'proxies': [

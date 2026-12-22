@@ -75,7 +75,7 @@ def register_clash(app, manager, store, media_lock, settings_lock, settings, con
         if not isinstance(kind, str) or kind not in probes:
             raise ValueError('请选择支持检测的任务来源。')
         config, _ = settings()
-        return jsonify(probe_instance(config, manager, probes[kind][1]))
+        return jsonify(probe_instance(config, manager, probes[kind][1], nemo=kind == 'nemo'))
 
     @app.post('/api/clash/subscription')
     def subscription():

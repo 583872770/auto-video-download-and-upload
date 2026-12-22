@@ -198,6 +198,33 @@ class DiagnosticWebTests(unittest.TestCase):
         self.assertNotIn('PRIVATE_SIG', response.json['text'])
         self.assertLess(len(response.json['text']), 65536)
 
+    def test_workbench_runtime_log_rolls_using_configured_instance_limit(self):
+        endpoint = '/api/disk/logs?view=workbench'
+        self.assertEqual(self.client.get(endpoint).json['limit'], 500)
+        saved = self.client.put('/api/config', headers=self.headers, json={'workbench_log_lines': 2})
+        self.assertEqual(saved.status_code, 200, saved.json)
+        with patch('webapp.workbench_log.time.time', return_value=1):
+            self.store.workbench_log.write('【扫描目录】最早的日志')
+            self.store.workbench_log.count_result('扫描目录', 'success', '200')
+        with process_diagnostics(self.store.directory, 0):
+            event('fixture', console=False, message='https://cdn/a?sig=PRIVATE_SIG')
+        requests_only = self.client.get(endpoint).json
+        self.assertEqual(requests_only['count'], 1)
+        self.assertNotIn('fixture', requests_only['text'])
+        self.store.workbench_log.write('【下载文件】发起请求')
+        self.store.workbench_log.write('【下载文件】请求成功')
+        result = self.client.get(endpoint).json
+        self.assertEqual((result['limit'], result['count']), (2, 2))
+        self.assertNotIn('fixture', result['text'])
+        self.assertIn('【下载文件】发起请求', result['text'])
+        self.assertIn('【下载文件】请求成功', result['text'])
+        self.assertNotIn('最早的日志', result['text'])
+        self.assertNotIn('PRIVATE_SIG', result['text'])
+        unchanged = self.client.get(endpoint + '&revision=' + result['revision']).json
+        self.assertNotIn('text', unchanged)
+        self.assertEqual(unchanged['request_stats'], [
+            {'purpose': '扫描目录', 'success': 1, 'failed': 0, 'limited': 0, 'redirected': 0}])
+
     def test_failed_attempt_records_phase_retry_and_safe_database_error(self):
         from web_worker import drain
         task = self.store.create('download', {'config': {'path': 'videos'},

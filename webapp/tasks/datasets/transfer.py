@@ -9,13 +9,14 @@ from contextvars import copy_context
 
 from sqlalchemy import and_, or_, select
 
-from webapp.tasks.datasets import metrics
+from webapp.tasks.datasets import metrics, nemo_scan
 from webapp.tasks.datasets.errors import TransferError
 from webapp.tasks.storage.workspace import MIB
 from webapp.account_secrets import AccountSecrets
 from webapp.config.schema import DEFAULTS
 from webapp.database import dataset_delivery_receipts, dataset_file_runs, settings as settings_table
 from webapp.database import download_instance_tasks as assignments, dataset_jobs as jobs, dataset_objects as objects
+from webapp.diagnostics import event, safe_text
 from webapp.disk_budget import DiskPressure, file_lock, is_disk_full
 from webapp.fleet import database_time
 from webapp.network_proxy import use_proxy
@@ -75,7 +76,7 @@ def current_instance(db, store):
     return store.fleet.id
 
 
-def claim(store, job_id, *, local_manifest=False, scan=None):
+def claim(store, job_id, *, local_manifest=False, scan=None, nemo_download_enabled=True):
     with transaction(store) as db:
         # 所有对象结算与认领都先锁任务行。分页、下载和上传均在事务外执行。
         job = db.execute(select(jobs).where(jobs.c.id == job_id).with_for_update()).mappings().first()
@@ -84,10 +85,11 @@ def claim(store, job_id, *, local_manifest=False, scan=None):
             assignments.c.job_id == job_id, assignments.c.instance_id == instance)).scalar()
         if not job or job['paused']:
             return None
+        allow_transfer = job['source_type'] != 'nemo' or nemo_download_enabled
         stamp = clock(db, store)
         owner = uuid.uuid4().hex
         if job['state'] == 'finalizing':
-            if scan is not None:
+            if scan is not None or not allow_transfer:
                 return None
             local = job['storage_mode'] == 'local'
             slot = instance if local else '*'
@@ -101,11 +103,13 @@ def claim(store, job_id, *, local_manifest=False, scan=None):
         if assigned != 'running' or local_manifest:
             return None
         if scan is not False and job['state'] == 'scanning' and job['scan_until'] <= stamp:
+            if job['source_type'] == 'nemo':
+                job = nemo_scan.claim_directory(db, job, stamp)
             db.execute(jobs.update().where(jobs.c.id == job_id)
                        .values(scan_owner=owner, scan_instance_id=instance, scan_until=stamp + LEASE))
             return dict(job), None, owner
         streaming_scan = job['state'] == 'scanning' and dataset_source(job['source_type']).concurrent_scan
-        if scan is True or (job['state'] != 'transferring' and not streaming_scan):
+        if not allow_transfer or scan is True or (job['state'] != 'transferring' and not streaming_scan):
             return None
         available = objects.c.job_id == job_id
         history = select(dataset_file_runs.c.logs).where(dataset_file_runs.c.object_seq == objects.c.seq).scalar_subquery()
@@ -190,12 +194,15 @@ def save_page(store, job, owner, entries, cursor):
         # 对象和分页游标在同一个事务提交。重启后从上次成功提交的页继续。
         fresh = {}
         size_change = 0
+        matched = 0
         for start in range(0, len(entries), 1000):
             page = entries[start:start + 1000]
             keys = [entry['path_hash'] for entry in page]
             existing = {item['path_hash']: item for item in db.execute(select(
-                objects.c.path_hash, objects.c.path, objects.c.size, objects.c.content_hash, objects.c.source_meta
+                objects.c.seq, objects.c.path_hash, objects.c.path, objects.c.size, objects.c.content_hash, objects.c.source_meta
             ).where(objects.c.job_id == job['id'], objects.c.path_hash.in_(keys))).mappings()}
+            if 'scan_round' in job:
+                matched += nemo_scan.record_matches(db, job['scan_round'], (row['seq'] for row in existing.values()))
             for entry in page:
                 key = entry['path_hash']
                 previous = fresh.get(key) or existing.get(key)
@@ -212,9 +219,11 @@ def save_page(store, job, owner, entries, cursor):
         if fresh:
             db.execute(objects.insert(), list(fresh.values()))
         total = saved['total'] + len(fresh)
+        stamp = clock(db, store)
+        if 'scan_round' in job:
+            cursor = nemo_scan.commit_directory(db, job, cursor, len(entries), len(fresh), matched, stamp)
         scan_complete, cursor = source.scan_result(cursor)
         state = 'scanning'
-        stamp = clock(db, store)
         started = saved['transfer_started_at']
         finished = None
         if scan_complete:
@@ -265,6 +274,8 @@ def settle(store, job, item, owner, error=None, *, space=False, destination_bloc
         saved = checked_job(db, store, job, item, owner)
         target = jobs.update().where(jobs.c.id == job['id'])
         if item is None:
+            if stopped or error:
+                nemo_scan.interrupt(db, job, error, stopped, clock(db, store))
             if stopped:
                 db.execute(target.values(scan_owner=None, scan_instance_id=None, scan_until=0))
                 return
@@ -284,8 +295,9 @@ def settle(store, job, item, owner, error=None, *, space=False, destination_bloc
                 return
             retry = error.retry
             # 复用无租约时的扫描时间作为退避截止，下一次继续处理同一个游标。
+            delay = error.retry_after if isinstance(error, NemoRateLimited) else max(45, error.retry_after)
             db.execute(target.values(state='scanning' if retry else 'scan_failed', scan_owner=None, scan_instance_id=None,
-                                     scan_until=clock(db, store) + max(45, error.retry_after) if retry else 0,
+                                     scan_until=clock(db, store) + delay if retry else 0,
                                      error=str(error)))
             return
         stamp = clock(db, store)
@@ -318,8 +330,10 @@ def settle(store, job, item, owner, error=None, *, space=False, destination_bloc
             message += '已用完自动重试次数，可从文件清单手动重试。'
         retry_at = 0
         if state == 'queued' and not stopped:
-            delay = min(300, 5 * 2 ** min(item['attempts'], 6))
-            retry_at = stamp + max(delay, error.retry_after)
+            # 429 使用源站冷却时长，避免通用退避覆盖限流开关与等待区间。
+            delay = error.retry_after if rate_limited else max(
+                min(300, 5 * 2 ** min(item['attempts'], 6)), error.retry_after)
+            retry_at = stamp + delay
         values = dict(
             state=state, owner=None, lease_until=0,
             instance_id=None if stopped else instance,
@@ -388,12 +402,15 @@ def run_one(store, settings, claimed, received=None, cancellation=None, activity
     source_url = None
     placeholder = None
     mode = job['storage_mode']
+    count_result = store.workbench_log.count_result if job['source_type'] == 'nemo' else None
 
     def report(state):
         if activity is not None:
             activity.stage(state)
 
-    with heartbeat(store, job, item, owner) as check_lease, collect(activity) as trace, ExitStack() as stack:
+    with (heartbeat(store, job, item, owner) as check_lease,
+          collect(activity, publish=store.workbench_log.write,
+                  count_result=count_result) as trace, ExitStack() as stack):
         def guard():
             check_lease()
             if cancellation is not None and cancellation.is_set():
@@ -410,7 +427,8 @@ def run_one(store, settings, claimed, received=None, cancellation=None, activity
             guard()
             config, _ = settings()
             if clash is not None or 'proxy_mode' in config:
-                stack.enter_context(use_proxy(config, clash))
+                uses_nemo_source = job['source_type'] == 'nemo' and job['state'] != 'finalizing'
+                stack.enter_context(use_proxy(config, clash, nemo=uses_nemo_source))
             source = dataset_source(job['source_type'])
             secret = AccountSecrets().decrypt(job)
             if trace is not None:
@@ -441,7 +459,6 @@ def run_one(store, settings, claimed, received=None, cancellation=None, activity
             if source.obsolete_entry(item['source_meta']):
                 destination_blocked = True
                 raise TransferError(source.legacy_error, retry=False)
-            source.prepare_file(item, guard)
             if mode == 'test':
                 report('testing')
                 source_url, placeholder = verify_test(store, settings, job, item, storage, token, guard, on_received)
@@ -467,7 +484,7 @@ def run_one(store, settings, claimed, received=None, cancellation=None, activity
             from webapp.tasks.storage.ks3 import KS3UploadError
             status = getattr(failure, 'status_code', getattr(failure, 'status', None))
             if not isinstance(failure, KS3UploadError):
-                record_failure('文件处理异常', failure)
+                record_failure('文件处理异常', failure, file_only=True)
             if is_disk_full(failure):
                 error = TransferError('等待当前实例的磁盘空间。')
                 space = True
@@ -505,6 +522,28 @@ def file_capacity_limits(resources, config, source_type):
     key = dataset_source(source_type).concurrency_key
     requested = config.get(key, DEFAULTS[key]) or automatic
     return min(maximum, requested), requested
+
+
+def nemo_proxy_ready(pacing, config, clash, pending, report_event):
+    if not pacing.rotation_pending.is_set():
+        return True
+    if clash is None or config.get('proxy_mode') != 'clash':
+        pacing.rotation_pending.clear()
+        return True
+    if pending:
+        return False
+    # 同一出口的并发 429 合并为一次切换。在途租约都已退出，切换不会中断正在读的文件。
+    pacing.rotation_pending.clear()
+    try:
+        switched = clash.rotate_nemo_after_limit()
+        if switched:
+            previous, current = (' '.join(safe_text(node).splitlines())[:200] for node in switched)
+            report_event('nemo_proxy_rotation',
+                         message=f'【代理轮换】组学节点从「{previous}」切换到「{current}」，按源站冷却时间重试。')
+    except (ClashError, OSError) as error:
+        reason = str(error) if isinstance(error, ClashError) else '暂时无法读取或保存代理配置。'
+        report_event('nemo_proxy_rotation_failed', message=f'【代理轮换】组学节点切换失败，按源站冷却时间重试。{reason}')
+    return True
 
 
 def start_worker(store, settings, clash=None):
@@ -575,46 +614,59 @@ def start_worker(store, settings, clash=None):
                             next_cleanup = now + 3
                         selected = selection(store, identity)
                         config = None
-                        if (selected and selected.source_type == 'nemo'
-                                and (pending or selected.selection_state == 'running')):
+                        nemo_download_enabled = DEFAULTS['nemo_download_enabled']
+                        if selected and selected.source_type == 'nemo':
                             config, _ = settings()
-                            interval = config.get('nemo_request_interval_seconds', DEFAULTS['nemo_request_interval_seconds'])
-                            pacing.configure(interval)
+                            nemo_download_enabled = config.get('nemo_download_enabled', nemo_download_enabled)
+                            pacing.configure(
+                                config.get('nemo_request_interval_min_ms', DEFAULTS['nemo_request_interval_min_ms']),
+                                config.get('nemo_request_interval_max_ms', DEFAULTS['nemo_request_interval_max_ms']),
+                                config.get('nemo_request_interval_enabled', DEFAULTS['nemo_request_interval_enabled']),
+                                retry_after_enabled=config.get('nemo_retry_after_enabled', DEFAULTS['nemo_retry_after_enabled']))
                         if selected and selected.selection_state == 'stopping':
                             cancellation.set()
                         elif not pending:
                             cancellation.clear()
                         if not pending and not cancellation.is_set():
                             job_id = local_manifest_job(store, identity)
-                            work = claim(store, job_id, local_manifest=True) if job_id else None
+                            work = claim(store, job_id, local_manifest=True,
+                                         nemo_download_enabled=nemo_download_enabled) if job_id else None
                             if work:
                                 with pending_lock:
                                     submit(work)
                         if (selected and (selected.selection_state == 'running' or
                                 selected.selection_state == 'paused' and selected.state == 'finalizing') and not selected.paused
                                 and selected.state in DATASET_ACTIVE_STATES and not cancellation.is_set()):
+                            allow_transfer = selected.source_type != 'nemo' or nemo_download_enabled
                             if config is None:
                                 config, _ = settings()
-                            capacity, _ = file_capacity_limits(resource_limits(), config, selected.source_type)
-                            streaming_scan = selected.state == 'scanning' and dataset_source(selected.source_type).concurrent_scan
-                            if streaming_scan and scan_future not in pending:
-                                with pending_lock:
-                                    work = claim(store, selected.id, scan=True)
-                                    if work:
-                                        scan_future = submit(work)
-                            used = len(pending) - int(scan_future in pending)
-                            # 目录站退避期间先留在队列，避免重复领取、申请空间和结算。
                             uses_nemo_source = selected.source_type == 'nemo' and selected.state != 'finalizing'
-                            for _ in range(capacity - used):
-                                if uses_nemo_source and pacing.directory_waiting():
-                                    break
-                                with pending_lock:
-                                    work = claim(store, selected.id, scan=False if streaming_scan else None)
-                                    if work is None:
+                            if ((allow_transfer or selected.state == 'scanning') and
+                                    (not uses_nemo_source or nemo_proxy_ready(pacing, config, clash, pending, event))):
+                                streaming_scan = selected.state == 'scanning' and dataset_source(selected.source_type).concurrent_scan
+                                if streaming_scan and scan_future not in pending:
+                                    with pending_lock:
+                                        work = claim(store, selected.id, scan=True)
+                                        if work:
+                                            scan_future = submit(work)
+                                # 仅扫描时保留游标和已发现的文件，停止领取正文；已有文件租约照常结算。
+                                capacity = 0
+                                if allow_transfer:
+                                    capacity, _ = file_capacity_limits(resource_limits(), config, selected.source_type)
+                                used = len(pending) - int(scan_future in pending)
+                                for _ in range(capacity - used):
+                                    # 目录站退避期间先留在队列，避免重复领取、申请空间和结算。
+                                    if uses_nemo_source and (pacing.directory_waiting() or not nemo_proxy_ready(
+                                            pacing, config, clash, pending, event)):
                                         break
-                                    submit(work)
-                                if work[1] is None:
-                                    break
+                                    with pending_lock:
+                                        work = claim(store, selected.id, scan=False if streaming_scan else None,
+                                                     nemo_download_enabled=nemo_download_enabled)
+                                        if work is None:
+                                            break
+                                        submit(work)
+                                    if work[1] is None:
+                                        break
                         if pending:
                             wait(tuple(pending), timeout=1.5, return_when=FIRST_COMPLETED)
                         else:

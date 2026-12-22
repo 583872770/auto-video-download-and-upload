@@ -13,11 +13,12 @@ current_proxy = ContextVar('instance_proxy', default=None)
 PROXY_VARIABLES = {'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy'}
 
 
-def resolve_proxy(config, clash=None):
+def resolve_proxy(config, clash=None, *, nemo=False):
     mode = config.get('proxy_mode', 'manual')
     if mode == 'clash':
         if clash is not None:
-            return clash.snapshot()['proxy']
+            snapshot = clash.nemo_snapshot() if nemo else clash.snapshot()
+            return snapshot['proxy']
         proxy = config.get('_resolved_clash_proxy')
         if not proxy:
             raise ClashError('当前实例代理暂不可用，请检查「网络与代理」。')
@@ -26,9 +27,9 @@ def resolve_proxy(config, clash=None):
 
 
 @contextmanager
-def use_proxy(config, clash=None):
+def use_proxy(config, clash=None, *, nemo=False):
     # 每次工作固定连接方式并随分片上下文传递，避免并发请求改写进程环境。
-    token = current_proxy.set(resolve_proxy(config, clash))
+    token = current_proxy.set(resolve_proxy(config, clash, nemo=nemo))
     try:
         yield
     finally:
@@ -53,9 +54,9 @@ def source_session():
     return configure_requests(requests.Session(), proxy_mapping())
 
 
-def probe_instance(config, clash, url):
+def probe_instance(config, clash, url, *, nemo=False):
     mode = config.get('proxy_mode', 'manual')
-    snapshot = clash.snapshot() if mode == 'clash' else None
+    snapshot = (clash.nemo_snapshot() if nemo else clash.snapshot()) if mode == 'clash' else None
     proxy = snapshot['proxy'] if snapshot else resolve_proxy(config)
     result = dict(ok=False, mode=mode, node=snapshot['node'] if snapshot else None)
     started = time.monotonic()

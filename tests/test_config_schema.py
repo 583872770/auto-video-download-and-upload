@@ -84,6 +84,26 @@ class ConfigurationContractTests(unittest.TestCase):
                 self.assertEqual(overrides, {'proxy_mode': 'direct'})
                 validate_settings({**default_settings(), **overrides})
 
+    def test_nemo_request_interval_validates_millisecond_range(self):
+        minimum = 'nemo_request_interval_min_ms'
+        maximum = 'nemo_request_interval_max_ms'
+        for lower, upper in ((0, 0), (1, 1), (500, 1000), (1000, 600_000)):
+            with self.subTest(lower=lower, upper=upper):
+                config = {minimum: lower, maximum: upper}
+                self.assertEqual(validate_settings(config), config)
+        with self.assertRaisesRegex(ValueError, '上限不能低于下限'):
+            validate_settings({minimum: 1000, maximum: 500})
+        for value in (-1, 0.001, True, 600_001):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, maximum):
+                validate_settings({maximum: value})
+
+    def test_nemo_settings_require_switch_values(self):
+        for key in ('nemo_download_enabled', 'nemo_request_interval_enabled', 'nemo_retry_after_enabled'):
+            self.assertIs(validate_settings({key: False})[key], False)
+            for value in (0, 1, 'false', None):
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
+                    validate_settings({key: value})
+
     def test_integer_validation_preserves_boundaries_coercion_and_rejection(self):
         for key, (low, high) in CONTRACT['integer_fields'].items():
             for value in (low, high, str(low), str(high)):
@@ -98,6 +118,10 @@ class ConfigurationContractTests(unittest.TestCase):
                         config['disk_import_budget_mb'] = high
                     if key == 'disk_import_budget_mb':
                         config['disk_upload_limit_mb'] = low
+                    if key == 'nemo_request_interval_min_ms':
+                        config['nemo_request_interval_max_ms'] = int(value)
+                    if key == 'nemo_request_interval_max_ms':
+                        config['nemo_request_interval_min_ms'] = int(value)
                     self.assertEqual(validate_settings(config)[key], int(value))
                     self.assertIs(type(config[key]), int)
             for value in (low - 1, high + 1, True, 1.5, None, 'invalid'):

@@ -53,6 +53,15 @@ def instance_logs():
     """Get instance runtime logs."""
     from webapp.diagnostics import read_runtime_logs
 
+    if request.args.get('view') == 'workbench':
+        from webapp.workbench_log import LOG_LINES
+        store, config = local_context()
+        minimum, maximum = LOG_LINES.limits
+        limit = min(maximum, max(minimum, config['workbench_log_lines']))
+        response = jsonify(store.workbench_log.snapshot(limit, request.args.get('revision')))
+        response.headers['Cache-Control'] = 'no-store'
+        return response
+
     store = current_app.extensions['task_store']
     import psutil
     since = psutil.Process().create_time() if request.args.get('scope') == 'current' else None

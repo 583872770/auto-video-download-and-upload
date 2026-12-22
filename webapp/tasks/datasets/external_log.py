@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from collections.abc import Callable
 import json
 import re
 from urllib.parse import parse_qsl, quote, quote_plus, unquote, urlsplit, urlunsplit
@@ -31,7 +32,9 @@ def secret_values(data):
 
 @dataclass
 class ExternalLog:
-    activity: object
+    activity: object | None
+    publish: Callable[[str], None] | None = None
+    count_result: Callable[[str, str, str], None] | None = None
     secrets: tuple[str, ...] = ()
 
     def text(self, value, limit=360):
@@ -76,8 +79,9 @@ class ExternalLog:
 
 
 @contextmanager
-def collect(activity):
-    trace = ExternalLog(activity) if activity is not None else None
+def collect(activity, *, publish=None, count_result=None):
+    trace = ExternalLog(activity, publish, count_result) if any(
+        sink is not None for sink in (activity, publish, count_result)) else None
     token = current.set(trace)
     try:
         yield trace
@@ -143,9 +147,10 @@ def request_details(trace, request, response, url, method, headers):
     return fields
 
 
-def record_request(operation, *, response=None, request=None, url=None, method=None, headers=None, diagnostics=None):
+def record_request(operation, *, response=None, request=None, url=None, method=None, headers=None, diagnostics=None,
+                   result=None):
     write_event(operation, response=response, request=request, url=url, method=method, headers=headers,
-                diagnostics=diagnostics, level='info')
+                diagnostics=diagnostics, level='info', result=result)
 
 
 def observe_session(session, operation):
@@ -162,15 +167,16 @@ def observe_session(session, operation):
 
 
 def record_failure(operation, error=None, *, response=None, url=None, method=None, headers=None, received=None,
-                   include_message=False, diagnostics=None):
+                   include_message=False, diagnostics=None, count_result=False, file_only=False):
     write_event(operation, error, response=response, url=url, method=method, headers=headers, received=received,
-                include_message=include_message, diagnostics=diagnostics, level='error')
+                include_message=include_message, diagnostics=diagnostics, level='error',
+                result='failed' if count_result else None, file_only=file_only)
 
 
 def write_event(operation, error=None, *, response=None, request=None, url=None, method=None, headers=None,
-                received=None, include_message=False, diagnostics=None, level):
+                received=None, include_message=False, diagnostics=None, level, result, file_only=False):
     trace = current.get()
-    if trace is None:
+    if trace is None or (file_only and trace.activity is None):
         return
     if response is None and error is not None:
         response = getattr(error, 'response', None)
@@ -196,5 +202,17 @@ def write_event(operation, error=None, *, response=None, request=None, url=None,
     fields.update({label: trace.text(raw) for label, raw in (diagnostics or {}).items()})
     lines = [f'{label}：{value}' for label, value in fields.items() if value]
     status = trace.text(details['HTTP 状态'])
+    purpose, separator, phase = operation.partition('：')
+    if result and trace.count_result is not None and not file_only:
+        trace.count_result(purpose, result, status)
     title = f'{operation}（HTTP {status}）' if status else operation
-    trace.activity.event(title, level=level, details='\n'.join(lines)[:DETAIL_LIMIT])
+    if trace.activity is not None:
+        trace.activity.event(title, level=level, details='\n'.join(lines)[:DETAIL_LIMIT])
+    if trace.publish is not None and not file_only:
+        label = f'【{purpose}】'
+        if separator:
+            label += phase
+        if status:
+            label += f'（HTTP {status}）'
+        details = ' | '.join(lines)[:DETAIL_LIMIT]
+        trace.publish(f'{label} {details}'.rstrip())

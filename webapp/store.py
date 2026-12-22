@@ -6,6 +6,7 @@ import uuid
 
 from webapp.database import Database
 from webapp.store_utils import now, source_identity
+from webapp.workbench_log import WorkbenchLog
 
 from webapp.repositories.task_codec import TaskCodec
 from webapp.repositories.task_writes import TaskWrites
@@ -22,6 +23,7 @@ class TaskStore(TaskCodec, TaskWrites, TaskQueries, QueueControl, TaskLeases, Ta
         self.database = self.directory / 'tasks.sqlite3'
         self.owner = f'{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:12]}'
         self.fleet = None
+        self.workbench_log = WorkbenchLog()
         from webapp.progress_cache import ProgressCache
         self.progress_cache = ProgressCache(self.db.url)
         self._progress_checkpoints = {}

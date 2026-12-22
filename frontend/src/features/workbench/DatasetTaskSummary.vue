@@ -19,6 +19,7 @@ const instances = useInstances();
 const finished = computed(() => props.job.completed + props.job.failed);
 const showProgress = computed(
   () =>
+    !props.job.scan_only &&
     props.job.total > 0 &&
     (['transferring', 'finalizing', 'complete', 'failed'].includes(props.job.state) ||
       (concurrentScan.value && props.job.state === 'scanning')),
@@ -69,6 +70,9 @@ const progress = computed(() => (100 * finished.value) / Math.max(1, props.job.t
       <strong>{{ finished.toLocaleString() }} / {{ job.total.toLocaleString() }}</strong>
       <progress id="dataset-file-progress" :value="progress" max="100" />
     </div>
+    <p v-else-if="job.scan_only && job.selected_here" class="muted">
+      已发现的文件保留在清单内。开启实例设置中的「下载文件」后，将继续领取。
+    </p>
     <p v-else-if="job.state === 'scanning' && !job.paused && !job.error" class="muted">
       {{ concurrentScan ? '正在扫描目录，发现文件后开始处理。' : '正在读取文件清单，清单生成后开始传输。' }}
     </p>

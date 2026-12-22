@@ -3,7 +3,7 @@ from werkzeug.exceptions import Conflict
 
 from webapp.database import download_instance_tasks as assignments, dataset_jobs as jobs, dataset_objects as objects
 from webapp.database import instances, settings
-from webapp.tasks.datasets.cleanup import enqueue, finish, session_rows
+from webapp.tasks.datasets.cleanup import deletion_cursor, enqueue, finish, session_rows
 from webapp.tasks.datasets.metrics import session_prefix, start_session
 from webapp.tasks.datasets.sources import dataset_source
 from webapp.fleet import DOWNLOAD_ROLES, ONLINE_SECONDS, database_time
@@ -49,7 +49,7 @@ def delete_job(db, store, job, confirmation):
     if leases:
         db.execute(objects.update().where(running).values(state='queued', owner=None, lease_until=0, instance_id=None))
     db.execute(jobs.update().where(jobs.c.id == identity).values(state='deleted', paused=1, busy=0,
-        scan_owner=None, scan_instance_id=None, scan_until=0))
+        scan_owner=None, scan_instance_id=None, scan_until=0, cursor=deletion_cursor(db, job)))
     if store.fleet:
         stopped = select(assignments.c.instance_id).where(selected, assignments.c.dataset_state == 'stopping')
         db.execute(instances.update().where(instances.c.id.in_(stopped)).values(stop_requested=0))

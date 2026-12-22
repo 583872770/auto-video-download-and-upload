@@ -66,11 +66,12 @@ def publish_local(store, settings, job, item, storage, token, guard, received, r
     source = dataset_source(job['source_type'])
     verify_digest = source.verify_local_digest
     md5 = item['content_hash'] if verify_digest else ''
-    estimated = verify_digest and json.loads(item['source_meta']).get('size_estimated')
+    meta = json.loads(item['source_meta']) if verify_digest else {}
+    needs_source = meta.get('size_estimated') or meta.get('portal_candidate')
     publication_lock = (lambda: shared_delivery_lock(root)) if job['source_type'] == 'nemo' else nullcontext
     with publication_lock():
         already_saved = target.exists()
-    if already_saved and not estimated:
+    if already_saved and not needs_source:
         # 领取记录已能保护复用中的文件，核验大文件不占用目录锁。
         validate_local(target, item, guard, md5, verify_digest=verify_digest)
         return

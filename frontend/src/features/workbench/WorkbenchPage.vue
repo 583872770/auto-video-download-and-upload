@@ -17,6 +17,7 @@ import ProcessPanel from './ProcessPanel.vue';
 import WorkbenchSpeeds from './WorkbenchSpeeds.vue';
 import DatasetFilesPanel from './DatasetFilesPanel.vue';
 import DatasetTaskSummary from './DatasetTaskSummary.vue';
+import RuntimeLogPanel from './RuntimeLogPanel.vue';
 import DownloadTaskPicker from './DownloadTaskPicker.vue';
 import { saveTaskSelection } from './taskSelection';
 import type { Capacity } from './contracts';
@@ -331,6 +332,7 @@ watch(selectedMatches, (isVideo) => {
       :live-received-at="headerStatus.liveReceivedAt"
       :live-error="headerStatus.liveError"
     />
+    <RuntimeLogPanel v-if="ready" :key="instances.epoch" />
     <DatasetFilesPanel
       v-if="dataset"
       :key="'dataset-files:' + instances.epoch + ':' + dataset.id"

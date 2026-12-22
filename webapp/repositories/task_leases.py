@@ -233,7 +233,7 @@ class TaskLeases:
                     progress.update(stage='disk_wait', speed=None, eta=None, wait_reason=reason,
                         retry_at=time.time()+delay, disk_pressure=resource_detail)
                     db.execute(tasks.update().where(tasks.c.id == task_id).values(progress=json.dumps(progress)))
-                self.statistics.transition(db, row, 'paused', reason)
+                self.statistics.transition(db, row, 'paused')
                 self.statistics.settle(db, instance_id=row.get('instance_id'))
                 if row['action'] == 'download' and '下载进程数量已调整' not in str(reason):
                     from webapp.notifications import settle_task
@@ -443,7 +443,7 @@ class TaskLeases:
                 lease_until=None, worker_id=None, **extra))
             outcome = ('retrying' if retry else 'failed' if error else 'test_succeeded' if (result or {}).get('test_mode')
                        else 'skipped' if (result or {}).get('skipped') else 'succeeded')
-            self.statistics.transition(db, row, outcome, error)
+            self.statistics.transition(db, row, outcome)
             if not retry and row['action'] == 'download':
                 self.lists.outcome(db, row, outcome)
                 if self.fleet:
@@ -497,7 +497,7 @@ class TaskLeases:
                 db.execute(tasks.update().where(tasks.c.id == row['id']).values(status=status, lease_until=None, worker_id=None,
                     available_at=(self.fleet.clock(db) if self.fleet else time.time()) + 2 if retry else 0, finished_at=None if retry else self._timestamp(),
                     error='执行进程已退出，等待恢复。' if retry else '执行进程已退出。'))
-                self.statistics.transition(db, row, 'retrying' if retry else 'failed', '执行进程已退出。')
+                self.statistics.transition(db, row, 'retrying' if retry else 'failed')
                 from webapp.notifications import settle_task
                 settle_task(self, db, {**row, 'status': status}, error='执行进程已退出，等待恢复。' if retry else '执行进程已退出。',
                     progress=json.loads(row['progress']) if row['progress'] else {},

@@ -51,6 +51,9 @@ export function validate(config: ConsoleConfig): ValidationIssue[] {
       issues.push({ key, message: `请输入 ${range[0]}～${range[1]} 之间的整数。` });
     }
   }
+  if (config.nemo_request_interval_max_ms < config.nemo_request_interval_min_ms) {
+    issues.push({ key: 'nemo_request_interval_max_ms', message: '上限不能低于下限。' });
+  }
   if (config.disk_resume_free_gb < config.disk_min_free_gb) {
     issues.push({ key: 'disk_resume_free_gb', message: '恢复水位不能低于暂停水位。' });
   }

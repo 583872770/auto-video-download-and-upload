@@ -206,7 +206,6 @@ download_lists = Table('download_lists', metadata,
     Column('id', String(32), primary_key=True), Column('customer', String(200), nullable=False),
     Column('name', String(200), nullable=False), Column('price', String(32), nullable=False),
     Column('unit', String(8), nullable=False), Column('released', Integer, nullable=False, server_default='0'),
-    Column('tracking_since', String(40), nullable=False),
     *(Column(name, BigInteger, nullable=False, server_default='0') for name in
       ('file_count', 'file_bytes', 'test_file_count', 'test_file_bytes', 'test_succeeded', 'skipped')))
 Index('ix_download_lists_released', download_lists.c.released, download_lists.c.id)
@@ -298,6 +297,30 @@ Index('ix_dataset_objects_page', dataset_objects.c.job_id, dataset_objects.c.sta
 Index('ix_dataset_objects_lease', dataset_objects.c.job_id, dataset_objects.c.state, dataset_objects.c.lease_until)
 Index('ix_dataset_objects_instance', dataset_objects.c.instance_id, dataset_objects.c.state, dataset_objects.c.lease_until)
 
+nemo_scan_rounds = Table('nemo_scan_rounds', metadata,
+    Column('id', BigInteger().with_variant(Integer, 'sqlite'), primary_key=True, autoincrement=True),
+    Column('job_id', String(32), nullable=False), Column('kind', String(16), nullable=False),
+    Column('started_at', Float, nullable=False), Column('finished_at', Float),
+    Column('baseline', BigInteger, nullable=False), Column('last_seq', BigInteger, nullable=False),
+    Column('review_requested', Integer, nullable=False, server_default='0'),
+    *(Column(key, BigInteger, nullable=False, server_default='0') for key in
+      ('directories', 'succeeded', 'added', 'matched')), schema=dataset_schema)
+Index('ix_nemo_round_job', nemo_scan_rounds.c.job_id, nemo_scan_rounds.c.id)
+
+nemo_scan_directories = Table('nemo_scan_directories', metadata,
+    Column('seq', BigInteger().with_variant(Integer, 'sqlite'), primary_key=True, autoincrement=True),
+    Column('round_id', BigInteger, nullable=False), Column('url_hash', String(64), nullable=False),
+    Column('url', Text, nullable=False), Column('state', String(16), nullable=False),
+    Column('attempts', Integer, nullable=False, server_default='0'), Column('error', Text),
+    Column('started_at', Float), Column('finished_at', Float),
+    Column('files', BigInteger), Column('children', BigInteger), schema=dataset_schema)
+Index('uq_nemo_directory_url', nemo_scan_directories.c.round_id, nemo_scan_directories.c.url_hash, unique=True)
+Index('ix_nemo_directory_queue', nemo_scan_directories.c.round_id, nemo_scan_directories.c.state, nemo_scan_directories.c.seq)
+
+nemo_scan_matches = Table('nemo_scan_matches', metadata,
+    Column('round_id', BigInteger, primary_key=True), Column('object_seq', BigInteger, primary_key=True),
+    schema=dataset_schema)
+
 dataset_file_runs = Table('dataset_file_runs', metadata,
     Column('object_seq', BigInteger, primary_key=True, autoincrement=False),
     Column('started_at', Float, nullable=False),
@@ -347,18 +370,15 @@ imports = Table('imports', metadata, Column('id', String(32), primary_key=True),
                 Column('samples', Text, nullable=False, default='[]', server_default=text("('[]')")),
                 Column('finished', Integer, nullable=False, server_default='0'))
 download_sessions = Table('download_sessions', metadata,
-    Column('id', String(32), primary_key=True), Column('seq', BigInteger, nullable=False, unique=True),
-    Column('started_at', String(40), nullable=False), Column('ended_at', String(40)), Column('stop_requested_at', String(40)),
-    Column('status', String(24), nullable=False), Column('label', Text, nullable=False),
+    Column('id', String(32), primary_key=True), Column('status', String(24), nullable=False),
+    Column('started_at', String(40), nullable=False), Column('ended_at', String(40)),
     *(Column(name, BigInteger, nullable=False, server_default='0') for name in
       ('attempted', 'running', 'succeeded', 'failed', 'skipped', 'test_succeeded', 'file_count', 'file_bytes')))
+# 会话内按任务去重计数，视频标识、批次和错误详情统一从任务记录读取。
 session_tasks = Table('download_session_tasks', metadata,
     Column('session_id', String(32), primary_key=True), Column('task_id', String(32), primary_key=True),
-    Column('seq', BigInteger, nullable=False), Column('video_id', String(256)), Column('batch_id', String(32)),
     Column('status', String(24), nullable=False), Column('started_at', String(40), nullable=False),
-    Column('finished_at', String(40)), Column('error', Text))
-Index('ix_session_tasks_recent', session_tasks.c.session_id, session_tasks.c.seq)
-Index('ix_session_tasks_status', session_tasks.c.session_id, session_tasks.c.status, session_tasks.c.seq)
+    Column('finished_at', String(40)))
 deliveries = Table('download_deliveries', metadata,
     Column('id', String(64), primary_key=True), Column('seq', BigInteger, nullable=False, unique=True),
     Column('session_id', String(32), nullable=False), Column('task_id', String(32), nullable=False),
@@ -641,7 +661,9 @@ class Database:
         existing = {schema: set(inspector.get_table_names(schema=schema)) for schema in tables}
         problems = []
         for schema, expected in tables.items():
-            for name in sorted(existing[schema] - expected):
+            # 主库中的 NeMO Manifest 由外部导入工具维护，应用不创建、升级或清理这张表。
+            external = {'nemo_file_urls'} if schema is None else set()
+            for name in sorted(existing[schema] - expected - external):
                 problems.append(f'{name}：不属于当前结构的表')
         for table in metadata.tables.values():
             if table.name not in existing[table.schema]:

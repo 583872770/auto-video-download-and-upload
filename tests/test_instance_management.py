@@ -29,8 +29,13 @@ class InstanceManagementTests(unittest.TestCase):
                 with self.subTest(source=source, target=target):
                     selected = {**headers, 'X-Instance-ID': target}
                     saved = {'postprocess_limit': 3, 'disk_log_budget_mb': 72,
-                             'dataset_file_concurrency': 11, 'nemo_file_concurrency': 7, 'links_file_concurrency': 5,
-                             'nemo_request_interval_seconds': 12,
+                             'workbench_log_lines': 101 if source == target else 303,
+                             'dataset_file_concurrency': 11, 'nemo_file_concurrency': 7,
+                             'links_file_concurrency': 5,
+                             'nemo_request_interval_min_ms': 125 if source == target else 0,
+                             'nemo_request_interval_max_ms': 825 if source == target else 0,
+                             'nemo_request_interval_enabled': source == target,
+                             'nemo_retry_after_enabled': source != target,
                              'download_auto_reduce': False,
                              'youtube_cookie_pool_start_interval': 7, 'download_task_limit': 4}
                     before = {name: app.extensions['fleet'].local_settings()['config'].copy()
@@ -45,9 +50,14 @@ class InstanceManagementTests(unittest.TestCase):
                     self.assertEqual(response.json['config_path'], str(self.root / target / 'config.yaml'))
                     self.assertEqual(response.json['media_directory'], '由任务中心的文件保存配置决定')
                     self.assertNotIn('path', response.json['config'])
+                    self.apps[target].extensions['task_store'].workbench_log.write(f'instance-log-{target}')
+                    logs = client.get('/api/disk/logs?view=workbench', headers=selected).json
+                    self.assertEqual(logs['limit'], saved['workbench_log_lines'])
+                    self.assertIn(f'instance-log-{target}', logs['text'])
                     for other, app in self.apps.items():
                         if other != target:
                             self.assertEqual(app.extensions['fleet'].local_settings()['config'], before[other])
+                            self.assertNotIn(f'instance-log-{other}', logs['text'])
 
     def test_cookie_library_timeline_export_and_delete_from_every_entry(self):
         clients = self.clients()

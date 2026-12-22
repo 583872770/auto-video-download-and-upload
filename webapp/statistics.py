@@ -191,8 +191,7 @@ class DownloadStatistics:
 
     def _create_session(self, db, scope):
         identity = uuid.uuid4().hex
-        db.execute(sessions.insert().values(id=identity, seq=self.db.sequence(db, 'download_session'),
-            started_at=stamp(), status='active', label=''))
+        db.execute(sessions.insert().values(id=identity, started_at=stamp(), status='active'))
         # 会话由实例独享。保存首次归属，跨会话或文件回收后仍可直接按账本汇总。
         db.execute(settings.insert().values(key=SESSION_OWNER_PREFIX + identity, value=scope))
         key = self._active_key(scope)
@@ -232,8 +231,7 @@ class DownloadStatistics:
             db.execute(settings.update().where(settings.c.key == self._active_key(scope)).values(value=''))
             return
         if row['status'] == 'active':
-            db.execute(sessions.update().where(sessions.c.id == identity).values(
-                status='stopping', stop_requested_at=stamp()))
+            db.execute(sessions.update().where(sessions.c.id == identity).values(status='stopping'))
             row = {**row, 'status': 'stopping'}
         if not row['running']:
             db.execute(sessions.update().where(sessions.c.id == identity).values(
@@ -252,10 +250,10 @@ class DownloadStatistics:
             session_tasks.c.task_id == row['id'])).mappings().first()
         if old:
             db.execute(session_tasks.update().where(session_tasks.c.session_id == identity,
-                session_tasks.c.task_id == row['id']).values(status='running', finished_at=None, error=None))
+                session_tasks.c.task_id == row['id']).values(status='running', finished_at=None))
         else:
-            db.execute(session_tasks.insert().values(session_id=identity, task_id=row['id'], seq=row['seq'],
-                video_id=row.get('video_id'), batch_id=row.get('batch_id'), status='running', started_at=stamp()))
+            db.execute(session_tasks.insert().values(session_id=identity, task_id=row['id'],
+                                                     status='running', started_at=stamp()))
         changes = {'running': sessions.c.running + (0 if old and old['status'] == 'running' else 1)}
         if not old:
             changes['attempted'] = sessions.c.attempted + 1
@@ -263,7 +261,7 @@ class DownloadStatistics:
             changes[old['status']] = sessions.c[old['status']] - 1
         db.execute(sessions.update().where(sessions.c.id == identity).values(**changes))
 
-    def transition(self, db, row, status, error=None):
+    def transition(self, db, row, status):
         if row['action'] != 'download':
             return
         identity = self.store.decode(row, private=True, db=db)['payload'].get('download_session_id')
@@ -275,7 +273,7 @@ class DownloadStatistics:
         if not old or old['status'] == status:
             return
         db.execute(session_tasks.update().where(session_tasks.c.session_id == identity,
-            session_tasks.c.task_id == row['id']).values(status=status, error=error,
+            session_tasks.c.task_id == row['id']).values(status=status,
                 finished_at=None if status == 'running' else stamp()))
         changes = {}
         if old['status'] in OUTCOMES:

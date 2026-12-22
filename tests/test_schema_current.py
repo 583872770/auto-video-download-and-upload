@@ -50,6 +50,17 @@ class CurrentSchemaTests(unittest.TestCase):
             self.assertIsNone(db.execute(select(settings.c.value).where(settings.c.key == 'downloads_paused')).scalar())
             self.assertEqual(db.execute(select(settings.c.value).where(settings.c.key == 'keep')).scalar_one(), 'test data')
 
+    def test_external_manifest_is_preserved_without_allowing_other_unknown_tables(self):
+        with self.database.engine.begin() as db:
+            db.exec_driver_sql('CREATE TABLE nemo_file_urls (file_id TEXT PRIMARY KEY)')
+            db.exec_driver_sql("INSERT INTO nemo_file_urls VALUES ('keep')")
+        self.database.initialize()
+        with self.database.engine.begin() as db:
+            self.assertEqual(db.exec_driver_sql('SELECT file_id FROM nemo_file_urls').scalar_one(), 'keep')
+            db.exec_driver_sql('CREATE TABLE unexpected_legacy (id INTEGER)')
+        with self.assertRaisesRegex(SchemaMismatch, 'unexpected_legacy'):
+            self.database.initialize()
+
     def test_missing_unique_account_constraint_is_rejected(self):
         with self.database.engine.begin() as db:
             db.exec_driver_sql('DROP INDEX uq_youtube_account_cookie')
@@ -64,10 +75,18 @@ class CurrentSchemaTests(unittest.TestCase):
         self.assertEqual(indexes['ix_tasks_history_order'], ('status', 'finished_at', 'seq'))
         self.assertEqual(indexes['ix_tasks_instance_lease'], ('instance_id', 'status', 'lease_until'))
         for table in metadata.tables.values():
-            # FULLTEXT and B-tree indexes on the same columns serve different queries.
-            keys = [(tuple(c.name for c in i.columns), bool(i.unique),
+            # columns 会忽略函数表达式，必须比较完整键序列才能区分下载时间索引和普通序号索引。
+            keys = [(tuple(getattr(expr, 'name', None) or type(expr).__name__ for expr in i.expressions), bool(i.unique),
                      i.dialect_options['mysql']['prefix']) for i in table.indexes]
             self.assertEqual(len(keys), len(set(keys)), table.name)
+
+    def test_session_schema_keeps_only_lifecycle_and_counters(self):
+        from webapp.database import download_lists, download_sessions, session_tasks
+        self.assertNotIn('tracking_since', download_lists.c)
+        self.assertFalse({'seq', 'label', 'stop_requested_at'}.intersection(download_sessions.c.keys()))
+        self.assertEqual(set(session_tasks.c.keys()), {'session_id', 'task_id', 'status', 'started_at', 'finished_at'})
+        self.assertEqual(list(session_tasks.primary_key.columns.keys()), ['session_id', 'task_id'])
+        self.assertFalse(session_tasks.indexes)
 
 
 class SchemaLockTests(unittest.TestCase):

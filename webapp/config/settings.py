@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 YOUTUBE_PREFIX = 'https://www.youtube.com/watch?v='
 import yaml
 from webapp.tasks.storage.oss import validate_oss
-from webapp.config.schema import DEFAULTS, INTEGER_FIELDS, TEXT_FIELDS
+from webapp.config.schema import DEFAULTS, SETTINGS, TEXT_FIELDS
 
 
 def urls_from(value):
@@ -53,11 +53,20 @@ def validate_settings(config):
         raise ValueError('yt-dlp 请求等待预设必须为开关值。')
     if type(config.get('download_auto_reduce', DEFAULTS['download_auto_reduce'])) is not bool:
         raise ValueError('自动降低下载进程上限必须为开关值。')
+    if type(config.get('nemo_download_enabled', DEFAULTS['nemo_download_enabled'])) is not bool:
+        raise ValueError('nemo_download_enabled（下载文件）必须为开关值。')
+    if type(config.get('nemo_request_interval_enabled', DEFAULTS['nemo_request_interval_enabled'])) is not bool:
+        raise ValueError('nemo_request_interval_enabled（组学数据请求前随机等待）必须为开关值。')
+    if type(config.get('nemo_retry_after_enabled', DEFAULTS['nemo_retry_after_enabled'])) is not bool:
+        raise ValueError('nemo_retry_after_enabled（按源站返回时间等待）必须为开关值。')
     from webapp.tasks.storage.workspace import storage_mode
     storage_mode(config)
     if config.get('storage_mode') == 'oss':
         validate_oss(config)
-    for key, (minimum, maximum) in INTEGER_FIELDS.items():
+    for key, spec in SETTINGS.items():
+        if spec.limits is None:
+            continue
+        minimum, maximum = spec.limits
         value = config.get(key, DEFAULTS[key])
         if isinstance(value, str) and value.isascii() and value.isdigit():
             value = int(value)
@@ -65,6 +74,9 @@ def validate_settings(config):
             raise ValueError(f'{key} 必须是 {minimum} 到 {maximum} 之间的整数。')
         if key in config:
             config[key] = value
+    if (config.get('nemo_request_interval_min_ms', DEFAULTS['nemo_request_interval_min_ms'])
+            > config.get('nemo_request_interval_max_ms', DEFAULTS['nemo_request_interval_max_ms'])):
+        raise ValueError('源站请求间隔上限不能低于下限。')
     if config.get('disk_resume_free_gb', 15) < config.get('disk_min_free_gb', 10):
         raise ValueError('磁盘恢复水位不能低于暂停水位。')
     if config.get('disk_upload_limit_mb', 256) > config.get('disk_import_budget_mb', 1024):
@@ -92,7 +104,6 @@ def save_settings(path, config):
         with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent,
                                          prefix='.web-config-', suffix='.tmp', delete=False) as output:
             temporary = Path(output.name)
-            from webapp.config.schema import SETTINGS
             clean = {key: config.get(key, default) for key, default in DEFAULTS.items() if SETTINGS[key].scope != 'task'}
             yaml.safe_dump(clean, output, allow_unicode=True, sort_keys=False)
         temporary.replace(path)

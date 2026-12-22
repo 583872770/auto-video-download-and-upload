@@ -6,7 +6,13 @@ import { constraints } from '../../generated/config';
 import { bootstrap } from '../../bootstrap';
 import { useInstances } from '../../stores/instances';
 import { useSettings } from './store';
-import { nemoRequestInterval } from './fields';
+import {
+  nemoDownloadEnabled,
+  nemoRequestIntervalEnabled,
+  nemoRequestIntervalMax,
+  nemoRequestIntervalMin,
+  nemoRetryAfterEnabled,
+} from './fields';
 import SettingField from './SettingField.vue';
 import type { DatasetSource } from '../jobs/datasets/model';
 
@@ -44,7 +50,7 @@ async function refresh(signal: AbortSignal) {
 }
 const { refresh: reload } = usePolling(online, refresh, 5000);
 watch(
-  () => settings.baseline?.[key],
+  [() => settings.baseline?.[key], () => settings.baseline?.nemo_download_enabled],
   () => void reload(),
 );
 
@@ -61,6 +67,12 @@ function setLimit(event: Event) {
 </script>
 
 <template>
+  <section v-if="props.sourceType === 'nemo'" class="card">
+    <h2>执行方式</h2>
+    <div class="fields">
+      <SettingField :field="nemoDownloadEnabled" />
+    </div>
+  </section>
   <section class="card">
     <h2>{{ props.sourceType === 'links' ? '下载并发' : '文件并发' }}</h2>
     <div class="fields">
@@ -99,7 +111,10 @@ function setLimit(event: Event) {
   <section v-if="props.sourceType === 'nemo'" class="card">
     <h2>源站请求</h2>
     <div class="fields">
-      <SettingField :field="nemoRequestInterval" />
+      <SettingField :field="nemoRequestIntervalEnabled" />
+      <SettingField :field="nemoRequestIntervalMin" />
+      <SettingField :field="nemoRequestIntervalMax" />
+      <SettingField :field="nemoRetryAfterEnabled" />
     </div>
   </section>
   <section class="card">
@@ -124,7 +139,11 @@ function setLimit(event: Event) {
     <template v-else-if="capacity">
       <p v-if="capacity.memory_limited" class="muted">受当前内存预算限制，有效上限已降低。</p>
       <p v-if="capacity.inflight > capacity.effective_limit" class="muted">
-        在途文件正在收尾。数量降到有效上限以下后，才可领取新文件。
+        {{
+          capacity.effective_limit === 0
+            ? '正在收尾在途文件。重新开启下载后才会领取新文件。'
+            : '在途文件正在收尾。数量降到有效上限以下后，才可领取新文件。'
+        }}
       </p>
     </template>
   </section>
