@@ -8,14 +8,15 @@ import threading
 from datetime import datetime
 
 from sqlalchemy import (BigInteger, CheckConstraint, Column, Float as SAFloat, Index, Integer, MetaData, String,
-                        Table, Text as SAText, create_engine, event, func, inspect, select, text)
-from sqlalchemy.dialects.mysql import DOUBLE, LONGTEXT, insert as mysql_insert
+                        Table, Text, create_engine, event, func, inspect, select, text)
+from sqlalchemy.dialects.mysql import DOUBLE, MEDIUMTEXT, insert as mysql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.pool import NullPool
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql.expression import ColumnElement
 from webapp.tasks.datasets.sources import DATASET_SOURCES
+from webapp.tasks.datasets.sources.base import MAX_LINK_CHARS, MAX_PATH_CHARS
 from webapp.schema_comments import apply_schema_comments
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,10 +27,11 @@ def schema_token(url):
     digest = hashlib.sha256(url.encode('utf-8'))
     digest.update(Path(__file__).read_bytes())
     return digest.hexdigest()
-# MySQL FLOAT loses seconds at Unix-epoch magnitudes; leases and time cursors
-# require double precision. JSON snapshots can exceed MySQL TEXT's 64 KiB.
+
+
+# 租约与时间游标要求双精度。普通文本用 TEXT，仅对可能超过 65535 字节的载荷单独扩容。
 Float = SAFloat().with_variant(DOUBLE(asdecimal=False), 'mysql')
-Text = SAText().with_variant(LONGTEXT(), 'mysql')
+MediumText = Text().with_variant(MEDIUMTEXT(), 'mysql')
 # 空时间使用小于所有合法日期的排序键，接口再显示为空。
 NO_DOWNLOAD_TIME = -62135596801
 
@@ -63,7 +65,8 @@ tasks = Table('tasks', metadata,
     Column('id', String(32), primary_key=True), Column('seq', BigInteger, nullable=False, unique=True),
     Column('action', String(32), nullable=False), Column('status', String(24), nullable=False),
     Column('created_at', String(40), nullable=False), Column('started_at', String(40)), Column('finished_at', String(40)),
-    Column('payload', Text, nullable=False), Column('result', Text), Column('error', Text), Column('progress', Text),
+    Column('payload', MediumText, nullable=False), Column('result', MediumText),
+    Column('error', Text), Column('progress', MediumText),
     Column('batch_id', String(32)), Column('video_id', String(256)), Column('source_key', String(128)),
     Column('url', Text), Column('title', Text, nullable=False, default='', server_default=text("('')")),
     Column('worker_id', String(128)), Column('lease_until', Float),
@@ -114,7 +117,7 @@ notification_tasks = Table('download_notification_tasks', metadata,
     Column('detail', Text, nullable=False))
 Index('ix_notification_tasks_group', notification_tasks.c.group_id, notification_tasks.c.updated_at, notification_tasks.c.task_id)
 Index('ix_notification_tasks_escalation', notification_tasks.c.escalate_at, notification_tasks.c.task_id)
-snapshots = Table('task_snapshots', metadata, Column('id', String(64), primary_key=True), Column('payload', Text, nullable=False))
+snapshots = Table('task_snapshots', metadata, Column('id', String(64), primary_key=True), Column('payload', MediumText, nullable=False))
 counters = Table('task_counters', metadata, Column('scope', String(80), primary_key=True),
                  Column('status', String(24), primary_key=True), Column('value', BigInteger, nullable=False))
 rotations = Table('rotation_counters', metadata, Column('id', String(128), primary_key=True),
@@ -122,7 +125,7 @@ rotations = Table('rotation_counters', metadata, Column('id', String(128), prima
                   Column('failed', BigInteger, nullable=False, server_default='0'))
 sequences = Table('sequence_counters', metadata, Column('key', String(32), primary_key=True),
                   Column('value', BigInteger, nullable=False))
-settings = Table('schema_settings', metadata, Column('key', String(128), primary_key=True), Column('value', Text))
+settings = Table('schema_settings', metadata, Column('key', String(128), primary_key=True), Column('value', MediumText))
 # None denotes the timestamp at database initialization, not a stored NULL.
 # Database copy admission distinguishes bootstrap from application data.
 BOOTSTRAP_SETTINGS = {
@@ -133,7 +136,7 @@ BOOTSTRAP_SETTINGS = {
 }
 cookie_profiles = Table('youtube_cookie_profiles', metadata,
     Column('scope', String(64), primary_key=True), Column('id', String(32), primary_key=True),
-    Column('name', String(80), nullable=False), Column('content', Text, nullable=False),
+    Column('name', String(80), nullable=False), Column('content', MediumText, nullable=False),
     Column('created_at', String(40), nullable=False),
     Column('deleted', Integer, nullable=False, server_default='0'))
 cookie_bindings = Table('youtube_cookie_bindings', metadata,
@@ -250,7 +253,7 @@ dataset_jobs = Table('dataset_jobs', metadata,
     Column('paused', Integer, nullable=False, server_default='0'),
     Column('busy', Integer, nullable=False, server_default='0'),
     Column('created_at', Float, nullable=False),
-    Column('cursor', Text),
+    Column('cursor', MediumText),
     Column('storage_mode', String(8), nullable=False, server_default='tos'),
     Column('transfer_started_at', Float),
     Column('finished_at', Float),
@@ -278,9 +281,11 @@ dataset_objects = Table('dataset_objects', metadata,
     Column('seq', BigInteger().with_variant(Integer, 'sqlite'), primary_key=True, autoincrement=True),
     Column('job_id', String(32), nullable=False),
     Column('path_hash', String(64), nullable=False),
-    Column('path', Text, nullable=False),
+    Column('path', String(MAX_PATH_CHARS), nullable=False),
     Column('content_hash', String(64), nullable=False),
-    Column('source_meta', Text, nullable=False, server_default=text("('{}')")),
+    # NeMO 可合并多条编码后的来源地址。直链只在此保留行号、大小和核验信息。
+    Column('source_meta', MediumText, nullable=False, server_default=text("('{}')")),
+    Column('url', String(MAX_LINK_CHARS)),
     Column('size', BigInteger, nullable=False),
     Column('content_type', String(255)),
     Column('state', String(16), nullable=False, server_default='queued'),
@@ -355,7 +360,7 @@ instances = Table('download_instances', metadata,
     Column('role', String(16), nullable=False), Column('host', String(200), nullable=False),
     Column('pid', Integer, nullable=False), Column('boot_id', String(32), nullable=False),
     Column('heartbeat', Float, nullable=False), Column('url', Text, nullable=False), Column('token', Text, nullable=False),
-    Column('config', Text, nullable=False), Column('limits', Text, nullable=False),
+    Column('config', MediumText, nullable=False), Column('limits', Text, nullable=False),
     Column('paused', Integer, nullable=False, server_default='0'),
     Column('stop_requested', Integer, nullable=False, server_default='0'),
     Column('error', Text, nullable=False))
@@ -408,7 +413,7 @@ delivery_work = Table('delivery_work', metadata,
     Column('task_id', String(32), primary_key=True),
     Column('instance_id', String(64), nullable=False),
     Column('workspace', Text, nullable=False), Column('disk_lease', String(32), nullable=False),
-    Column('plan', Text, nullable=False), Column('created_at', Float, nullable=False),
+    Column('plan', MediumText, nullable=False), Column('created_at', Float, nullable=False),
     Column('attempts', Integer, nullable=False, server_default='0'),
     Column('source_attempts', Integer, nullable=False))
 Index('ix_delivery_work_instance', delivery_work.c.instance_id, delivery_work.c.created_at)
@@ -457,7 +462,7 @@ test_samples = Table('test_samples', metadata,
     Column('id', String(32), primary_key=True), Column('job_id', String(32), nullable=False),
     Column('task_id', String(32), nullable=False), Column('instance_id', String(64), nullable=False),
     Column('video_id', String(256)), Column('title', Text, nullable=False),
-    Column('workspace', Text, nullable=False), Column('files', Text, nullable=False),
+    Column('workspace', Text, nullable=False), Column('files', MediumText, nullable=False),
     Column('size', BigInteger, nullable=False), Column('state', String(16), nullable=False),
     Column('created', Float, nullable=False), Column('expires', Float, nullable=False),
     Column('view_until', Float, nullable=False), Column('review', String(16), nullable=False),

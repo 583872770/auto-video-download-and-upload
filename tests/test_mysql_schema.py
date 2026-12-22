@@ -11,6 +11,18 @@ from webapp.database import Database, SchemaMismatch, delivery_artifacts
 
 
 class MySQLSchemaTests(unittest.TestCase):
+    def test_mysql_text_and_binary_storage(self):
+        schema, mysql = self.schema((8, 4, 0))
+        types = {(table.name, column.name): column.type.compile(dialect=mysql)
+                 for table in schema.tables.values() for column in table.columns}
+        self.assertEqual([key for key, value in types.items() if value == 'LONGTEXT'], [])
+        self.assertEqual(types['dataset_objects', 'path'], 'VARCHAR(4096)')
+        self.assertEqual(types['dataset_objects', 'url'], 'VARCHAR(8192)')
+        self.assertNotIn(('dataset_objects', 'url_ciphertext'), types)
+        self.assertEqual(types['dataset_objects', 'error'], 'TEXT')
+        self.assertEqual(types['dataset_file_runs', 'logs'], 'TEXT')
+        self.assertEqual(types['task_snapshots', 'payload'], 'MEDIUMTEXT')
+
     def schema(self, version):
         mysql = dialect()
         mysql.server_version_info = version

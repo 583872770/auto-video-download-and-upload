@@ -1,6 +1,7 @@
 """直链清单、实例准入、流式下载和交付回执。"""
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 from threading import Thread
 import unittest
@@ -11,6 +12,7 @@ from sqlalchemy import select
 from tests import test_mysql, test_scale
 from tests.test_datasets import start_dataset, workbench_action
 from webapp.database import dataset_delivery_receipts, dataset_objects
+from webapp.tasks.datasets.activity import file_records
 from webapp.tasks.datasets.sources import links
 from webapp.tasks.datasets.transfer import claim, run_one
 
@@ -86,7 +88,7 @@ class LinkContract:
         with self.store.connect() as db:
             rows = db.execute(select(dataset_objects)).mappings().all()
         self.assertEqual(len({r['path'] for r in rows}), 100)
-        self.assertNotIn('example.org', str(rows))
+        self.assertEqual({r['url'] for r in rows}, set(text.lstrip('\ufeff').splitlines()[:100]))
         self.assertEqual(start_dataset(self, identity, self.headers).status_code, 200)
         with ThreadPoolExecutor(max_workers=4) as pool:
             claimed = list(pool.map(lambda _: claim(self.store, identity), range(8)))
@@ -103,6 +105,23 @@ class LinkContract:
         self.assertEqual(self.post('\n').status_code, 400)
         self.assertEqual(self.post('https://example.org/ok', 'ks3').status_code, 400)
         self.assertEqual(self.client.get('/api/jobs/catalog').json['items'], [])
+
+    def test_long_signed_url_is_plaintext_and_excluded_from_file_pages(self):
+        prefix = 'https://example.org/a.bin?signature='
+        url = prefix + '签' * (8192 - len(prefix))
+        identity = self.create(url)
+        with self.store.connect() as db:
+            row = db.execute(select(dataset_objects)).mappings().one()
+            for logs in (False, True):
+                record = db.execute(file_records(include_logs=logs)).mappings().one()
+                self.assertNotIn('url', record)
+                self.assertEqual(json.loads(record['source_meta']), {'line': 1, 'size_estimated': True})
+        self.assertEqual(row['url'], url)
+        page = self.client.get(f'{self.endpoint}/{identity}/objects?state=queued')
+        self.assertEqual(page.status_code, 200)
+        self.assertNotIn('signature=', page.text)
+        self.assertEqual(self.post(url + 'x').status_code, 400)
+        self.assertEqual(self.post(url.replace('example.org', '例子.测试')).status_code, 400)
 
     def test_download_and_test_processing(self):
         base = self.serve_files()

@@ -183,8 +183,8 @@ class AccountLibraryTests(unittest.TestCase):
     def test_login_state_records_automatic_checks_and_invalidates_on_cookie_or_exit_change(self):
         identity=self.add(instance_id=self.scope); profile=self.cookie()
         from webapp.youtube_auth import YouTubeAuth
-        from Utils.config import load_config
-        config,base=load_config(self.config)
+        # 检测和账号列表需要使用相同的实例默认代理设置，否则出口指纹不一致。
+        config,base=self.app.extensions['settings_func']()
         with patch('webapp.youtube_auth.probe',return_value=('valid','Fixture login')):
             YouTubeAuth(self.store).check({**config,'youtube_cookie':str(self.root/'Cookies/profiles'/f'{profile}.txt')},base)
         self.assertEqual(self.detail(identity)['auth_state'],'valid')

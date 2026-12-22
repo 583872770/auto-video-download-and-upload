@@ -1,0 +1,13 @@
+https://physionet.org/files/adfecgdb/1.0.0/ANNOTATORS
+https://physionet.org/files/adfecgdb/1.0.0/RECORDS
+https://physionet.org/files/adfecgdb/1.0.0/SHA256SUMS.txt
+https://physionet.org/files/adfecgdb/1.0.0/r01.edf
+https://physionet.org/files/adfecgdb/1.0.0/r01.edf.qrs
+https://physionet.org/files/adfecgdb/1.0.0/r04.edf
+https://physionet.org/files/adfecgdb/1.0.0/r04.edf.qrs
+https://physionet.org/files/adfecgdb/1.0.0/r07.edf
+https://physionet.org/files/adfecgdb/1.0.0/r07.edf.qrs
+https://physionet.org/files/adfecgdb/1.0.0/r08.edf
+https://physionet.org/files/adfecgdb/1.0.0/r08.edf.qrs
+https://physionet.org/files/adfecgdb/1.0.0/r10.edf
+https://physionet.org/files/adfecgdb/1.0.0/r10.edf.qrs

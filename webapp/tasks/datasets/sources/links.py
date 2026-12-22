@@ -1,4 +1,4 @@
-"""用户导入的公网文件直链。每个对象独立保存加密地址，领取时只解密当前文件。"""
+"""用户导入的公网文件直链。完整地址独立存放，列表和日志不展示签名参数。"""
 import hashlib
 import ipaddress
 import json
@@ -10,11 +10,10 @@ from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 
 import urllib3
 
-from webapp.account_secrets import AccountSecrets
 from webapp.network_proxy import current_proxy
 from webapp.tasks.datasets.errors import TransferError, source_http_error
 from webapp.tasks.datasets.external_log import record_request
-from webapp.tasks.datasets.sources.base import DatasetSource
+from webapp.tasks.datasets.sources.base import MAX_LINK_CHARS, DatasetSource
 from webapp.tasks.storage.workspace import MIB
 
 
@@ -31,7 +30,7 @@ def public_address(address):
 
 
 def parse_link(value):
-    if (len(value) > 8192 or re.search(r'[\s\\\x00-\x1f\x7f]', value)
+    if (len(value) > MAX_LINK_CHARS or re.search(r'[\s\\\x00-\x1f\x7f]', value)
             or re.search(r'%(?![0-9a-fA-F]{2})', value)):
         raise ValueError
     parsed = urlsplit(value)
@@ -94,6 +93,9 @@ def manifest(read):
         except (ValueError, UnicodeError):
             raise ValueError(f'第 {number} 行无效，请每行填写一个不含账号密码的公网 HTTP/HTTPS 文件直链。') from None
         url = parsed.geturl()
+        # 域名转为 ASCII 后可能变长，入库前再检查一次，避免截断签名。
+        if len(url) > MAX_LINK_CHARS:
+            raise ValueError(f'第 {number} 行规范化后超过 {MAX_LINK_CHARS} 个字符。')
         if url in links:
             duplicates += 1
             continue
@@ -182,15 +184,14 @@ class LinkSource(DatasetSource):
         links, duplicates = manifest(read)
         return dict(files=len(links), duplicates=duplicates, bytes=None)
 
-    def initial_objects(self, identity, read, secrets):
+    def initial_objects(self, identity, read):
         links, _ = manifest(read)
         entries = []
         for url, (number, name) in links.items():
             fingerprint = hashlib.sha256(name.encode()).hexdigest()
-            meta = dict(line=number, size_estimated=True,
-                        ciphertext=secrets.encrypt(identity + fingerprint, {'url': url}))
+            meta = dict(line=number, size_estimated=True)
             entries.append(dict(job_id=identity, path_hash=fingerprint, path=name, content_hash='',
-                                source_meta=json.dumps(meta), size=0))
+                                source_meta=json.dumps(meta), url=url, size=0))
         return entries
 
     def test_file(self, store, settings, job, item, token, guard, received):
@@ -198,8 +199,9 @@ class LinkSource(DatasetSource):
 
     def download(self, job, item, token, path, guard, received, *, check_size=None):
         meta = json.loads(item['source_meta'])
-        url = AccountSecrets().decrypt(dict(id=job['id'] + item['path_hash'], key_id=job['key_id'],
-                                            secrets_ciphertext=meta['ciphertext']))['url']
+        url = item['url']
+        if not url:
+            raise TransferError('清单缺少下载地址。', retry=False)
         for _ in range(6):
             guard()
             try:

@@ -13,6 +13,7 @@ from webapp.disk_budget import DiskBudget, DiskPressure, file_lock
 from webapp.tasks.datasets.cleanup import workspace_task
 from webapp.tasks.datasets.errors import TransferError
 from webapp.tasks.datasets.sources import dataset_source
+from webapp.tasks.datasets.sources.base import MAX_PATH_CHARS
 from webapp.tasks.storage.workspace import MIB
 
 
@@ -40,7 +41,7 @@ def link_local(source, target, publication_lock, guard):
 
 
 def relative_parts(raw):
-    if not isinstance(raw, str) or len(raw) > 4096:
+    if not isinstance(raw, str) or len(raw) > MAX_PATH_CHARS:
         raise ValueError('文件路径无效。')
     parts = raw.split('/')
     if ('\\' in raw or any(part in ('', '.', '..') or any(ord(c) < 32 for c in part) for part in parts)

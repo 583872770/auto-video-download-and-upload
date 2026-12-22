@@ -8,7 +8,7 @@ import requests
 from webapp.network_proxy import current_proxy, source_response
 from webapp.tasks.datasets.errors import TransferError, source_http_error, source_network_error
 from webapp.tasks.datasets.external_log import record_failure, record_request
-from webapp.tasks.datasets.sources.base import DatasetSource
+from webapp.tasks.datasets.sources.base import MAX_PATH_CHARS, DatasetSource
 from webapp.tasks.storage.tos import object_key
 from webapp.tasks.storage.workspace import MIB
 
@@ -64,6 +64,8 @@ def source_page(job, token):
         if entry['type'] != 'file':
             continue
         path = entry['path']
+        if len(path) > MAX_PATH_CHARS:
+            raise TransferError(f'源文件路径超过 {MAX_PATH_CHARS} 个字符。', retry=False)
         content = entry.get('xetHash', '')
         if (not re.fullmatch(r'[a-f0-9]{64}', content) or type(entry['size']) is not int
                 or entry['size'] < 0 or not path or '\x00' in path

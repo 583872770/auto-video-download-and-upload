@@ -48,6 +48,23 @@ def start_dataset(test, job, headers, previous=None):
     return workbench_action(test, job, 'start', headers)
 
 
+class DatasetPathTests(unittest.TestCase):
+    def test_path_limit_checked_before_writing_a_manifest_page(self):
+        from webapp.tasks.datasets.sources import huggingface, nemo_http
+
+        path = '中' * 4096
+        entry = dict(type='file', path=path, size=1, xetHash='a' * 64)
+        with patch.object(huggingface, 'source_request', return_value=([entry], None)):
+            job = dict(id='a' * 32, source='org/bucket', cursor=None)
+            self.assertEqual(huggingface.source_page(job, '')[0][0]['path'], path)
+            self.assertEqual(nemo_http.relative_path(nemo_http.DIRECTORY + path), path)
+            entry['path'] += 'x'
+            with self.assertRaisesRegex(TransferError, '4096'):
+                huggingface.source_page(job, '')
+            with self.assertRaisesRegex(TransferError, '4096'):
+                nemo_http.relative_path(nemo_http.DIRECTORY + entry['path'])
+
+
 class DatasetPageTests(unittest.TestCase):
     setUp = test_scale.ScaleTests.setUp
 

@@ -20,3 +20,4 @@ cookies.txt
 !.env.local.example
 docker-data/
 .idea/
+.tmp**

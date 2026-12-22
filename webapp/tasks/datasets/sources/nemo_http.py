@@ -20,6 +20,7 @@ from webapp.disk_budget import DiskPressure
 from webapp.network_proxy import current_proxy, fetch_source, source_response
 from webapp.tasks.datasets.errors import TransferError, retry_after_seconds, source_http_error, source_network_error
 from webapp.tasks.datasets.external_log import record_failure, record_request
+from webapp.tasks.datasets.sources.base import MAX_PATH_CHARS
 
 PORTAL = 'https://portal.nemoarchive.org'
 DIRECTORY = 'https://data.nemoarchive.org/'
@@ -202,6 +203,8 @@ def relative_path(url):
            any(ord(character) < 32 for character in part) for part in parts):
         raise NemoError('NeMO 文件路径包含无效的路径段。', retry=False)
     path = '/'.join(parts)
+    if len(path) > MAX_PATH_CHARS:
+        raise NemoError(f'NeMO 文件路径超过 {MAX_PATH_CHARS} 个字符。', retry=False)
     if path == METADATA_FILE:
         raise NemoError('NeMO 源文件路径与交付清单冲突。', retry=False)
     return path

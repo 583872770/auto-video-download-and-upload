@@ -150,6 +150,6 @@ SQLite 的源文件也以 JSON 指定，例如 `{"url":"sqlite:///D:/项目/.cac
 
 ## 索引与事务
 
-任务历史使用定长完成时间和序号的完整索引；任务领取使用 READ COMMITTED 与 FOR UPDATE SKIP LOCKED，下载在领取事务提交后执行。快照和较大的 JSON 使用 LONGTEXT，租约和统计时间使用双精度。
+任务历史使用定长完成时间和序号的完整索引。视频任务领取使用 READ COMMITTED 与 FOR UPDATE SKIP LOCKED，下载在领取事务提交后执行。普通文本使用 TEXT，快照和较大的 JSON 按字段使用 MEDIUMTEXT，下载直链使用 VARCHAR(8192) 明文保存，租约和统计时间使用双精度。已有库切换版本前请核对[当前数据合同](../development/current-schema.md)。
 
 MySQL 回归使用 `VIDEO_TEST_MYSQL_URL` 指定测试服务器，每例创建独立数据库并在结束后删除。不要指向应用业务库。

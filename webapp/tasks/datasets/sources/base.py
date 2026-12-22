@@ -3,6 +3,10 @@ from webapp.tasks.storage import configuration
 from webapp.tasks.storage.workspace import MIB
 
 
+MAX_PATH_CHARS = 4096
+MAX_LINK_CHARS = 8192
+
+
 class DatasetSource:
     """来源定义清单与文件语义，执行器统一负责领取、续租和结算。"""
 
@@ -36,7 +40,7 @@ class DatasetSource:
     def preview(self, read):
         return dict(files=None, bytes=None)
 
-    def initial_objects(self, identity, read, secrets):
+    def initial_objects(self, identity, read):
         """导入型来源在创建时一次写入清单，远程来源留到启动时分页扫描。"""
         return []
 

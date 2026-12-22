@@ -106,8 +106,8 @@ def register_datasets(app, store, configuration):
         secrets = AccountSecrets()
         customer = field(data, 'customer', 200, required=True)
         name = field(data, 'name', 100, required=True)
-        # 格式检查与逐条加密在事务外完成。清单与任务一同提交，避免出现空任务。
-        entries = adapter.initial_objects(identity, read, secrets)
+        # 格式检查和清单生成在事务外完成。清单与任务一同提交，避免出现空任务。
+        entries = adapter.initial_objects(identity, read)
         with transaction(store) as db:
             db.execute(batches.insert().values(id=identity, seq=store.db.sequence(db, 'batch'),
                                                created_at=stamp(), name=name))

@@ -140,6 +140,7 @@ COLUMN_COMMENTS = {
                      'completed': '已核验交付文件数', 'completed_bytes': '已核验交付字节数',
                      'busy': '已领取对象数，包含等待回收的租约', 'failed': '最终失败文件数'},
     'dataset_objects': {'path_hash': '对象路径的 SHA-256 去重键', 'path': '源对象原始路径',
+                        'url': '链接下载的完整明文地址，含查询参数，仅链接下载使用',
                         'content_hash': '清单记录的内容标识', 'source_meta': '来源元数据 JSON', 'content_type': '对象 MIME 类型',
                         'owner': '当前文件执行租约标识'},
     'tasks': {'payload': '任务输入及执行配置 JSON', 'result': '任务最终结果 JSON', 'progress': '实时/最近持久化进度 JSON',
