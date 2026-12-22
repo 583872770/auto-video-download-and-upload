@@ -136,7 +136,10 @@ def file_history(store, rows, now, *, include_logs=False, samples=None):
         samples = live_samples(store, [row for row in rows if row['state'] == 'running' and row['lease_until'] > now])
     for row in rows:
         public = dict(row)
-        public['size_estimated'] = bool(json.loads(public.pop('source_meta')).get('size_estimated'))
+        metadata = json.loads(public.pop('source_meta'))
+        public['size_estimated'] = bool(metadata.get('size_estimated'))
+        if 'line' in metadata:
+            public['source_line'] = metadata['line']
         owner = public.pop('owner')
         lease_until = public.pop('lease_until')
         available_at = public.pop('available_at')

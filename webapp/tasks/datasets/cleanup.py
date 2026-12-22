@@ -109,7 +109,7 @@ def clear_local_delivery(store, job, storage, base, instance):
         clear_nemo_delivery(store, job, root, base, instance)
         clear_local_partials(store, job, root)
     else:
-        # Hugging Face 按任务编号隔离。清除整个任务目录也能回收发布后未及结算的文件。
+        # Hugging Face 和链接下载按任务编号隔离。清除整个任务目录也能回收发布后未及结算的文件。
         shutil.rmtree(root)
 
 

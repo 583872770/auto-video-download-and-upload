@@ -35,6 +35,10 @@ def form():
 
 def field(data, name, limit, *, required=False):
     value = data.get(name, '')
+    if name == 'links_text':
+        if not isinstance(value, str) or len(value) > limit:
+            raise ValueError('请上传不超过 4 MiB 的 TXT 文件。')
+        return value
     if not isinstance(value, str) or len(value) > limit or any(ord(c) < 32 for c in value):
         raise ValueError('输入内容过长或包含无效字符。')
     value = value.strip()
@@ -102,16 +106,19 @@ def register_datasets(app, store, configuration):
         secrets = AccountSecrets()
         customer = field(data, 'customer', 200, required=True)
         name = field(data, 'name', 100, required=True)
+        # 格式检查与逐条加密在事务外完成。清单与任务一同提交，避免出现空任务。
+        entries = adapter.initial_objects(identity, read, secrets)
         with transaction(store) as db:
-            # 两种来源使用同一批次序号，使任务列表按创建顺序稳定分页。
             db.execute(batches.insert().values(id=identity, seq=store.db.sequence(db, 'batch'),
                                                created_at=stamp(), name=name))
             db.execute(jobs.insert().values(**destination(storage), id=identity, source=source,
-                source_type=source_kind,
+                source_type=source_kind, total=len(entries),
                 name=name, state='draft', created_at=clock(db, store),
                 key_id=secrets.key_id, secrets_ciphertext=secrets.encrypt(identity, secret)))
             db.execute(profiles.insert().values(job_id=identity, customer=customer,
                 storage=json.dumps(task_storage.public(storage), ensure_ascii=False)))
+            for offset in range(0, len(entries), 250):
+                db.execute(objects.insert(), entries[offset:offset + 250])
         return jsonify(id=identity), 201
 
     @app.get('/api/jobs/datasets/<identity>/objects')
@@ -228,7 +235,7 @@ def register_datasets(app, store, configuration):
                 abort(404)
             if action == 'delete':
                 from webapp.tasks.datasets.control import delete_job
-                administrator('仅管理员可以删除 Hugging Face 任务。')
+                administrator('仅管理员可以删除数据集任务。')
                 finished = delete_job(db, store, row, data.get('confirmation'))
                 return jsonify(ok=True, cleanup_pending=not finished), 200 if finished else 202
             elif action == 'retry_file':
@@ -237,6 +244,8 @@ def register_datasets(app, store, configuration):
             elif action == 'configure':
                 administrator()
                 validate_task_settings(data)
+                if 'links_text' in data:
+                    raise ValueError('已导入的链接清单不能替换，请新建任务。')
                 change = dict(name=field({**row, **data}, 'name', 100, required=True))
                 previous_customer = db.execute(select(profiles.c.customer).where(profiles.c.job_id == identity)).scalar()
                 customer = field({'customer': previous_customer or '', **data}, 'customer', 200, required=True)

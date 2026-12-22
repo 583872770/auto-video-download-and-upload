@@ -1,4 +1,5 @@
 import type { Component } from 'vue';
+import LinkFileInput from './LinkFileInput.vue';
 import type { DatasetSource } from './model';
 
 interface SourceField {
@@ -40,6 +41,10 @@ export const datasetSourceUi: Record<DatasetSource, SourceUi> = {
       },
     ],
     previewLabel: '查看源桶规模',
+  },
+  links: {
+    customFields: LinkFileInput,
+    deliveryHint: '使用链接路径中的文件名，同名文件自动加编号。文件大小在下载后确认。',
   },
   nemo: {
     hint: '优先读取 data.nemoarchive.org，访问失败时切换到 NeMO Portal。',

@@ -1,9 +1,10 @@
 """数据集来源注册表。领取、租约和结算由共享执行器负责。"""
 from webapp.tasks.datasets.sources.huggingface import HuggingFaceSource
 from webapp.tasks.datasets.sources.nemoarchive import NemoSource
+from webapp.tasks.datasets.sources.links import LinkSource
 
 
-DATASET_SOURCES = {'huggingface': HuggingFaceSource(), 'nemo': NemoSource()}
+DATASET_SOURCES = {'huggingface': HuggingFaceSource(), 'nemo': NemoSource(), 'links': LinkSource()}
 
 
 def dataset_source(kind):

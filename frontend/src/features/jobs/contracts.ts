@@ -5,6 +5,7 @@ export const taskSources = {
   youtube: 'YouTube',
   huggingface: 'Hugging Face',
   nemo: '组学数据（NeMO）',
+  links: '链接下载',
 } as const;
 export interface Page<T> {
   items: T[];

@@ -29,7 +29,9 @@ const progress = computed(() => (100 * finished.value) / Math.max(1, props.job.t
 
 <template>
   <section class="download-preview" aria-labelledby="dataset-workbench-heading">
-    <h2 id="dataset-workbench-heading">数据集处理进度</h2>
+    <h2 id="dataset-workbench-heading">
+      {{ job.task_type === 'links' ? '链接下载进度' : '数据集处理进度' }}
+    </h2>
     <dl class="dataset-workbench-context">
       <div>
         <dt>来源</dt>

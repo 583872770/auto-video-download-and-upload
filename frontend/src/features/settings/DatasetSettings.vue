@@ -62,7 +62,7 @@ function setLimit(event: Event) {
 
 <template>
   <section class="card">
-    <h2>文件并发</h2>
+    <h2>{{ props.sourceType === 'links' ? '下载并发' : '文件并发' }}</h2>
     <div class="fields">
       <label class="field">
         并发模式

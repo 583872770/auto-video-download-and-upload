@@ -28,6 +28,7 @@ import {
 interface DatasetFile extends DatasetFileStatus {
   seq: number;
   path: string;
+  source_line?: number;
   size: number;
   size_estimated?: boolean;
   attempts: number;
@@ -62,7 +63,9 @@ const tab = computed(() =>
 function switchTab(value: string) {
   if (Object.hasOwn(tabs, value)) return router.replace({ query: { ...route.query, tab: value } });
 }
-const filter = ref('failed');
+const filter = ref(
+  props.initialJob.task_type === 'links' && props.initialJob.state === 'draft' ? 'queued' : 'failed',
+);
 const logFile = ref<DatasetFile>();
 const retryingFile = ref<number | null>(null);
 const retryError = ref('');
@@ -211,8 +214,9 @@ const rate = computed(() => {
           </dd>
           <dt>{{ job.storage_mode === 'test' ? '已验证' : '已交付' }}</dt>
           <dd>
-            {{ datasetBytes(job.completed_bytes) }} / {{ datasetBytes(job.total_bytes, job.task_type === 'nemo' && job.completed < job.total)
-            }}<template v-if="rate"> · 平均 {{ rate }}</template>
+            {{ datasetBytes(job.completed_bytes) }} /
+            {{ job.task_type === 'links' && job.completed < job.total ? '总大小待确认' : datasetBytes(job.total_bytes, job.task_type === 'nemo' && job.completed < job.total) }}
+            <template v-if="rate"> · 平均 {{ rate }}</template>
           </dd>
         </dl>
         <progress
@@ -246,6 +250,9 @@ const rate = computed(() => {
             <button :disabled="files.loading.value" @click="loadFiles()">刷新</button>
           </div>
         </div>
+        <p v-if="job.task_type === 'links' && job.state === 'draft'" class="muted">
+          已导入 {{ job.total.toLocaleString() }} 条链接。请在「下载工作台」选择实例和此任务，点击「启动」。
+        </p>
         <p v-if="files.error.value" class="form-error" role="alert">{{ files.error.value }}</p>
         <p v-if="retryError" class="form-error" role="alert">{{ retryError }}</p>
         <p v-if="retryMessage" role="status">{{ retryMessage }}</p>
@@ -255,6 +262,7 @@ const rate = computed(() => {
           <table>
             <thead>
               <tr>
+                <th v-if="job.task_type === 'links'">TXT 行号</th>
                 <th>文件路径</th>
                 <th>大小</th>
                 <th>执行实例</th>
@@ -267,6 +275,7 @@ const rate = computed(() => {
             </thead>
             <tbody>
               <tr v-for="file in files.data.value.items" :key="file.seq">
+                <td v-if="job.task_type === 'links'">{{ file.source_line }}</td>
                 <td class="file-path">{{ file.path }}</td>
                 <td>{{ datasetBytes(file.size, file.size_estimated) }}</td>
                 <td>{{ file.instance_id ? instanceName(file.instance_id) : '未领取' }}</td>

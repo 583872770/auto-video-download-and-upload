@@ -24,6 +24,7 @@
     "download_task_limit": 0,
     "download_auto_reduce": false,
     "dataset_file_concurrency": 64,
+    "links_file_concurrency": 0,
     "nemo_file_concurrency": 64,
     "nemo_request_interval_seconds": 2,
     "youtube_hourly_start_limit": 0,
@@ -88,6 +89,7 @@
     "ks3_endpoint",
     "ks3_prefix",
     "ks3_region",
+    "links_file_concurrency",
     "log_retention_days",
     "max_log_mb",
     "min_free_gb",
@@ -179,6 +181,10 @@
       5000
     ],
     "dataset_file_concurrency": [
+      0,
+      2147483647
+    ],
+    "links_file_concurrency": [
       0,
       2147483647
     ],
@@ -277,6 +283,7 @@
     "download_auto_reduce",
     "download_task_limit",
     "js_runtimes",
+    "links_file_concurrency",
     "log_retention_days",
     "max_log_mb",
     "min_free_gb",

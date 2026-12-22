@@ -22,6 +22,7 @@ const form = reactive({
   storage: { ...defaultStorage(boot.taskStorageRoot), storage_mode: capability.defaultMode, ...job?.storage },
   fields: Object.fromEntries(sourceFields.map((field) => [field.name, field.name === 'source' ? job?.source || '' : ''])),
 });
+const importPending = ref(false);
 const baseline = ref(JSON.stringify(form));
 const busy = ref(false),
   error = ref('');
@@ -54,6 +55,7 @@ async function checkSource() {
 }
 
 async function save() {
+  if (importPending.value) return;
   const { fields, ...values } = form;
   const body = { ...values, ...fields, source_type: props.sourceType };
   const saved = await run(() =>
@@ -105,7 +107,7 @@ async function save() {
         :is="sourceUi.customFields"
         v-model="form.fields"
         :job="job"
-        :source-editable="sourceEditable"
+        @pending="importPending = $event"
       />
       <div v-if="sourceEditable && sourceUi.previewLabel" class="actions">
         <button type="button" :disabled="sourceFields.some((field) => field.required && !form.fields[field.name]?.trim())" @click="checkSource">
@@ -125,7 +127,7 @@ async function save() {
       />
       <p class="muted">保存后，在「下载工作台」或「下载实例」为实例选择此任务。</p>
       <p v-if="error" role="alert" class="form-error">{{ error }}</p>
-      <button class="primary" type="submit" :disabled="busy">
+      <button class="primary" type="submit" :disabled="busy || importPending">
         {{ busy ? '处理中…' : job ? '保存任务设置' : '创建任务' }}
       </button>
     </fieldset>

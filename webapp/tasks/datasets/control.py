@@ -136,7 +136,8 @@ def control(db, store, job, instance, action):
 
     changes = dict(paused=0, error=None)
     if state in ('draft', 'scan_failed'):
-        changes.update(state='scanning', scan_until=0)
+        # 已在创建时导入的清单可以直接领取，扫描失败的远程来源仍需按游标续扫。
+        changes.update(state='transferring' if state == 'draft' and job['total'] else 'scanning', scan_until=0)
     db.execute(jobs.update().where(jobs.c.id == identity).values(**changes))
     assign(db, store, instance, identity, job['source_type'], dataset_state='running')
     if not same or selected['dataset_state'] != 'running' or job['paused'] or state not in DATASET_ACTIVE_STATES:

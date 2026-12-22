@@ -18,7 +18,7 @@
 
 - 数据集删除使用 `dataset_cleanup` 记录各执行实例尚未回收的临时工作区及已登记的 OSS、TOS 和 KS3 上传 ID。清理完成后删除任务和清单，独立交付回执继续用于统计。
 - `dataset_file_runs` 按文件序号保存最近一次已结算执行的开始时间、结束时间及工作台阶段日志，随文件清单分批清理。已有成功交付记录的结束时间从交付回执读取。
-- YouTube、Hugging Face 和组学数据的任务绑定统一保存在主库的 `download_instance_tasks`，以实例 ID 为主键。下载工作台和下载实例共用同一个选择接口，保存选择后需单独启动。Hugging Face 和组学数据的单实例领取状态使用 `dataset_state`，文件并发分别使用实例配置的 `dataset_file_concurrency` 和 `nemo_file_concurrency`。YouTube 使用视频执行器开关。清单租约、文件租约和交付回执分别记录实际执行实例。旧结构测试库按本页说明安排重建。
+- YouTube、Hugging Face、组学数据和链接下载的任务绑定统一保存在主库的 `download_instance_tasks`，以实例 ID 为主键。下载工作台和下载实例共用同一个选择接口，保存选择后需单独启动。Hugging Face、组学数据和链接下载的单实例领取状态使用 `dataset_state`，文件并发分别使用实例配置的 `dataset_file_concurrency`、`nemo_file_concurrency` 和 `links_file_concurrency`。YouTube 使用视频执行器开关。清单租约、文件租约和交付回执分别记录实际执行实例。旧结构测试库按本页说明安排重建。
 - 视频清单通过下载时间复合函数索引分页。索引取成功完成时间并统一换算为 UTC。没有下载时间的条目排在末尾。按当前结构初始化后，可用 `EXPLAIN` 核对清单首屏和游标页的执行计划。
 - ISO 时间字段统一为 `VARCHAR(40)`，任务历史直接按 `finished_at` 和序号排序，移除 `finished_order` 生成列及重复的状态时间索引。
 - 将实例租约索引写入当前建表定义，避免新库依赖旧迁移程序才具备完整索引。
@@ -32,7 +32,7 @@
 ## 当前业务格式
 
 - 服务角色仅接受 `hybrid`。实例只执行在下载工作台或下载实例为其明确选择的客户任务。
-- YouTube 使用 yt-dlp，Hugging Face 使用数据集文件执行器。统计按任务与会话记录实际传输和交付。
+- YouTube 使用 yt-dlp，Hugging Face、组学数据和链接下载使用数据集文件执行器。统计按任务与会话记录实际传输和交付。
 - 账号 Cookie 使用 32 位 ID 和 `Cookies/profiles/<ID>.txt` 缓存路径。读取账号列表不会自动修改账号选择和配置。
 - `youtube_accounts.disabled_at` 保存浏览器确认 Google 停用该账号的时间，单位为 Unix 秒。空值表示当前没有封禁标记。
 - Cookie 分组不再解析旧浏览器导入名称中的时间后缀；人工停止状态使用当前版本保存的原因和事件编号，不回退旧记录格式。

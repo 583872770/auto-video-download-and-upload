@@ -21,6 +21,11 @@ export const taskSourceUi = {
   },
   huggingface: datasetUi,
   nemo: datasetUi,
+  links: {
+    ...datasetUi,
+    afterCreateTab: 'files',
+    createHint: '导入 TXT 后可核对文件清单，再从下载工作台选择实例并启动。',
+  },
 } satisfies Record<
   TaskSource,
   {
