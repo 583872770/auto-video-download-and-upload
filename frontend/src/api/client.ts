@@ -35,7 +35,8 @@ export class ApiClient {
     if (writing) headers.set('X-CSRF-Token', this.csrf());
     if (scope) headers.set('X-Instance-ID', scope.id);
     const form = body instanceof FormData;
-    if (body !== undefined && !form) headers.set('Content-Type', 'application/json');
+    const binary = body instanceof Blob;
+    if (body !== undefined && !form && !binary) headers.set('Content-Type', 'application/json');
     const controller = new AbortController();
     const abort = () => controller.abort(signal?.reason);
     if (signal?.aborted) abort();
@@ -59,7 +60,7 @@ export class ApiClient {
         method,
         headers,
         credentials: 'same-origin',
-        body: body === undefined ? undefined : form ? body : JSON.stringify(body),
+        body: body === undefined ? undefined : form || binary ? body : JSON.stringify(body),
         signal: controller.signal,
       });
       current();

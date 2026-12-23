@@ -5,6 +5,7 @@ import json
 import re
 import socket
 from contextlib import contextmanager, nullcontext
+from functools import lru_cache
 from types import SimpleNamespace
 from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 
@@ -17,16 +18,27 @@ from webapp.tasks.datasets.sources.base import MAX_LINK_CHARS, DatasetSource
 from webapp.tasks.storage.workspace import MIB
 
 
-MAX_TEXT = 4 * MIB
-MAX_LINKS = 10000
-
-
 def public_address(address):
     ip = ipaddress.ip_address(address)
     # 排除组播、嵌入私网地址的过渡地址以及云主机平台服务。
     return (ip.is_global and not ip.is_multicast and not ip.is_reserved and not ip.is_loopback
             and not ip.is_link_local and str(ip) != '168.63.129.16'
             and (ip.version == 4 or (not ip.ipv4_mapped and not ip.sixtofour and not ip.teredo)))
+
+
+@lru_cache(maxsize=512)
+def normalized_host(hostname):
+    host = hostname.encode('idna').decode('ascii').lower().rstrip('.')
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        if ('.' not in host or host in ('localhost', 'metadata', 'metadata.google.internal')
+                or host.endswith(('.localhost', '.local', '.internal')) or len(host) > 253
+                or not all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label)
+                           for label in host.split('.'))):
+            raise ValueError from None
+        return host, None
+    return (f'[{host}]' if ':' in host else host), ip
 
 
 def parse_link(value):
@@ -37,25 +49,15 @@ def parse_link(value):
     if (parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username is not None
             or parsed.port == 0 or '%' in parsed.netloc or parsed.netloc.endswith(':')):
         raise ValueError
-    host = parsed.hostname.encode('idna').decode('ascii').lower().rstrip('.')
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
-        if ('.' not in host or host in ('localhost', 'metadata', 'metadata.google.internal')
-                or host.endswith(('.localhost', '.local', '.internal')) or len(host) > 253
-                or not all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label)
-                           for label in host.split('.'))):
-            raise ValueError from None
-    else:
-        if not public_address(ip):
-            raise ValueError
-    authority = f'[{host}]' if ':' in host else host
+    authority, ip = normalized_host(parsed.hostname)
+    if ip is not None and not public_address(ip):
+        raise ValueError
     if parsed.port is not None:
         authority += f':{parsed.port}'
     return parsed._replace(netloc=authority, path=parsed.path or '/', fragment='')
 
 
-def file_name(parsed, number, names):
+def file_parts(parsed, number):
     # 只用路径最后一段。查询串可能带签名，绝不拼入文件名或日志。
     name = unquote(parsed.path.rsplit('/', 1)[-1])
     name = re.sub(r'[\x00-\x1f\x7f<>:"/\\|?*\u202a-\u202e\u2066-\u2069]', '_', name).strip(' .')
@@ -67,44 +69,31 @@ def file_name(parsed, number, names):
     if not dot or len(extension.encode()) > 40:
         stem, dot, extension = name, '', ''
     stem = stem.encode()[:160].decode('utf-8', 'ignore')
-    candidate = stem + dot + extension
-    while candidate.casefold() in names:
-        candidate = f'{stem}_{number}{dot}{extension}'
-        number += 1
-    names.add(candidate.casefold())
-    return candidate
+    return stem, dot + extension
 
 
-def manifest(read):
-    text = read('links_text', MAX_TEXT)
+def parse_chunk(payload, offset, line):
     try:
-        size = len(text.encode('utf-8'))
-    except UnicodeError:
-        raise ValueError('请使用 UTF-8 编码的 TXT 文件。') from None
-    if size > MAX_TEXT:
-        raise ValueError('请上传不超过 4 MiB 的 TXT 文件。')
-    links, names = {}, set()
-    duplicates = 0
-    for number, raw in enumerate(text.removeprefix('\ufeff').splitlines(), 1):
-        if not raw.strip():
+        text = payload.decode('utf-8-sig' if offset == 0 else 'utf-8')
+    except UnicodeDecodeError as error:
+        number = line + payload[:error.start].count(b'\n') + 1
+        raise ValueError(f'第 {number} 行编码无效，请使用 UTF-8 编码的 TXT 文件。') from None
+    entries = []
+    for raw in text.splitlines():
+        line += 1
+        value = raw.strip()
+        if not value:
             continue
         try:
-            parsed = parse_link(raw.strip())
+            parsed = parse_link(value)
         except (ValueError, UnicodeError):
-            raise ValueError(f'第 {number} 行无效，请每行填写一个不含账号密码的公网 HTTP/HTTPS 文件直链。') from None
+            raise ValueError(f'第 {line} 行无效，请每行填写一个不含账号密码的公网 HTTP/HTTPS 文件直链。') from None
         url = parsed.geturl()
         # 域名转为 ASCII 后可能变长，入库前再检查一次，避免截断签名。
         if len(url) > MAX_LINK_CHARS:
-            raise ValueError(f'第 {number} 行规范化后超过 {MAX_LINK_CHARS} 个字符。')
-        if url in links:
-            duplicates += 1
-            continue
-        if len(links) >= MAX_LINKS:
-            raise ValueError('每个任务最多导入 10,000 条不同的链接，请分批创建。')
-        links[url] = (number, file_name(parsed, number, names))
-    if not links:
-        raise ValueError('TXT 文件中没有下载链接。')
-    return links, duplicates
+            raise ValueError(f'第 {line} 行规范化后超过 {MAX_LINK_CHARS} 个字符。')
+        entries.append((line, url, *file_parts(parsed, line)))
+    return entries, line
 
 
 @contextmanager
@@ -179,20 +168,6 @@ class LinkSource(DatasetSource):
 
     def local_directory(self, identity):
         return f'links/{identity}'
-
-    def preview(self, read):
-        links, duplicates = manifest(read)
-        return dict(files=len(links), duplicates=duplicates, bytes=None)
-
-    def initial_objects(self, identity, read):
-        links, _ = manifest(read)
-        entries = []
-        for url, (number, name) in links.items():
-            fingerprint = hashlib.sha256(name.encode()).hexdigest()
-            meta = dict(line=number, size_estimated=True)
-            entries.append(dict(job_id=identity, path_hash=fingerprint, path=name, content_hash='',
-                                source_meta=json.dumps(meta), url=url, size=0))
-        return entries
 
     def test_file(self, store, settings, job, item, token, guard, received):
         self.download(job, item, token, None, guard, received)

@@ -8,14 +8,14 @@ from flask import abort, g, jsonify, request
 from sqlalchemy import select
 from werkzeug.exceptions import Conflict, Forbidden
 
+from webapp.tasks.datasets import link_imports
 from webapp.tasks.datasets.errors import TransferError
 from webapp.tasks.datasets.activity import file_history, file_page, file_records
 from webapp.tasks.datasets.sources import DATASET_SOURCES, dataset_source as source_adapter
 from webapp.tasks.storage import configuration as task_storage
 from webapp.account_secrets import AccountSecrets
-from webapp.database import (batches, dataset_job_profiles as profiles, dataset_jobs as jobs,
+from webapp.database import (dataset_job_profiles as profiles, dataset_jobs as jobs,
                              dataset_objects as objects, instances)
-from webapp.statistics import stamp
 from webapp.tasks.datasets.transfer import clock, transaction
 from webapp.tasks.datasets.destinations import storage_settings
 from webapp.tasks.datasets.destinations.local import relative_parts
@@ -35,10 +35,6 @@ def form():
 
 def field(data, name, limit, *, required=False):
     value = data.get(name, '')
-    if name == 'links_text':
-        if not isinstance(value, str) or len(value) > limit:
-            raise ValueError('请上传不超过 4 MiB 的 TXT 文件。')
-        return value
     if not isinstance(value, str) or len(value) > limit or any(ord(c) < 32 for c in value):
         raise ValueError('输入内容过长或包含无效字符。')
     value = value.strip()
@@ -77,10 +73,38 @@ def register_datasets(app, store, configuration):
         with store.connect() as db:
             return jsonify(items=choices(db))
 
+    def uploader():
+        return (g.get('console_user') or {}).get('username', '')
+
+    @app.get('/api/jobs/datasets/link-imports')
+    def list_links():
+        administrator()
+        return jsonify(items=link_imports.progress(store, uploader()))
+
+    @app.post('/api/jobs/datasets/link-imports/<token>/retry')
+    def retry_links(token):
+        administrator()
+        link_imports.control(store, uploader(), token, retry=True)
+        return jsonify(ok=True)
+
+    @app.route('/api/jobs/datasets/link-imports/<token>', methods=['POST', 'DELETE'])
+    def import_links(token):
+        administrator()
+        if not re.fullmatch('[a-f0-9]{32}', token):
+            abort(404)
+        if request.method == 'DELETE':
+            link_imports.control(store, uploader(), token)
+            return jsonify(ok=True)
+        request.max_content_length = link_imports.MAX_COMPRESSED_BYTES
+        return jsonify(link_imports.append(store, uploader(), token, request.args.get('offset', type=int),
+                                           request.get_data(cache=False), request.mimetype == 'application/gzip'))
+
     @app.post('/api/jobs/datasets/source')
     def dataset_source():
         administrator()
         data = form()
+        if data.get('source_type') == 'links':
+            raise ValueError('请通过 TXT 分块上传导入清单。')
         try:
             adapter = source_adapter(data.get('source_type', 'huggingface'))
             with use_proxy(configuration()[0], app.extensions['clash']):
@@ -89,12 +113,14 @@ def register_datasets(app, store, configuration):
             return jsonify(error=str(error)), 502 if error.retry else 400
 
     @app.post('/api/jobs/datasets')
+    @app.post('/api/jobs/datasets/link-imports')
     def dataset_create():
         administrator()
+        request.max_content_length = 256 * 1024
         data = form()
         validate_task_settings(data)
-        identity = uuid.uuid4().hex
         source_kind = data.get('source_type', 'huggingface')
+        identity = uuid.uuid4().hex
         adapter = source_adapter(source_kind)
 
         def read(*args, **kwargs):
@@ -106,19 +132,15 @@ def register_datasets(app, store, configuration):
         secrets = AccountSecrets()
         customer = field(data, 'customer', 200, required=True)
         name = field(data, 'name', 100, required=True)
-        # 格式检查和清单生成在事务外完成。清单与任务一同提交，避免出现空任务。
-        entries = adapter.initial_objects(identity, read)
+        if (source_kind == 'links') != request.path.endswith('/link-imports'):
+            raise ValueError('请通过链接下载表单上传 TXT 文件。')
+        settings = dict(job=dict(**destination(storage), source=source, source_type=source_kind,
+            name=name, key_id=secrets.key_id, secrets_ciphertext=secrets.encrypt(identity, secret)),
+            profile=dict(customer=customer, storage=json.dumps(task_storage.public(storage), ensure_ascii=False)))
         with transaction(store) as db:
-            db.execute(batches.insert().values(id=identity, seq=store.db.sequence(db, 'batch'),
-                                               created_at=stamp(), name=name))
-            db.execute(jobs.insert().values(**destination(storage), id=identity, source=source,
-                source_type=source_kind, total=len(entries),
-                name=name, state='draft', created_at=clock(db, store),
-                key_id=secrets.key_id, secrets_ciphertext=secrets.encrypt(identity, secret)))
-            db.execute(profiles.insert().values(job_id=identity, customer=customer,
-                storage=json.dumps(task_storage.public(storage), ensure_ascii=False)))
-            for offset in range(0, len(entries), 250):
-                db.execute(objects.insert(), entries[offset:offset + 250])
+            if source_kind == 'links':
+                return jsonify(link_imports.begin(db, store, uploader(), identity, data.get('size'), settings)), 202
+            link_imports.create_job(db, store, identity, settings)
         return jsonify(id=identity), 201
 
     @app.get('/api/jobs/datasets/<identity>/scan')
@@ -256,7 +278,7 @@ def register_datasets(app, store, configuration):
             elif action == 'configure':
                 administrator()
                 validate_task_settings(data)
-                if 'links_text' in data:
+                if 'import_token' in data or 'links_text' in data:
                     raise ValueError('已导入的链接清单不能替换，请新建任务。')
                 change = dict(name=field({**row, **data}, 'name', 100, required=True))
                 previous_customer = db.execute(select(profiles.c.customer).where(profiles.c.job_id == identity)).scalar()

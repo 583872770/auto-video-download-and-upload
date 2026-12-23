@@ -5,6 +5,7 @@ import ScopePanel from '../../components/ScopePanel.vue';
 import AppIcon from '../../components/AppIcon.vue';
 import GlobalVideos from './video/GlobalVideos.vue';
 import UnifiedTaskList from './UnifiedTaskList.vue';
+import LinkImportPanel from './LinkImportPanel.vue';
 import WorkspaceDialog from '../../components/WorkspaceDialog.vue';
 import SystemNotice from '../../components/SystemNotice.vue';
 import { bootstrap } from '../../bootstrap';
@@ -43,6 +44,10 @@ usePolling(
 function openCreate() {
   newType.value = 'youtube';
   creating.value = true;
+}
+function queued() {
+  creating.value = false;
+  jobList.$patch({ query: '', lifecycle: 'active', cursor: null, history: [] });
 }
 async function created(id: string) {
   creating.value = false;
@@ -89,6 +94,7 @@ function closeCreate() {
       description="任务按下载来源统一列出，下载来源只用于标识任务类型。"
     />
     <SystemNotice />
+    <LinkImportPanel v-if="administrator" />
     <nav class="tabbar" aria-label="任务中心视图">
       <button :class="{ active: view === 'jobs' }" @click="router.replace({ query: {} })">
         任务列表
@@ -152,6 +158,7 @@ function closeCreate() {
         :key="newType"
         v-bind="newType === 'youtube' ? {} : { sourceType: newType }"
         @saved="created"
+        @queued="queued"
         @busy="formBusy = $event"
       />
     </WorkspaceDialog>

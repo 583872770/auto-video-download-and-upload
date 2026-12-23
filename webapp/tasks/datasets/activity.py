@@ -7,6 +7,7 @@ from collections import deque
 from sqlalchemy import func, select
 
 from webapp.database import dataset_file_runs, dataset_objects as objects, download_instance_tasks as assignments
+from webapp.database import dataset_jobs as jobs
 from webapp.database import dataset_delivery_receipts as receipts
 from webapp.tasks.datasets.metrics import DownloadMeter
 from webapp.fleet import database_time
@@ -94,7 +95,13 @@ def file_records(*, include_logs=False):
 
 def file_page(db, store, identity, state, requested_page, now, page_size=50):
     predicate = (objects.c.job_id == identity) & (objects.c.state == state)
-    total = db.execute(select(func.count()).select_from(objects).where(predicate)).scalar_one()
+    # 直链清单导入时已确定总数，待领页直接读取同一快照的任务计数，避免逐次遍历千万行。
+    queued = None
+    if state == 'queued':
+        queued = db.execute(select(jobs.c.total - jobs.c.completed - jobs.c.failed - jobs.c.busy)
+                            .where(jobs.c.id == identity, jobs.c.source_type == 'links')).scalar()
+    total = queued if queued is not None else db.execute(
+        select(func.count()).select_from(objects).where(predicate)).scalar_one()
     total_pages = (total + page_size - 1) // page_size
     page = min(requested_page, max(total_pages, 1))
     offset = (page - 1) * page_size
@@ -118,6 +125,13 @@ def file_page(db, store, identity, state, requested_page, now, page_size=50):
         fetched = db.execute(file_records().where(objects.c.seq.in_(page_ids))).mappings()
         by_id = {row['seq']: row for row in fetched}
         rows = [by_id[seq] for seq in page_ids]
+    elif queued is not None:
+        # 直链按清单序号倒序分页，只对当页文件读取日志和回执。
+        selected = (select(objects.c.seq).where(predicate).order_by(objects.c.seq.desc())
+                    .limit(page_size).offset(offset).subquery())
+        rows = db.execute(file_records().join(selected, selected.c.seq == objects.c.seq)
+                          .order_by(selected.c.seq.desc())).mappings().all()
+        samples = {}
     else:
         # 先排序文件序号和时间，再展开路径、失败原因和交付回执，缩小排序的数据量。
         started_at = dataset_file_runs.c.started_at

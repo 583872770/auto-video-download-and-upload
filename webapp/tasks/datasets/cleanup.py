@@ -274,6 +274,9 @@ def clean_next(store, configuration, busy_jobs=lambda: (), *, clash=None):
                 if db.execute(select(jobs.c.id).where(jobs.c.id == purge_id,
                         jobs.c.state == 'deleted').with_for_update()).scalar():
                     finish(db, purge_id)
+        else:
+            from webapp.tasks.datasets.link_imports import clean_expired
+            clean_expired(store)
         return
     if not job:
         return

@@ -40,10 +40,6 @@ class DatasetSource:
     def preview(self, read):
         return dict(files=None, bytes=None)
 
-    def initial_objects(self, identity, read):
-        """导入型来源在创建时一次写入清单，远程来源留到启动时分页扫描。"""
-        return []
-
     def page(self, job, secret, *, guard=None):
         raise NotImplementedError
 

@@ -9,7 +9,7 @@ import { datasetSourceUi } from './sourceFields';
 import { datasetBytes, datasetEndpoint, type DatasetJob, type DatasetSource } from './model';
 
 const props = defineProps<{ sourceType: DatasetSource; job?: DatasetJob }>();
-const emit = defineEmits<{ saved: [id: string]; busy: [value: boolean] }>();
+const emit = defineEmits<{ saved: [id: string]; queued: [id: string]; busy: [value: boolean] }>();
 const job = props.job;
 const boot = bootstrap();
 const capability = boot.datasetSources[props.sourceType];
@@ -19,10 +19,22 @@ const sourceEditable = !job || job.state === 'draft';
 const form = reactive({
   customer: job?.customer || '',
   name: job?.name || '',
-  storage: { ...defaultStorage(boot.taskStorageRoot), storage_mode: capability.defaultMode, ...job?.storage },
-  fields: Object.fromEntries(sourceFields.map((field) => [field.name, field.name === 'source' ? job?.source || '' : ''])),
+  storage: {
+    ...defaultStorage(boot.taskStorageRoot),
+    storage_mode: capability.defaultMode,
+    ...job?.storage,
+  },
+  fields: Object.fromEntries(
+    sourceFields.map((field) => [field.name, field.name === 'source' ? job?.source || '' : '']),
+  ),
 });
-const importPending = ref(false);
+const customFields = ref<{
+  prepare(fields: {
+    name: string;
+    customer: string;
+    storage: Record<string, unknown>;
+  }): Promise<string | undefined>;
+}>();
 const baseline = ref(JSON.stringify(form));
 const busy = ref(false),
   error = ref('');
@@ -55,19 +67,30 @@ async function checkSource() {
 }
 
 async function save() {
-  if (importPending.value) return;
-  const { fields, ...values } = form;
-  const body = { ...values, ...fields, source_type: props.sourceType };
-  const saved = await run(() =>
-    job
+  const saved = await run(async () => {
+    const { fields, ...values } = form;
+    // 只有通过表单校验的创建请求才开始上传。取消或上传失败时不提交任务。
+    if (!job && props.sourceType === 'links') {
+      const accepted = await customFields.value?.prepare({
+        name: form.name,
+        customer: form.customer,
+        storage: form.storage,
+      });
+      if (accepted) {
+        emit('queued', accepted);
+      }
+      return;
+    }
+    const body = { ...values, ...fields, source_type: props.sourceType };
+    return job
       ? api
           .request(datasetEndpoint + '/' + job.id + '/control', {
             method: 'POST',
             body: { ...body, action: 'configure' },
           })
           .then(() => ({ id: job.id }))
-      : api.request<{ id: string }>(datasetEndpoint, { method: 'POST', body }),
-  );
+      : api.request<{ id: string }>(datasetEndpoint, { method: 'POST', body });
+  });
   if (saved) {
     for (const field of sourceFields.filter((field) => field.secret)) form.fields[field.name] = '';
     baseline.value = JSON.stringify(form);
@@ -105,12 +128,17 @@ async function save() {
       <component
         v-if="sourceUi.customFields"
         :is="sourceUi.customFields"
-        v-model="form.fields"
+        ref="customFields"
         :job="job"
-        @pending="importPending = $event"
       />
       <div v-if="sourceEditable && sourceUi.previewLabel" class="actions">
-        <button type="button" :disabled="sourceFields.some((field) => field.required && !form.fields[field.name]?.trim())" @click="checkSource">
+        <button
+          type="button"
+          :disabled="
+            sourceFields.some((field) => field.required && !form.fields[field.name]?.trim())
+          "
+          @click="checkSource"
+        >
           {{ sourceUi.previewLabel }}
         </button>
         <small v-if="preview"
@@ -127,7 +155,7 @@ async function save() {
       />
       <p class="muted">保存后，在「下载工作台」或「下载实例」为实例选择此任务。</p>
       <p v-if="error" role="alert" class="form-error">{{ error }}</p>
-      <button class="primary" type="submit" :disabled="busy || importPending">
+      <button class="primary" type="submit" :disabled="busy">
         {{ busy ? '处理中…' : job ? '保存任务设置' : '创建任务' }}
       </button>
     </fieldset>

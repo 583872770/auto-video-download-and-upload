@@ -7,9 +7,9 @@ from pathlib import Path
 import threading
 from datetime import datetime
 
-from sqlalchemy import (BigInteger, CheckConstraint, Column, Float as SAFloat, Index, Integer, MetaData, String,
+from sqlalchemy import (BigInteger, CheckConstraint, Column, Float as SAFloat, Index, Integer, LargeBinary, MetaData, String,
                         Table, Text, create_engine, event, func, inspect, select, text)
-from sqlalchemy.dialects.mysql import DOUBLE, MEDIUMTEXT, insert as mysql_insert
+from sqlalchemy.dialects.mysql import BINARY, DOUBLE, MEDIUMBLOB, MEDIUMTEXT, insert as mysql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.pool import NullPool
 from sqlalchemy.exc import SQLAlchemyError
@@ -302,6 +302,34 @@ Index('ix_dataset_objects_page', dataset_objects.c.job_id, dataset_objects.c.sta
 Index('ix_dataset_objects_lease', dataset_objects.c.job_id, dataset_objects.c.state, dataset_objects.c.lease_until)
 Index('ix_dataset_objects_instance', dataset_objects.c.instance_id, dataset_objects.c.state, dataset_objects.c.lease_until)
 
+link_imports = Table('link_imports', metadata,
+    Column('id', BigInteger().with_variant(Integer, 'sqlite'), primary_key=True, autoincrement=True),
+    Column('job_id', String(32), nullable=False),
+    Column('username', String(64), nullable=False),
+    Column('size', BigInteger, nullable=False),
+    *(Column(key, BigInteger, nullable=False, server_default='0') for key in
+      ('received', 'lines', 'files', 'duplicates')),
+    Column('last_digest', String(64)),
+    Column('processed', BigInteger, nullable=False, server_default='0'),
+    Column('name', String(100), nullable=False),
+    Column('settings', Text, nullable=False),
+    Column('state', String(16), nullable=False),
+    Column('error', String(256)),
+    Column('owner', String(32)),
+    Column('lease_until', Float, nullable=False, server_default='0'),
+    Column('expires_at', Float, nullable=False), schema=dataset_schema)
+Index('uq_link_import_job', link_imports.c.job_id, unique=True)
+Index('ix_link_import_expiry', link_imports.c.expires_at)
+Index('ix_link_import_work', link_imports.c.state, link_imports.c.lease_until, link_imports.c.id)
+link_import_chunks = Table('link_import_chunks', metadata,
+    Column('import_id', BigInteger, primary_key=True),
+    Column('start_byte', BigInteger, primary_key=True),
+    Column('payload', LargeBinary().with_variant(MEDIUMBLOB(), 'mysql'), nullable=False),
+    schema=dataset_schema, sqlite_with_rowid=False)
+link_import_keys = Table('link_import_keys', metadata,
+    Column('import_id', BigInteger, primary_key=True),
+    Column('fingerprint', LargeBinary(16).with_variant(BINARY(16), 'mysql'), primary_key=True), schema=dataset_schema, sqlite_with_rowid=False)
+
 nemo_scan_rounds = Table('nemo_scan_rounds', metadata,
     Column('id', BigInteger().with_variant(Integer, 'sqlite'), primary_key=True, autoincrement=True),
     Column('job_id', String(32), nullable=False), Column('kind', String(16), nullable=False),
@@ -531,7 +559,7 @@ class Database:
                 options = {'connect_args': {'timeout': 30}} if self.url.startswith('sqlite:') else {}
                 if self.url.startswith('mysql:') or self.url.startswith('mysql+pymysql:'):
                     options.update(isolation_level='READ COMMITTED', connect_args={
-                        'charset': 'utf8mb4', 'connect_timeout': 10, 'read_timeout': 60, 'write_timeout': 60})
+                        'charset': 'utf8mb4', 'binary_prefix': True, 'connect_timeout': 10, 'read_timeout': 60, 'write_timeout': 60})
                 if self.url.startswith('sqlite:'):
                     options['poolclass'] = NullPool
                 else:

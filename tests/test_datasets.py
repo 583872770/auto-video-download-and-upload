@@ -9,6 +9,7 @@ from threading import Event
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 import unittest
+import uuid
 from unittest.mock import Mock, patch
 
 from sqlalchemy import select
@@ -164,11 +165,12 @@ class DatasetPageTests(unittest.TestCase):
     def test_source_storage_capabilities_apply_on_create_and_edit(self):
         endpoint = '/api/jobs/datasets'
         with patch.dict(os.environ, {'VIDEO_ACCOUNT_ENCRYPTION_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}):
-            for source in ('huggingface', 'nemo', 'links'):
+            for source in ('huggingface', 'nemo'):
                 for mode in ('local', 'test'):
                     with self.subTest(source=source, mode=mode):
+                        extra = {}
                         response = self.client.post(endpoint, json=dict(source_type=source, source='org/bucket',
-                            **({'links_text': 'https://example.org/sample.bin'} if source == 'links' else {}),
+                            **extra,
                             customer='Fixture', name=f'{source} {mode}', storage=dict(storage_mode=mode)),
                             headers=self.headers)
                         self.assertEqual(response.status_code, 201, response.json)
