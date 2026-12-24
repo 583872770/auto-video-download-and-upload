@@ -9,7 +9,7 @@ from datetime import datetime
 
 from sqlalchemy import (BigInteger, CheckConstraint, Column, Float as SAFloat, Index, Integer, LargeBinary, MetaData, String,
                         Table, Text, create_engine, event, func, inspect, select, text)
-from sqlalchemy.dialects.mysql import BINARY, DOUBLE, MEDIUMBLOB, MEDIUMTEXT, insert as mysql_insert
+from sqlalchemy.dialects.mysql import DOUBLE, MEDIUMBLOB, MEDIUMTEXT, insert as mysql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.pool import NullPool
 from sqlalchemy.exc import SQLAlchemyError
@@ -87,7 +87,6 @@ Index('ix_tasks_video', tasks.c.video_id)
 Index('ix_tasks_job_video', tasks.c.batch_id, tasks.c.action, tasks.c.video_id, tasks.c.seq)
 # 函数索引复用当前任务字段，多个实例可继续读写同一张表。
 Index('ix_tasks_job_downloaded', tasks.c.batch_id, tasks.c.action, DownloadedAt(), tasks.c.seq)
-Index('ix_tasks_action_downloaded', tasks.c.action, DownloadedAt(), tasks.c.seq)
 # Production title search is independent of ID lookup. SQLite only hosts tests.
 Index('ft_tasks_title', tasks.c.title, mysql_prefix='FULLTEXT',
       mysql_with_parser='ngram').ddl_if(dialect='mysql')
@@ -308,12 +307,13 @@ link_imports = Table('link_imports', metadata,
     Column('username', String(64), nullable=False),
     Column('size', BigInteger, nullable=False),
     *(Column(key, BigInteger, nullable=False, server_default='0') for key in
-      ('received', 'lines', 'files', 'duplicates')),
+      ('received', 'lines', 'files', 'duplicates', 'first_seq', 'written', 'file_offset', 'next_chunk')),
     Column('last_digest', String(64)),
     Column('processed', BigInteger, nullable=False, server_default='0'),
     Column('name', String(100), nullable=False),
     Column('settings', Text, nullable=False),
     Column('state', String(16), nullable=False),
+    Column('phase', String(24), nullable=False, server_default='uploading'),
     Column('error', String(256)),
     Column('owner', String(32)),
     Column('lease_until', Float, nullable=False, server_default='0'),
@@ -326,9 +326,28 @@ link_import_chunks = Table('link_import_chunks', metadata,
     Column('start_byte', BigInteger, primary_key=True),
     Column('payload', LargeBinary().with_variant(MEDIUMBLOB(), 'mysql'), nullable=False),
     schema=dataset_schema, sqlite_with_rowid=False)
-link_import_keys = Table('link_import_keys', metadata,
-    Column('import_id', BigInteger, primary_key=True),
-    Column('fingerprint', LargeBinary(16).with_variant(BINARY(16), 'mysql'), primary_key=True), schema=dataset_schema, sqlite_with_rowid=False)
+link_manifest_chunks = Table('link_manifest_chunks', metadata,
+    Column('job_id', String(32), primary_key=True),
+    Column('chunk_no', BigInteger, primary_key=True),
+    Column('first_seq', BigInteger, nullable=False),
+    Column('last_seq', BigInteger, nullable=False),
+    Column('row_count', Integer, nullable=False),
+    Column('queued_offset', Integer, nullable=False, server_default='0'),
+    Column('queued', Integer, nullable=False, server_default='0'),
+    Column('payload', LargeBinary().with_variant(MEDIUMBLOB(), 'mysql'), nullable=False), schema=dataset_schema)
+Index('ix_link_manifest_queue', link_manifest_chunks.c.job_id, link_manifest_chunks.c.queued,
+      link_manifest_chunks.c.chunk_no)
+Index('ix_link_manifest_seq', link_manifest_chunks.c.job_id, link_manifest_chunks.c.first_seq,
+      link_manifest_chunks.c.last_seq)
+link_failures = Table('link_failures', metadata,
+    Column('job_id', String(32), primary_key=True),
+    Column('object_seq', BigInteger, primary_key=True),
+    Column('attempts', Integer, nullable=False),
+    Column('instance_id', String(64)),
+    Column('error', String(128), nullable=False),
+    Column('generation', BigInteger, nullable=False, server_default='0'),
+    Column('failed_at', Float, nullable=False), schema=dataset_schema)
+Index('ix_link_failure_generation', link_failures.c.job_id, link_failures.c.generation, link_failures.c.object_seq)
 
 nemo_scan_rounds = Table('nemo_scan_rounds', metadata,
     Column('id', BigInteger().with_variant(Integer, 'sqlite'), primary_key=True, autoincrement=True),

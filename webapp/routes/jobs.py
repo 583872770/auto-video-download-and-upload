@@ -101,9 +101,8 @@ def register_jobs(app, store, settings, preflight):
         jobs.update(identity, data, config)
         return jsonify(get(identity))
 
-    @app.get('/api/jobs/videos')
     @app.get('/api/jobs/<identity>/videos')
-    def job_videos(identity=None):
+    def job_videos(identity):
         from webapp.tasks.video.videos import page
         return jsonify(page(store, identity, query=request.args.get('q', ''),
             search=request.args.get('search', 'video_id'), status=request.args.get('status'),

@@ -57,7 +57,11 @@ def delete_job(db, store, job, confirmation):
     return not job['total'] and finish(db, identity)
 
 
-def requeue_failed(db, job_id, file_seq=None):
+def requeue_failed(db, job, file_seq=None):
+    from webapp.tasks.datasets.link_imports import retry_link_failures
+    job_id = job['id']
+    if job['source_type'] == 'links':
+        return retry_link_failures(db, job, file_seq)
     # 新一轮领取重新计数和分配实例。按任务和失败状态过滤，保护在途文件和已交付记录。
     failed = objects.update().where(objects.c.job_id == job_id, objects.c.state == 'failed')
     if file_seq is not None:
@@ -80,7 +84,7 @@ def retry_files(db, job, file_seq=None):
         raise Conflict('当前任务状态无法重试文件。')
     require_current_layout(db, job)
     # 调用方持有任务行锁，和文件结算采用相同的锁序，避免重复重试时重复扣减失败数。
-    count = requeue_failed(db, job['id'], file_seq) if job['failed'] else 0
+    count = requeue_failed(db, job, file_seq) if job['failed'] else 0
     if not count:
         raise Conflict('该文件不在当前任务的失败队列中，请刷新文件清单。')
     # 已结束的失败任务恢复到传输阶段。正在扫描的任务继续使用原游标和租约。

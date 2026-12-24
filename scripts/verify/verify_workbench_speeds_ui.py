@@ -66,12 +66,8 @@ def main():
                     job = dict(id=identity + '-job', name='速度图测试任务', customer='测试客户',
                                queued=1, running=len(active), succeeded=0, failed=0, state='queued')
                     if state['source'] == 'huggingface':
-                        preview = 'job_id=fixture-hf' in route.request.url
                         paused = state['mode'] == 'paused'
-                        if paused and not preview:
-                            route.fulfill(json=dict(selected_job_id=None, job=None, online=True,
-                                                    paused=True, running=0, queued=0, error='', session=None))
-                            return
+                        # 暂停领取保留实例的任务选择，与当前工作台数据合同一致。
                         dataset = dict(id='fixture-hf', task_type='huggingface', customer='测试客户',
                                        name='数据集速度图', source='fixture/bucket', state='transferring',
                                        storage_mode='test', selected_here=True, in_flight=False, stopping=False,
@@ -79,7 +75,7 @@ def main():
                         dataset_metrics = dict(download_bps=None, output_mbps=None) if paused else dict(
                             download_bps=12_000_000, output_mbps=24, session_bytes_exact='1200000000')
                         lock = None if paused else dict(job_id=dataset['id'], reason='active')
-                        route.fulfill(json=dict(selected_job_id=None, job=None, dataset=dataset,
+                        route.fulfill(json=dict(selected_job_id=dataset['id'], job=None, dataset=dataset,
                                                 selection_lock=lock, dataset_metrics=dataset_metrics, online=True,
                                                 paused=True, running=0, queued=0, error='', session=None))
                         return
@@ -181,7 +177,7 @@ def main():
                 expect(page.get_by_role('heading', name='数据集处理进度')).to_be_visible()
                 chart = page.locator('section').filter(
                     has=page.get_by_role('heading', name='近 24 小时平均交付速度', exact=True))
-                expect(chart).to_contain_text('beta · Hugging Face')
+                expect(chart).to_contain_text('beta · 数据集')
                 expect(page.locator('.delivery-column').last).to_have_attribute(
                     'title', re.compile('12 Mbps.*2 个文件'))
                 expect(panel).to_be_visible()

@@ -213,7 +213,8 @@ def task_details(db, ids):
     result = {i: {'requirements': [], 'status': 'pending'} for i in ids}
     if not ids:
         return result
-    for row in db.execute(select(runs).where(runs.c.task_id.in_(ids))).mappings():
+    fields = (runs.c.task_id, runs.c.status, runs.c.version, runs.c.test_mode)
+    for row in db.execute(select(*fields).where(runs.c.task_id.in_(ids))).mappings():
         result[row['task_id']].update(status=row['status'], version=row['version'], test_mode=bool(row['test_mode']))
     for row in db.execute(select(requirements).where(requirements.c.task_id.in_(ids))).mappings():
         result[row['task_id']]['requirements'].append(dict(row))

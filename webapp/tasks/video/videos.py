@@ -64,36 +64,25 @@ def candidates(identity, *, query='', search='video_id', status=None, delivery_s
         raise ValueError('不支持的交付状态。')
     download_order = DownloadedAt()
     dated = status in (None, 'succeeded')
-    # SQLite 的样本筛选从小表定位任务，避免优化器改走下载动作索引。
-    action = tasks.c.action.concat('') if samples_only and not mysql else tasks.c.action
+    job, action = tasks.c.batch_id, tasks.c.action
+    if samples_only and not mysql:
+        # SQLite 未统计索引分布时容易顺扫整批视频，保留按样本主键回查的路径。
+        job, action = job.concat(''), action.concat('')
     statement = select(tasks.c.id, tasks.c.seq, download_order.label('download_order')).where(
-        action == 'download',
+        job == identity, action == 'download',
         tasks.c.status == status if status else tasks.c.status != 'removed')
-    if identity:
-        statement = statement.where(tasks.c.batch_id == identity)
-    else:
-        statement = statement.join(download_lists, download_lists.c.id == tasks.c.batch_id).outerjoin(
-            job_profiles, job_profiles.c.id == tasks.c.batch_id).where(
-                (job_profiles.c.deleted == 0) | job_profiles.c.id.is_(None))
     if not query and not samples_only:
-        # 默认读索引前端的一页。无下载时间的状态筛选复用现有状态索引。
-        if identity:
-            index = 'ix_tasks_job_downloaded' if dated else 'ix_tasks_batch_ready'
-        else:
-            index = 'ix_tasks_action_downloaded' if dated else 'ix_tasks_status_seq'
-            statement = statement.prefix_with('STRAIGHT_JOIN', dialect='mysql')
+        # 默认页按下载时间读取，其他状态按任务和状态定位后按序号翻页。
+        index = 'ix_tasks_job_downloaded' if dated else 'ix_tasks_batch_ready'
         statement = statement.with_hint(tasks, 'FORCE INDEX (' + index + ')', dialect_name='mysql')
     if samples_only:
-        # Drive this bounded view from the small retained-sample table; no
-        # per-row correlated file lookup through millions of queued tasks.
-        kept = select(test_samples.c.task_id).where(test_samples.c.state == 'ready')
-        if identity:
-            kept = kept.where(test_samples.c.job_id == identity)
+        kept = select(test_samples.c.task_id).where(
+            test_samples.c.job_id == identity, test_samples.c.state == 'ready')
         statement = statement.where(tasks.c.id.in_(kept))
     if query:
         if search == 'video_id':
             statement = statement.where(tasks.c.video_id == query).with_hint(
-                tasks, 'FORCE INDEX (' + ('ix_tasks_job_video' if identity else 'ix_tasks_video') + ')', dialect_name='mysql')
+                tasks, 'FORCE INDEX (ix_tasks_job_video)', dialect_name='mysql')
         elif mysql:
             # ngram supports Chinese titles as well as Latin text. This is keyword
             # search, deliberately separate from exact, case-sensitive IDs.
@@ -127,30 +116,29 @@ def candidates(identity, *, query='', search='video_id', status=None, delivery_s
     return statement.order_by(*ordering).limit(PAGE_SIZE + 1)
 
 
-def page(store, identity=None, *, query='', search='video_id', status=None, delivery_status=None, cursor=None, samples_only=False):
+def page(store, identity, *, query='', search='video_id', status=None, delivery_status=None, cursor=None, samples_only=False):
     statement = candidates(identity, query=query, search=search, status=status,
         delivery_status=delivery_status, cursor=parse_cursor(cursor) if cursor is not None else None,
         mysql=store.db.mysql, samples_only=samples_only)
     with store.connect() as db:
         # A list read only needs existence/deletion checks, never the job's live
         # execution summary, import history or row locks used by editing APIs.
-        exists = not identity or db.execute(select(download_lists.c.id).outerjoin(
+        exists = db.execute(select(download_lists.c.id).outerjoin(
             job_profiles, job_profiles.c.id == download_lists.c.id).where(
                 download_lists.c.id == identity,
                 (job_profiles.c.deleted == 0) | job_profiles.c.id.is_(None))).first()
         if not exists:
             raise NotFound('任务不存在或已删除。')
         found = db.execute(statement).all()
+        if not found:
+            return dict(items=[], next_cursor=None)
         times = {row.id: public_download_time(row.download_order) for row in found[:PAGE_SIZE]}
         ids = list(times)
         rows = {row['id']: row for row in db.execute(
-            select(*LIST_FIELDS).where(tasks.c.id.in_(ids))).mappings()} if ids else {}
+            select(*LIST_FIELDS).where(tasks.c.id.in_(ids))).mappings()}
         delivery = task_details(db, ids)
-        job_ids = {row['batch_id'] for row in rows.values()}
-        job_names = {row.id: f'{row.customer} / {row.name}' for row in db.execute(select(
-            download_lists.c.id, download_lists.c.customer, download_lists.c.name).where(download_lists.c.id.in_(job_ids)))} if job_ids else {}
         kept = {row[0] for row in db.execute(select(test_samples.c.task_id).where(
-            test_samples.c.task_id.in_(ids), test_samples.c.state == 'ready'))} if ids else set()
+            test_samples.c.task_id.in_(ids), test_samples.c.state == 'ready'))}
         artifact_ids = {r['artifact_id'] for d in delivery.values() for r in d['requirements'] if r.get('artifact_id')}
         available = {row[0] for row in db.execute(select(delivery_artifacts.c.task_id).where(
             delivery_artifacts.c.id.in_(artifact_ids), delivery_artifacts.c.available == 1,
@@ -158,7 +146,7 @@ def page(store, identity=None, *, query='', search='video_id', status=None, deli
     items = store.decode_many(rows[key] for key in ids if key in rows)
     last = found[PAGE_SIZE - 1] if len(found) > PAGE_SIZE else None
     return dict(items=[{**item, 'downloaded_at': times[item['id']],
-        'delivery': delivery[item['id']], 'job_name': job_names.get(item['batch_id'], ''),
+        'delivery': delivery[item['id']],
         'file_state': ('sample' if item['id'] in kept else 'stored' if item['id'] in available else
             'cleaned' if delivery[item['id']].get('test_mode') and any(r['status'] == 'done' for r in delivery[item['id']]['requirements']) else 'none')}
         for item in items],

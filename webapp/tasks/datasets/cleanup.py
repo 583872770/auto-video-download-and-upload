@@ -14,6 +14,7 @@ from sqlalchemy import select
 
 from webapp.database import batches, dataset_cleanup as queue, dataset_job_profiles as profiles
 from webapp.database import dataset_file_runs, dataset_jobs as jobs, dataset_objects as objects, instances, settings
+from webapp.database import link_failures, link_manifest_chunks as manifests
 from webapp.fleet import ONLINE_SECONDS, database_time
 from webapp.tasks.datasets.metrics import session_prefix
 from webapp.tasks.datasets.sources import dataset_source
@@ -80,16 +81,31 @@ def finish(db, job_id):
     # 任务行已被调用方锁定，且已标记删除。每次只清理一批，提交后再继续，避免长事务阻塞其他任务。
     file_ids = db.execute(select(objects.c.seq).where(objects.c.job_id == job_id)
                           .order_by(objects.c.state, objects.c.seq).limit(PURGE_BATCH_SIZE)).scalars().all()
-    done, scans_removed = False, 0
+    done, scans_removed, removed = False, 0, 0
+    is_link = db.execute(select(jobs.c.source_type).where(jobs.c.id == job_id)).scalar() == 'links'
     if file_ids:
         db.execute(dataset_file_runs.delete().where(dataset_file_runs.c.object_seq.in_(file_ids)))
         db.execute(objects.delete().where(objects.c.seq.in_(file_ids)))
     if len(file_ids) < PURGE_BATCH_SIZE:
-        done, scans_removed = nemo_scan.purge(db, job_id, PURGE_BATCH_SIZE)
+        failure_ids = db.execute(select(link_failures.c.object_seq).where(link_failures.c.job_id == job_id)
+                                 .order_by(link_failures.c.object_seq).limit(PURGE_BATCH_SIZE)).scalars().all()
+        if failure_ids:
+            db.execute(dataset_file_runs.delete().where(dataset_file_runs.c.object_seq.in_(failure_ids)))
+            db.execute(link_failures.delete().where(link_failures.c.job_id == job_id,
+                                                    link_failures.c.object_seq.in_(failure_ids)))
+        else:
+            chunks = db.execute(select(manifests.c.chunk_no, manifests.c.row_count).where(
+                manifests.c.job_id == job_id).order_by(manifests.c.chunk_no).limit(2)).all()
+            if chunks:
+                removed = sum(chunk.row_count for chunk in chunks)
+                db.execute(manifests.delete().where(manifests.c.job_id == job_id,
+                    manifests.c.chunk_no.in_([chunk.chunk_no for chunk in chunks])))
+            else:
+                done, scans_removed = nemo_scan.purge(db, job_id, PURGE_BATCH_SIZE)
     if not done:
         # 与本批删除一起提交。失败回滚或切换实例后，页面仍只显示已提交的数量。
         cursor = json.loads(db.execute(select(jobs.c.cursor).where(jobs.c.id == job_id)).scalar_one() or '{}')
-        cursor['files_removed'] = cursor.get('files_removed', 0) + len(file_ids)
+        cursor['files_removed'] = cursor.get('files_removed', 0) + (removed if is_link else len(file_ids))
         cursor['scans_removed'] = cursor.get('scans_removed', 0) + scans_removed
         db.execute(jobs.update().where(jobs.c.id == job_id).values(cursor=json.dumps(cursor)))
         return False

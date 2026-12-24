@@ -55,6 +55,9 @@ class JobVideoTests(unittest.TestCase):
     def search(self, job, **params):
         return self.client.get(f'/api/jobs/{job}/videos', query_string=params)
 
+    def test_global_video_endpoint_is_removed(self):
+        self.assertEqual(self.client.get('/api/jobs/videos').status_code, 404)
+
     def test_exact_id_ignores_titles_other_jobs_and_wildcards(self):
         job = self.create_job('npNnbj46_ik\nnpNnbj46Xik\nnpnnbj46_ik')
         self.create_job('npNnbj46_ik', name='Other customer task')
@@ -102,7 +105,9 @@ class JobVideoTests(unittest.TestCase):
         finally:
             event.remove(self.store.db.engine, 'before_cursor_execute', capture)
         self.assertEqual(len(first['items']), 50)
-        self.assertFalse(any('tasks.payload' in s for s in statements), statements)
+        self.assertNotIn('job_name', first['items'][0])
+        for column in ('tasks.payload', 'delivery_runs.spec', 'download_lists.name', 'download_lists.customer'):
+            self.assertFalse(any(column in s for s in statements), statements)
         task_reads = [s for s in statements if '\nFROM tasks' in s]
         self.assertEqual(len(task_reads), 2, statements)
         self.assertTrue(task_reads[0].startswith('SELECT tasks.id, tasks.seq'), task_reads[0])
@@ -148,7 +153,7 @@ class JobVideoTests(unittest.TestCase):
         self.assertEqual([int(row['video_id']) for row in items], [0, 3, 2, 1, 7, 6, 5, 4])
         self.assertEqual(items[0]['downloaded_at'], int(datetime.fromisoformat(recent_time).timestamp()))
         self.assertTrue(all(row['downloaded_at'] is None for row in items[4:]))
-        self.assertEqual(self.client.get('/api/jobs/videos').json['items'][0]['video_id'], '00000000008')
+        self.assertEqual(self.search(other).json['items'][0]['video_id'], '00000000008')
         self.assertIsNone(self.search(job, status='failed').json['items'][0]['downloaded_at'])
         for cursor in ('1', '[1,true]', '[[],1]', '[null,0]', ''):
             self.assertEqual(self.search(job, cursor=cursor).status_code, 400)

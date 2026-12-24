@@ -55,7 +55,7 @@ try:
         context.add_cookies([dict(name=cookie, value=fixture.client.get_cookie(cookie).value, url=base)])
         page = context.new_page();page.on('pageerror', lambda error: errors.append(str(error)))
         page.on('dialog', lambda dialog: (native_dialogs.append(dialog.type), dialog.dismiss()))
-        page.goto(base + '/jobs?view=videos')
+        page.goto(base + f'/jobs/{job}?tab=videos')
         more = page.get_by_role('button', name='更多任务操作', exact=True)
         more.click()
         expect(page.locator('.header-more-menu')).to_be_visible()
@@ -138,7 +138,7 @@ try:
 
         for width in (1440, 390):
             page.set_viewport_size(dict(width=width, height=1000))
-            page.goto(base + '/jobs?view=videos')
+            page.goto(base + f'/jobs/{job}?tab=videos')
             page.get_by_role('button', name='查看结果 / 文件', exact=True).click()
             expect(result).to_be_visible()
             page.screenshot(path=str(output / f'preview-{width}.png'), animations='disabled')

@@ -9,6 +9,7 @@ from sqlalchemy import func, select
 from webapp.database import dataset_file_runs, dataset_objects as objects, download_instance_tasks as assignments
 from webapp.database import dataset_jobs as jobs
 from webapp.database import dataset_delivery_receipts as receipts
+from webapp.database import link_failures
 from webapp.tasks.datasets.metrics import DownloadMeter
 from webapp.fleet import database_time
 
@@ -93,15 +94,44 @@ def file_records(*, include_logs=False):
     return select(*columns).select_from(source)
 
 
-def file_page(db, store, identity, state, requested_page, now, page_size=50):
+def failure_rows(db, identity, failures):
+    from webapp.tasks.datasets.link_imports import manifest_records
+    records = manifest_records(db, identity, (failure.object_seq for failure in failures))
+    for failure in failures:
+        item = records[failure.object_seq]
+        yield dict(seq=failure.object_seq, path=item['path'], size=0,
+            source_meta=json.dumps(dict(line=item['line'], size_estimated=True)), state='failed',
+            instance_id=failure.instance_id, attempts=failure.attempts, error=failure.error,
+            owner=None, lease_until=0, available_at=0, started_at=None, finished_at=failure.failed_at,
+            logs=json.dumps([dict(time=failure.failed_at, message='文件处理失败。', level='error',
+                                  details=failure.error)], ensure_ascii=False))
+
+
+def file_page(db, store, identity, state, requested_page, now, page_size=50, before=None):
     predicate = (objects.c.job_id == identity) & (objects.c.state == state)
-    # 直链清单导入时已确定总数，待领页直接读取同一快照的任务计数，避免逐次遍历千万行。
-    queued = None
-    if state == 'queued':
-        queued = db.execute(select(jobs.c.total - jobs.c.completed - jobs.c.failed - jobs.c.busy)
-                            .where(jobs.c.id == identity, jobs.c.source_type == 'links')).scalar()
-    total = queued if queued is not None else db.execute(
-        select(func.count()).select_from(objects).where(predicate)).scalar_one()
+    job = db.execute(select(jobs.c.total, jobs.c.completed, jobs.c.failed, jobs.c.busy, jobs.c.cursor)
+                     .where(jobs.c.id == identity, jobs.c.source_type == 'links')).first()
+    if job and state == 'failed':
+        from webapp.tasks.datasets.link_imports import failure_generation
+        f = link_failures.c
+        query = select(link_failures).where(f.job_id == identity, f.generation == failure_generation(job.cursor))
+        if before is not None:
+            query = query.where(f.object_seq < before)
+        failures = db.execute(query.order_by(f.object_seq.desc()).limit(page_size + 1)).all()
+        rows = list(failure_rows(db, identity, failures[:page_size]))
+        return dict(items=list(file_history(store, rows, now)), page=requested_page,
+                    total_pages=(job.failed + page_size - 1) // page_size, total=job.failed,
+                    next_before=rows[-1]['seq'] if len(failures) > page_size else None)
+    if job and state in ('queued', 'complete'):
+        if state == 'queued':
+            total = job.total - job.completed - job.failed - job.busy
+            order = (objects.c.seq,)
+        else:
+            total = job.completed
+            order = (dataset_file_runs.c.finished_at.desc(), objects.c.seq.desc())
+        rows = db.execute(file_records().where(predicate).order_by(*order).limit(page_size)).mappings().all()
+        return dict(items=list(file_history(store, rows, now)), page=1, total_pages=int(total > 0), total=total)
+    total = job.busy if job else db.execute(select(func.count()).select_from(objects).where(predicate)).scalar_one()
     total_pages = (total + page_size - 1) // page_size
     page = min(requested_page, max(total_pages, 1))
     offset = (page - 1) * page_size
@@ -125,13 +155,6 @@ def file_page(db, store, identity, state, requested_page, now, page_size=50):
         fetched = db.execute(file_records().where(objects.c.seq.in_(page_ids))).mappings()
         by_id = {row['seq']: row for row in fetched}
         rows = [by_id[seq] for seq in page_ids]
-    elif queued is not None:
-        # 直链按清单序号倒序分页，只对当页文件读取日志和回执。
-        selected = (select(objects.c.seq).where(predicate).order_by(objects.c.seq.desc())
-                    .limit(page_size).offset(offset).subquery())
-        rows = db.execute(file_records().join(selected, selected.c.seq == objects.c.seq)
-                          .order_by(selected.c.seq.desc())).mappings().all()
-        samples = {}
     else:
         # 先排序文件序号和时间，再展开路径、失败原因和交付回执，缩小排序的数据量。
         started_at = dataset_file_runs.c.started_at

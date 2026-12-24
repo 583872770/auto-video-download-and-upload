@@ -21,7 +21,19 @@ interface DatasetCapacity {
   effective_limit: number;
   inflight: number;
   memory_limited: boolean;
+  live?: boolean;
+  limit_reason?: string;
 }
+
+const linkReasons: Record<string, string> = {
+  ramp: '有足够的待领文件且资源充足时，并发会逐步提高。',
+  memory: '当前可用内存偏低，内存恢复后会逐步提高并发。',
+  cpu: '近期 CPU 使用率较高，暂时限制并发。',
+  io: '近期磁盘读写压力较高，暂时限制并发。',
+  disk: '近期磁盘空间不足，暂时限制并发。',
+  source: '近期源站请求失败，待请求恢复成功后逐步提高并发。',
+  system: '可用线程或文件句柄不足，暂时限制新领取。',
+};
 
 const props = defineProps<{ sourceType: DatasetSource }>();
 const instances = useInstances();
@@ -101,11 +113,17 @@ function setLimit(event: Event) {
           @input="setLimit"
         />
         <small id="dataset-concurrency-help">{{
-          settings.issues[key] || '实际并发受可用内存限制。'
+          settings.issues[key] ||
+          (props.sourceType === 'links'
+            ? '资源允许时逐步提高到此上限。'
+            : '实际并发受可用内存限制。')
         }}</small>
       </label>
     </div>
     <p v-if="!manual" class="muted">按当前实例的 CPU 和可用内存自动分配。</p>
+    <p v-if="props.sourceType === 'links'" class="muted">
+      根据可用内存、CPU、磁盘压力和源站响应动态调整并发。
+    </p>
     <p class="muted">保存后按新上限领取文件。调低上限时，在途文件继续处理。</p>
   </section>
   <section v-if="props.sourceType === 'nemo'" class="card">
@@ -127,7 +145,9 @@ function setLimit(event: Event) {
         }}</strong>
       </div>
       <div>
-        <small>当前有效上限</small>
+        <small>{{
+          props.sourceType === 'links' && capacity?.live === false ? '预计启动上限' : '当前有效上限'
+        }}</small>
         <strong>{{ online ? (capacity?.effective_limit ?? '—') : '—' }}</strong>
       </div>
       <div>
@@ -137,14 +157,23 @@ function setLimit(event: Event) {
     </div>
     <p v-if="unavailable || !online" class="muted">当前运行数据暂不可用。</p>
     <template v-else-if="capacity">
-      <p v-if="capacity.memory_limited" class="muted">受当前内存预算限制，有效上限已降低。</p>
-      <p v-if="capacity.inflight > capacity.effective_limit" class="muted">
-        {{
-          capacity.effective_limit === 0
-            ? '正在收尾在途文件。重新开启下载后才会领取新文件。'
-            : '在途文件正在收尾。数量降到有效上限以下后，才可领取新文件。'
-        }}
-      </p>
+      <template v-if="props.sourceType === 'links'">
+        <p v-if="!capacity.live" class="muted">暂无实时调度数据，启动上限按当前资源估算。</p>
+        <p v-if="capacity.limit_reason" class="muted">{{ linkReasons[capacity.limit_reason] }}</p>
+      </template>
+      <p v-else-if="capacity.memory_limited" class="muted">受当前内存预算限制，有效上限已降低。</p>
+      <template v-if="capacity.live !== false && capacity.inflight > capacity.effective_limit">
+        <p v-if="props.sourceType === 'links'" class="muted">
+          在途文件继续处理。有可用名额后才会领取新文件。
+        </p>
+        <p v-else class="muted">
+          {{
+            capacity.effective_limit === 0
+              ? '正在收尾在途文件。重新开启下载后才会领取新文件。'
+              : '在途文件正在收尾。数量降到有效上限以下后，才可领取新文件。'
+          }}
+        </p>
+      </template>
     </template>
   </section>
 </template>

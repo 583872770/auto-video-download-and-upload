@@ -76,7 +76,8 @@ function filter() {
   selected.value = [];
   void refresh();
 }
-watch([() => props.job.id, () => props.job.total], filter, { immediate: true });
+// 首次加载由轮询负责，任务或总数变化时才重置分页。
+watch([() => props.job.id, () => props.job.total], filter);
 async function mutate(path: string, body: unknown, message: string) {
   if (busy.value || !editable.value) return;
   busy.value = true;

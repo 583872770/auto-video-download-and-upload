@@ -19,8 +19,6 @@ export interface VideoTask {
   status: string;
   downloaded_at?: number | null;
   instance_id: string;
-  batch_id: string;
-  job_name?: string;
   file_state?: 'sample' | 'stored' | 'cleaned' | 'none';
   error: string;
   progress?: {

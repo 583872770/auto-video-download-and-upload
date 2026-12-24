@@ -211,16 +211,16 @@ class SampleTests(unittest.TestCase):
             self.assertEqual(client.post(action, json=dict(action='delete', revision=1, confirmed=True), headers=headers).status_code, 403)
             self.assertEqual(client.post(action, json=dict(action='accept', revision=1), headers=headers).status_code, 403 if role == 'viewer' else 200)
 
-    def test_global_exact_id_sample_filter_and_small_batch_queries(self):
+    def test_job_exact_id_sample_filter_and_small_batch_queries(self):
         self.storage = {'storage_mode': 'test'}
         job = self.create(['metadata'])
         task, _ = self.execute()
-        response = self.client.get('/api/jobs/videos?q=npNnbj46_ik&samples_only=1')
+        response = self.client.get(f'/api/jobs/{job}/videos?q=npNnbj46_ik&samples_only=1')
         self.assertEqual(response.status_code, 200, response.json)
         self.assertEqual([r['id'] for r in response.json['items']], [task['id']])
         self.assertEqual(response.json['items'][0]['file_state'], 'sample')
-        self.assertEqual(self.client.get('/api/jobs/videos?q=wrong').status_code, 400)
-        self.assertEqual(self.client.get('/api/jobs/videos?q=NpNnbj46_ik').json['items'], [])
+        self.assertEqual(self.client.get(f'/api/jobs/{job}/videos?q=wrong').status_code, 400)
+        self.assertEqual(self.client.get(f'/api/jobs/{job}/videos?q=NpNnbj46_ik').json['items'], [])
 
     def test_observation_http_events_separate_from_final_success(self):
         self.storage = {'storage_mode': 'test'}

@@ -1,5 +1,6 @@
 """直链清单、实例准入、流式下载和交付回执。"""
 from concurrent.futures import ThreadPoolExecutor
+import errno
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -8,11 +9,11 @@ from threading import Thread
 import unittest
 from unittest.mock import patch
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from tests import test_mysql, test_scale
 from tests.test_datasets import start_dataset, workbench_action
-from webapp.database import dataset_delivery_receipts, dataset_objects
+from webapp.database import dataset_delivery_receipts, dataset_objects, dataset_jobs, link_failures, link_manifest_chunks
 from webapp.tasks.datasets.activity import file_records
 from webapp.tasks.datasets import link_imports
 from webapp.tasks.datasets.sources import links
@@ -24,7 +25,13 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        if self.path.startswith('/go'):
+        if self.path.startswith('/redirect-error'):
+            self.send_response(302)
+            self.send_header('Location', '/bad-gateway?signature=private-redirect')
+        elif self.path.startswith('/bad-gateway'):
+            self.send_response(502)
+            self.send_header('Retry-After', '120')
+        elif self.path.startswith('/go'):
             self.send_response(302)
             self.send_header('Location', '/content')
         elif self.path == '/page':
@@ -124,12 +131,13 @@ class LinkContract:
         self.assertEqual(self.publish(token).status_code, 201)
         link_imports.clean_expired(self.store, seconds=10)
         with self.store.connect() as db:
-            self.assertIsNone(db.execute(select(link_imports.keys)).first())
             self.assertIsNone(db.execute(select(link_imports.uploads)).first())
-            names = db.execute(select(dataset_objects.c.path)).scalars()
+            payloads = db.execute(select(link_manifest_chunks.c.payload).where(
+                link_manifest_chunks.c.job_id == token).order_by(link_manifest_chunks.c.chunk_no)).scalars().all()
+            names = [row['path'] for payload in payloads for row in link_imports.link_manifest.decoded_chunk(payload)]
             self.assertEqual(len({name.casefold() for name in names}), 11001)
         page = self.client.get(f'{self.endpoint}/{token}/objects?state=queued').json
-        self.assertEqual((page['total'], page['items'][0]['source_line']), (11001, 11002))
+        self.assertEqual((page['total'], page['items']), (11001, []))
 
     def test_partial_import_cannot_publish_or_overwrite(self):
         first = '\ufeffhttps://example.org/测试\n\n'.encode()
@@ -150,7 +158,7 @@ class LinkContract:
         link_imports.clean_expired(self.store)
         with self.store.connect() as db:
             self.assertIsNone(db.execute(select(dataset_objects)).first())
-            self.assertIsNone(db.execute(select(link_imports.keys)).first())
+            self.assertIsNone(db.execute(select(link_manifest_chunks)).first())
 
     def test_compressed_upload_stages_until_background_submit_and_recovers(self):
         from webapp.tasks.datasets.link_imports import process_next
@@ -197,10 +205,12 @@ class LinkContract:
         self.assertEqual(state,'published')
         detail=self.client.get('/api/jobs/'+token)
         self.assertEqual((detail.json['state'],detail.json['total']),('draft',len(urls)))
+        link_imports.clean_expired(self.store, seconds=10)
         with self.store.connect() as db:
-            self.assertIsNone(db.execute(select(link_imports.chunks.c.start_byte).where(
-                link_imports.chunks.c.import_id==db.execute(select(link_imports.uploads.c.id).where(
-                    link_imports.uploads.c.job_id==token)).scalar())).first())
+            self.assertIsNone(db.execute(select(link_imports.chunks.c.start_byte)).first())
+            self.assertEqual(sum(db.execute(select(link_manifest_chunks.c.row_count).where(
+                link_manifest_chunks.c.job_id == token).order_by(link_manifest_chunks.c.chunk_no)).scalars()),
+                len(urls))
 
     def test_batch_import_draft_and_concurrent_claims(self):
         text = '\ufeff' + '\r\n'.join(f'https://example.org/file.bin?id={i}' for i in range(100))
@@ -215,14 +225,51 @@ class LinkContract:
         self.assertIsNone(claim(self.store, identity))
         with self.store.connect() as db:
             rows = db.execute(select(dataset_objects)).mappings().all()
-        self.assertEqual(len({r['path'] for r in rows}), 100)
-        self.assertEqual({r['url'] for r in rows}, set(text.lstrip('\ufeff').splitlines()[:100]))
+            payloads = db.execute(select(link_manifest_chunks.c.payload).where(
+                link_manifest_chunks.c.job_id == identity).order_by(link_manifest_chunks.c.chunk_no)).scalars().all()
+        self.assertEqual(rows, [])
+        records = [record for payload in payloads for record in link_imports.link_manifest.decoded_chunk(payload)]
+        self.assertEqual(len({r['path'] for r in records}), 100)
+        self.assertEqual({r['url'] for r in records}, set(text.lstrip('\ufeff').splitlines()[:100]))
         self.assertEqual(start_dataset(self, identity, self.headers).status_code, 200)
         with ThreadPoolExecutor(max_workers=4) as pool:
             claimed = list(pool.map(lambda _: claim(self.store, identity), range(8)))
         self.assertEqual(len({row[1]['seq'] for row in claimed}), 8)
         self.assertEqual(workbench_action(self, identity, 'pause', self.headers).status_code, 200)
         self.assertIsNone(claim(self.store, identity))
+
+    def test_link_queue_stays_bounded_and_refills_from_manifest(self):
+        base = self.serve_files()
+        payload = ('\n'.join(f'{base}/file-{number}.bin' for number in range(12)) + '\n').encode()
+        token = self.begin(len(payload))
+        self.assertEqual(self.send(token, 0, payload).status_code, 200)
+        self.assertEqual(self.publish(token).status_code, 201)
+        self.assertEqual(start_dataset(self, token, self.headers).status_code, 200)
+        with patch.object(link_imports, 'QUEUE_HIGH_WATER', 5), \
+                patch.object(link_imports, 'QUEUE_LOW_WATER', 3), \
+                patch.object(link_imports, 'QUEUE_BATCH', 2):
+            first = claim(self.store, token)
+            self.assertIsNotNone(first)
+            with self.store.connect() as db:
+                counts = dict(db.execute(select(dataset_objects.c.state, func.count()).where(dataset_objects.c.job_id == token)
+                    .group_by(dataset_objects.c.state)).all())
+            self.assertEqual(counts, {'queued': 4, 'running': 1})
+            for _ in range(3):
+                item = claim(self.store, token)
+                run_one(self.store, lambda: ({'proxy_mode': 'direct'}, self.root), item)
+            with self.store.connect() as db:
+                before = db.execute(select(func.sum(
+                    link_manifest_chunks.c.queued_offset)).where(link_manifest_chunks.c.job_id == token)).scalar_one()
+            self.assertEqual(before, 5)
+            next_item = claim(self.store, token)
+            self.assertIsNotNone(next_item)
+            with self.store.connect() as db:
+                after = db.execute(select(func.sum(
+                    link_manifest_chunks.c.queued_offset)).where(link_manifest_chunks.c.job_id == token)).scalar_one()
+                counts = dict(db.execute(select(dataset_objects.c.state, func.count()).where(dataset_objects.c.job_id == token)
+                    .group_by(dataset_objects.c.state)).all())
+            self.assertEqual(after, 8)
+            self.assertLessEqual(sum(counts.values()), 8)
 
     def test_invalid_line_does_not_create_partial_job(self):
         for url in ('ftp://example.org/file', 'https://foo:pass@example.org/file', 'not a url',
@@ -242,12 +289,10 @@ class LinkContract:
         url = prefix + '签' * (8192 - len(prefix))
         identity = self.create(url)
         with self.store.connect() as db:
-            row = db.execute(select(dataset_objects)).mappings().one()
-            for logs in (False, True):
-                record = db.execute(file_records(include_logs=logs)).mappings().one()
-                self.assertNotIn('url', record)
-                self.assertEqual(json.loads(record['source_meta']), {'line': 1, 'size_estimated': True})
-        self.assertEqual(row['url'], url)
+            row = db.execute(select(link_manifest_chunks.c.payload).where(
+                link_manifest_chunks.c.job_id == identity)).scalar_one()
+        manifest = list(link_imports.link_manifest.decoded_chunk(row))
+        self.assertEqual(manifest[0]['url'], url)
         page = self.client.get(f'{self.endpoint}/{identity}/objects?state=queued')
         self.assertEqual(page.status_code, 200)
         self.assertNotIn('signature=', page.text)
@@ -263,7 +308,8 @@ class LinkContract:
             previous = identity
             work = claim(self.store, identity)
             seen = []
-            run_one(self.store, lambda: ({'proxy_mode': 'direct'}, self.root), work, received=seen.append)
+            result = run_one(self.store, lambda: ({'proxy_mode': 'direct'}, self.root), work, received=seen.append)
+            self.assertEqual(result, 'ok')
             detail = self.client.get('/api/jobs/' + identity).json
             self.assertEqual((detail['state'], detail['completed_bytes'], detail['total_bytes']),
                              ('complete', 7, 7), detail)
@@ -275,10 +321,78 @@ class LinkContract:
             log = self.client.get(f'{self.endpoint}/{identity}/objects/{work[1]["seq"]}/log')
             self.assertEqual(log.status_code, 200)
             self.assertNotIn('hide-me', log.text)
+            redirect = next(e for e in log.json['logs'] if 'HTTP 302' in e['message'])
+            self.assertEqual(redirect['level'], 'info')
+            self.assertIn('继续请求目标', redirect['message'])
+            self.assertTrue(any('重定向目标开始传输' in e['message'] for e in log.json['logs']))
             self.assertFalse(log.json['size_estimated'])
             self.assertEqual(log.json['source_line'], 1)
         with self.store.connect() as db:
             self.assertEqual(db.execute(select(dataset_delivery_receipts.c.size)).scalars().all(), [7, 7])
+
+    def test_disk_full_at_placeholder_commit_is_not_a_success(self):
+        job = self.create(self.serve_files() + '/file.bin', 'test')
+        self.assertEqual(start_dataset(self, job, self.headers).status_code, 200)
+        with patch('webapp.tasks.datasets.transfer.save_placeholder', side_effect=OSError(errno.ENOSPC, 'full')):
+            result = run_one(self.store, lambda: ({}, self.root), claim(self.store, job))
+        self.assertEqual(result, 'disk')
+        with self.store.connect() as db:
+            row = db.execute(select(dataset_objects.c.state, dataset_objects.c.attempts)).one()
+            self.assertEqual(tuple(row), ('queued', 0))
+            self.assertIsNone(db.execute(select(dataset_delivery_receipts)).first())
+
+    def test_gateway_retry_precedes_fresh_links_only_after_backoff(self):
+        from webapp.tasks.datasets.transfer import clock
+        base = self.serve_files()
+        job = self.create('\n'.join(base + '/' + name for name in (
+            'bad-gateway', 'redirect-error', 'fresh.bin', 'another.bin')), 'test')
+        self.assertEqual(start_dataset(self, job, self.headers).status_code, 200)
+        seqs = []
+        for stage in ('直链源站', '重定向目标'):
+            work = claim(self.store, job)
+            seqs.append(work[1]['seq'])
+            self.assertEqual(run_one(self.store, lambda: ({}, self.root), work), 'source')
+            log = self.client.get(f'{self.endpoint}/{job}/objects/{seqs[-1]}/log')
+            self.assertNotIn('private-redirect', log.text)
+            self.assertEqual(log.json['state'], 'queued')
+            self.assertGreaterEqual(log.json['retry_at'] - log.json['finished_at'], 119)
+            event = next(e for e in log.json['logs'] if 'HTTP 502' in e['message'])
+            self.assertEqual(event['level'], 'error')
+            self.assertIn(stage + '请求失败', event['message'])
+        fresh = claim(self.store, job)
+        self.assertEqual(fresh[1]['path'], 'fresh.bin')
+        run_one(self.store, lambda: ({}, self.root), fresh)
+        # 人工推进退避截止时间，第二条更早到期。原清单仍有新文件可领。
+        with self.store.connect() as db:
+            now = clock(db, self.store)
+            for i, seq in enumerate(seqs):
+                db.execute(dataset_objects.update().where(dataset_objects.c.seq == seq)
+                           .values(available_at=now - 10 - i))
+        for seq in reversed(seqs):
+            work = claim(self.store, job)
+            self.assertEqual((work[1]['seq'], work[1]['attempts']), (seq, 2))
+            run_one(self.store, lambda: ({}, self.root), work)
+        self.assertEqual(claim(self.store, job)[1]['path'], 'another.bin')
+
+    def test_redirect_target_timeout_is_not_reported_as_redirect_failure(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from webapp.tasks.datasets.activity import FileActivity
+        from webapp.tasks.datasets.errors import LinkSourceUnavailable
+        from webapp.tasks.datasets.external_log import collect
+
+        redirect = SimpleNamespace(status=302, headers={'Location': 'https://example.org/file?signature=private'})
+        timeout = links.urllib3.exceptions.ReadTimeoutError(None, '/file?signature=private', 'timeout')
+        item = dict(source_meta='{"line": 7}', url='https://example.org/a.bin')
+        activity = FileActivity()
+        with collect(activity), patch.object(links, 'request_file', side_effect=[nullcontext(redirect), timeout]):
+            with self.assertRaisesRegex(LinkSourceUnavailable, '重定向目标读取超时') as caught:
+                links.LinkSource().download({}, item, {}, None, lambda: None, lambda _: None)
+        self.assertTrue(caught.exception.retry)
+        logs = activity.snapshot()['logs']
+        self.assertEqual([e['level'] for e in logs[-2:]], ['info', 'error'])
+        self.assertIn('重定向目标读取超时', logs[-1]['message'])
+        self.assertNotIn('signature', str(logs))
 
     def test_chunked_transfer_counts_received_bytes(self):
         base = self.serve_files()
@@ -296,9 +410,167 @@ class LinkContract:
             run_one(self.store, lambda: ({}, self.root), claim(self.store, identity))
         with self.store.connect() as db:
             states = dict(db.execute(select(dataset_objects.c.path, dataset_objects.c.state)).all())
+            failed = db.execute(select(link_failures.c.object_seq, link_failures.c.error)
+                                .where(link_failures.c.job_id == identity)).all()
             self.assertIsNone(db.execute(select(dataset_delivery_receipts)).first())
-        self.assertEqual(states, {'page': 'failed', 'blocked': 'failed', 'truncated': 'queued'})
+        self.assertEqual(states, {'truncated': 'queued'})
+        self.assertEqual(len(failed), 2)
+        page = self.client.get(f'{self.endpoint}/{identity}/objects?state=failed')
+        self.assertEqual((page.status_code, page.json['total']), (200, 2))
+        exported = self.client.get(f'{self.endpoint}/{identity}/objects/export')
+        self.assertEqual(exported.status_code, 200)
+        urls = exported.text.splitlines()
+        self.assertEqual(len(urls), 2)
+        self.assertTrue(all(url.startswith(base + '/') for url in urls))
+        self.assertTrue(all('\t' not in url and 'signature' not in url for url in urls))
         self.assertEqual(list((self.root / 'out' / 'links' / identity).iterdir()), [])
+
+    def test_link_failure_bulk_retry_is_bounded_and_one_generation(self):
+        from webapp.tasks.datasets.errors import TransferError
+        from webapp.tasks.datasets.transfer import settle, transaction
+        from webapp.tasks.datasets.control import retry_files
+        identity = self.create('\n'.join(f'https://example.org/{i}.bin' for i in range(17)))
+        self.assertEqual(start_dataset(self, identity, self.headers).status_code, 200)
+        def fail_one():
+            job, item, owner = claim(self.store, identity)
+            settle(self.store, job, item, owner, TransferError('夹具失败', retry=False))
+        with patch.object(link_imports, 'QUEUE_HIGH_WATER', 5), patch.object(link_imports, 'QUEUE_LOW_WATER', 3), patch.object(link_imports, 'QUEUE_BATCH', 2):
+            for _ in range(17):
+                fail_one()
+            with transaction(self.store) as db:
+                job = db.execute(select(dataset_jobs).where(dataset_jobs.c.id == identity).with_for_update()).mappings().one()
+                self.assertEqual((job['state'], job['failed']), ('failed', 17))
+                retry_files(db, job)
+                self.assertIsNone(db.execute(select(dataset_objects.c.seq).where(dataset_objects.c.job_id == identity)).first())
+            for _ in range(17):
+                fail_one()
+                with self.store.connect() as db:
+                    self.assertLessEqual(db.execute(select(func.count()).select_from(dataset_objects)
+                        .where(dataset_objects.c.job_id == identity)).scalar(), 5)
+            self.assertIsNone(claim(self.store, identity))
+        failed = self.client.get(f'{self.endpoint}/{identity}/objects?state=failed').json
+        self.assertEqual(failed['total'], 17)
+        seq = failed['items'][0]['seq']
+        log = self.client.get(f'{self.endpoint}/{identity}/objects/{seq}/log')
+        self.assertEqual(log.status_code, 200, log.json)
+        response = self.client.post(f'{self.endpoint}/{identity}/control', headers=self.headers,
+                                   json=dict(action='retry_file', seq=seq))
+        self.assertEqual(response.status_code, 200, response.json)
+        work = claim(self.store, identity)
+        self.assertEqual((work[1]['seq'], work[1]['attempts']), (seq, 1))
+
+    def test_link_failures_cursor_and_sparse_export(self):
+        from webapp.tasks.datasets.errors import TransferError
+        from webapp.tasks.datasets.transfer import settle
+        identity = self.create('\n'.join(f'https://example.org/a{i}.dat' for i in range(113)))
+        self.assertEqual(start_dataset(self, identity, self.headers).status_code, 200)
+        for _ in range(113):
+            job, item, owner = claim(self.store, identity)
+            settle(self.store, job, item, owner, TransferError('fixture', retry=False))
+        seen, before = [], None
+        for page in range(1, 4):
+            result = self.client.get(f'{self.endpoint}/{identity}/objects?state=failed&page={page}' +
+                                     (f'&before={before}' if before else '')).json
+            seen.extend(item['seq'] for item in result['items'])
+            before = result['next_before']
+        self.assertEqual((len(seen), len(set(seen)), before), (113, 113, None))
+        exported = self.client.get(f'{self.endpoint}/{identity}/objects/export').text.splitlines()
+        self.assertEqual(len(set(exported)), 113)
+        self.assertTrue(all(url.startswith('https://example.org/') for url in exported))
+
+    def test_manifest_build_resume_keeps_seq_and_published_chunks(self):
+        from webapp.tasks.datasets.link_imports import process_next
+        identity = self.begin(len(data := ('\n'.join(f'https://example.org/{i}.bin' for i in range(6201))).encode()))
+        self.send(identity, 0, data)
+        commit = link_imports.commit_manifest_chunk
+        calls = []
+        def interrupt(*args):
+            if len(calls) == 1:
+                raise ValueError('fixture interruption')
+            commit(*args)
+            calls.append(args[3])
+        with patch.object(link_imports, 'commit_manifest_chunk', side_effect=interrupt):
+            process_next(self.store)
+        with self.store.connect() as db:
+            row = db.execute(select(link_imports.uploads).where(link_imports.uploads.c.job_id == identity)).first()
+            self.assertEqual((row.state, row.written, row.next_chunk), ('failed', 2000, 1))
+            original = db.execute(select(link_manifest_chunks.c.payload).where(link_manifest_chunks.c.job_id == identity)).scalar_one()
+        link_imports.control(self.store, '', identity, retry=True)
+        with patch.object(link_imports, 'parse_chunk', side_effect=AssertionError('must reuse sorted checkpoint')):
+            self.assertEqual(self.publish(identity).status_code, 201)
+        with self.store.connect() as db:
+            shards = db.execute(select(link_manifest_chunks).where(link_manifest_chunks.c.job_id == identity)
+                                .order_by(link_manifest_chunks.c.chunk_no)).all()
+        self.assertEqual(shards[0].payload, original)
+        seqs = [item['seq'] for shard in shards for item in link_imports.link_manifest.checked_rows(shard)]
+        self.assertEqual(seqs, list(range(row.first_seq, row.first_seq + 6201)))
+
+    def test_name_collision_with_original_suffix_and_cross_source_seq(self):
+        from webapp.tasks.datasets.object_ids import allocate
+        from webapp.tasks.datasets.transfer import transaction
+        identity = self.create('https://example.org/a.bin?1\nhttps://example.org/a.bin?2\nhttps://example.org/a_2.bin')
+        with self.store.connect() as db:
+            shard = db.execute(select(link_manifest_chunks).where(link_manifest_chunks.c.job_id == identity)).one()
+            names = [item['path'].casefold() for item in link_imports.link_manifest.checked_rows(shard)]
+        self.assertEqual(len(set(names)), 3)
+        with transaction(self.store) as db:
+            first = allocate(db, self.store, 100000000)
+            second = allocate(db, self.store, 3)
+        self.assertGreater(first, shard.last_seq)
+        self.assertEqual(second, first + 100000000)
+
+
+    def test_recent_success_retention_and_delete_keep_all_receipts(self):
+        from webapp.tasks.datasets.transfer import heartbeat, settle, transaction
+        from webapp.tasks.datasets.cleanup import finish
+        from webapp.tasks.datasets.control import delete_job
+        identity = self.create('\n'.join(f'https://example.org/{i}.bin' for i in range(610)))
+        self.assertEqual(start_dataset(self, identity, self.headers).status_code, 200)
+        held = claim(self.store, identity)
+        def success(work):
+            job, item, owner = work
+            item.update(size=7, verified_size=7, verified_md5='0' * 32)
+            settle(self.store, job, item, owner)
+        # 持有首条任务时模拟正常执行器续租，避免慢磁盘把排序断言变成租约超时测试。
+        with heartbeat(self.store, *held):
+            for _ in range(609):
+                success(claim(self.store, identity))
+            success(held)
+        with self.store.connect() as db:
+            row = db.execute(select(dataset_jobs).where(dataset_jobs.c.id == identity)).mappings().one()
+            self.assertEqual((row['state'], row['completed']), ('complete', 610))
+            self.assertLessEqual(db.execute(select(func.count()).select_from(dataset_objects)
+                .where(dataset_objects.c.job_id == identity)).scalar_one(), 599)
+            self.assertEqual(db.execute(select(func.count()).select_from(dataset_delivery_receipts)).scalar_one(), 610)
+        page = self.client.get(f'{self.endpoint}/{identity}/objects?state=complete').json
+        self.assertEqual((len(page['items']), page['total'], page['items'][0]['seq']), (50, 610, held[1]['seq']))
+        with transaction(self.store) as db:
+            delete_job(db, self.store, row, row['name'])
+        from webapp.tasks.datasets.cleanup import clean_next
+        while clean_next(self.store, lambda: ({'proxy_mode': 'direct'}, self.root)):
+            pass
+        for _ in range(10):
+            with transaction(self.store) as db:
+                if finish(db, identity):
+                    break
+        with self.store.connect() as db:
+            self.assertIsNone(db.execute(select(link_manifest_chunks).where(link_manifest_chunks.c.job_id == identity)).first())
+            self.assertEqual(db.execute(select(func.count()).select_from(dataset_delivery_receipts)).scalar_one(), 610)
+
+    def test_import_lease_lost_cannot_publish_or_write(self):
+        from webapp.tasks.datasets.transfer import transaction
+        identity = self.begin(len(data := b'https://example.org/a.bin'))
+        self.send(identity, 0, data)
+        upload, owner = link_imports.claim_chunk(self.store)
+        with transaction(self.store) as db:
+            db.execute(link_imports.uploads.update().where(link_imports.uploads.c.id == upload.id)
+                .values(owner='other-worker'))
+        self.assertFalse(link_imports.update_progress(self.store, upload, owner, lines=99))
+        with self.assertRaises(link_imports.ImportLeaseLost):
+            link_imports.commit_manifest_chunk(self.store, upload, owner, 0, 1, [b'{}'], 2)
+        with self.store.connect() as db:
+            self.assertIsNone(db.execute(select(link_manifest_chunks).where(link_manifest_chunks.c.job_id == identity)).first())
+
 
 
 class SQLiteFixture:
@@ -310,4 +582,13 @@ class LinkTests(LinkContract, SQLiteFixture, unittest.TestCase):
 
 
 class LinkMySQLTests(LinkContract, test_mysql.StandaloneMySQLFixture, unittest.TestCase):
-    pass
+    def test_first_import_after_legacy_auto_increment_uses_integer_sequences(self):
+        # 历史清单已回收，但 MySQL 仍保留较高的自增起点。首次导入应直接发布成功。
+        with self.store.connect() as db:
+            db.exec_driver_sql('ALTER TABLE dataset_objects AUTO_INCREMENT = 14375096')
+        job = self.create('https://example.org/a.bin\nhttps://example.org/b.bin')
+        with self.store.connect() as db:
+            shard = db.execute(select(link_manifest_chunks).where(link_manifest_chunks.c.job_id == job)).one()
+            rows = link_imports.link_manifest.checked_rows(shard)
+        self.assertEqual([item['seq'] for item in rows], [14375096, 14375097])
+        self.assertTrue(all(type(item['seq']) is int for item in rows))

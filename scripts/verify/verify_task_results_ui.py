@@ -36,8 +36,8 @@ try:
         cookie = fixture.app.config['SESSION_COOKIE_NAME']
         context.add_cookies([dict(name=cookie, value=fixture.client.get_cookie(cookie).value, url=url)])
         page = context.new_page();page.on('pageerror', lambda error: errors.append(str(error)))
-        page.goto(url + '/jobs?view=videos')
-        expect(page.get_by_role('heading', name='全部视频与文件')).to_be_visible()
+        page.goto(url + f'/jobs/{job}?tab=videos')
+        expect(page.get_by_role('heading', name='视频清单')).to_be_visible()
         expect(page.get_by_text('测试样本可查看', exact=True)).to_be_visible()
         expect(page.get_by_role('link', name='素材库', exact=True)).to_have_count(0)
         page.get_by_role('button', name='查看结果 / 文件', exact=True).click()

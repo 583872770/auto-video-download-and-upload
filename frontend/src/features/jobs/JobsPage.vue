@@ -1,9 +1,8 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
-import { RouterLink, useRoute, useRouter } from 'vue-router';
+import { RouterLink, useRouter } from 'vue-router';
 import ScopePanel from '../../components/ScopePanel.vue';
 import AppIcon from '../../components/AppIcon.vue';
-import GlobalVideos from './video/GlobalVideos.vue';
 import UnifiedTaskList from './UnifiedTaskList.vue';
 import LinkImportPanel from './LinkImportPanel.vue';
 import WorkspaceDialog from '../../components/WorkspaceDialog.vue';
@@ -18,13 +17,11 @@ import { taskSourceUi, type TaskSource } from './taskSourceUi';
 import { useJobList } from './store';
 
 const router = useRouter();
-const route = useRoute();
 const editable = bootstrap().role !== 'viewer';
 const administrator = !bootstrap().role || bootstrap().role === 'admin';
 const availableSources = (Object.keys(taskSourceUi) as TaskSource[]).filter(
   (source) => administrator || !taskSourceUi[source].adminOnly,
 );
-const view = computed(() => (route.query.view === 'videos' ? 'videos' : 'jobs'));
 const creating = ref(false);
 const formBusy = ref(false);
 const newType = ref<TaskSource>('youtube');
@@ -33,7 +30,7 @@ const summary = useResource<JobSummary>();
 const jobList = useJobList();
 
 usePolling(
-  computed(() => view.value === 'jobs' && !creating.value),
+  computed(() => !creating.value),
   (signal) =>
     summary.load(
       (requestSignal) => api.request('/api/jobs/summary', { signal: requestSignal }),
@@ -77,7 +74,7 @@ function closeCreate() {
       <div>
         <span class="eyebrow">CUSTOMER JOBS</span>
         <h1>任务中心</h1>
-        <p>统一管理 YouTube 和 Hugging Face 客户任务。</p>
+        <p>管理客户任务，进入任务详情查看下载清单和交付结果。</p>
       </div>
       <div class="actions">
         <RouterLink class="text-link" to="/workbench">下载工作台 ↗</RouterLink
@@ -95,46 +92,32 @@ function closeCreate() {
     />
     <SystemNotice />
     <LinkImportPanel v-if="administrator" />
-    <nav class="tabbar" aria-label="任务中心视图">
-      <button :class="{ active: view === 'jobs' }" @click="router.replace({ query: {} })">
-        任务列表
-      </button>
-      <button
-        :class="{ active: view === 'videos' }"
-        @click="router.replace({ query: { view: 'videos' } })"
-      >
-        全部视频与文件
-      </button>
-    </nav>
-    <GlobalVideos v-if="view === 'videos'" />
-    <template v-else>
-      <div class="summary-grid" id="center-cards">
-        <div class="card">
-          <small>有效 YouTube 任务</small><strong>{{ summary.data.value?.total ?? '—' }}</strong
-          ><small>未归档任务</small>
-        </div>
-        <div class="card">
-          <small>YouTube 执行中</small><strong>{{ summary.data.value?.running ?? '—' }}</strong
-          ><small>按实例独立执行</small>
-        </div>
-        <div class="card">
-          <small>YouTube 累计交付</small
-          ><strong>{{
-            summary.data.value ? formatGB(summary.data.value.file_bytes_exact) : '—'
-          }}</strong
-          ><small>含归档与删除任务的历史交付</small>
-        </div>
-        <div class="card">
-          <small>预计费用合计</small
-          ><strong>{{ summary.data.value ? '¥ ' + summary.data.value.amount : '—' }}</strong
-          ><small>单价待设置 {{ summary.data.value?.unset ?? '—' }} 单</small>
-        </div>
+    <div class="summary-grid" id="center-cards">
+      <div class="card">
+        <small>有效 YouTube 任务</small><strong>{{ summary.data.value?.total ?? '—' }}</strong
+        ><small>未归档任务</small>
       </div>
-      <p v-if="summary.error.value" role="alert" class="form-error">
-        汇总读取失败：{{ summary.error.value }}
-      </p>
-      <UnifiedTaskList :suspended="creating" />
-    </template>
+      <div class="card">
+        <small>YouTube 执行中</small><strong>{{ summary.data.value?.running ?? '—' }}</strong
+        ><small>按实例独立执行</small>
+      </div>
+      <div class="card">
+        <small>YouTube 累计交付</small
+        ><strong>{{
+          summary.data.value ? formatGB(summary.data.value.file_bytes_exact) : '—'
+        }}</strong
+        ><small>含归档与删除任务的历史交付</small>
+      </div>
+      <div class="card">
+        <small>预计费用合计</small
+        ><strong>{{ summary.data.value ? '¥ ' + summary.data.value.amount : '—' }}</strong
+        ><small>单价待设置 {{ summary.data.value?.unset ?? '—' }} 单</small>
+      </div>
+    </div>
+    <p v-if="summary.error.value" role="alert" class="form-error">
+      汇总读取失败：{{ summary.error.value }}
+    </p>
+    <UnifiedTaskList :suspended="creating" />
     <WorkspaceDialog
       v-if="creating"
       id="editor"

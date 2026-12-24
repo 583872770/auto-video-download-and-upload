@@ -12,6 +12,7 @@ import re
 import sys
 import tempfile
 import threading
+import time
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -24,6 +25,7 @@ from webapp.account_routes import PREFIX
 from webapp.browser import browser_options
 from webapp.database import instances
 from webapp.deployment import DeploymentGateway
+from webapp.tasks.datasets.capacity import Capacity, LinkCapacity
 from webapp.fleet_routes import rpc as instance_rpc
 
 
@@ -186,6 +188,25 @@ def main(*, settings_only=False):
                 expect(page.get_by_text('在途文件正在收尾。', exact=False)).to_be_visible()
                 page.unroute(capacity_endpoint)
 
+                # 切到另一个实例的直链页，通过真实 RPC 读取该实例的调度快照。
+                page.get_by_role('button', name=re.compile('^链接下载')).click()
+                expect(page.get_by_text('预计启动上限', exact=True)).to_be_visible()
+                mode.select_option('manual')
+                page.locator('[name="links_file_concurrency"]').fill('100')
+                page.get_by_role('button', name='保存到 beta').click()
+                expect(page.get_by_role('status')).to_contain_text('「beta」实例设置已保存')
+                control = LinkCapacity('fixture')
+                apps['beta'].extensions['task_store'].link_capacity = control
+                control.snapshot = (time.monotonic(), 100, Capacity(25, 'source'))
+                page.reload()
+                expect(page.get_by_text('当前有效上限', exact=True)).to_be_visible()
+                expect(page.get_by_text('近期源站请求失败', exact=False)).to_be_visible()
+                expect(page.locator('.metrics strong').nth(1)).to_have_text('25')
+                control.snapshot = (time.monotonic(), 100, Capacity(100))
+                expect(page.locator('.metrics strong').nth(1)).to_have_text('100', timeout=8000)
+                expect(page.get_by_text('近期源站请求失败', exact=False)).to_have_count(0)
+                apps['beta'].extensions['task_store'].link_capacity = None
+                page.get_by_role('button', name=re.compile('^Hugging Face')).click()
                 limit.fill('5')
                 picker.select_option('alpha')
                 page.get_by_role('button', name='继续编辑', exact=True).click()

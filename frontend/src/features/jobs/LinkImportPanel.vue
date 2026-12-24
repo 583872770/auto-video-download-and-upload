@@ -13,8 +13,10 @@ interface ImportProgress {
   processed: number;
   lines: number;
   files: number;
+  written: number;
   duplicates: number;
   state: string;
+  phase: string;
   error?: string;
 }
 const resource = useResource<{ items: ImportProgress[] }>();
@@ -25,10 +27,22 @@ function refresh(signal?: AbortSignal) {
     signal,
   );
 }
-usePolling(active, (signal) => refresh(signal), 2500);
+usePolling(active, (signal) => refresh(signal), 5000);
 const items = computed(() => resource.data.value?.items ?? []);
 const activeTransfers = computed(() => [...transfers.values()]);
 const error = ref('');
+function importProgress(item: ImportProgress) {
+  const lines = item.lines.toLocaleString();
+  if (item.phase === 'parsing')
+    return `校验链接 ${Math.floor((item.processed * 100) / item.size)}%，已检查 ${lines} 行。`;
+  if (item.phase === 'deduplicating')
+    return `已检查 ${lines} 行，正在去重和排序。完成后显示有效链接数。`;
+  if (item.phase === 'building_manifest') {
+    const percent = Math.floor((item.written * 100) / Math.max(1, item.files));
+    return `生成压缩清单 ${percent}%，已写入 ${item.written.toLocaleString()} / ${item.files.toLocaleString()} 条，已去除 ${item.duplicates.toLocaleString()} 条重复链接。`;
+  }
+  return '上传完成，等待后台校验。';
+}
 async function control(id: string, action: 'retry' | 'cancel') {
   error.value = '';
   try {
@@ -72,18 +86,16 @@ async function control(id: string, action: 'retry' | 'cancel') {
         >浏览器上传 {{ Math.floor((item.received * 100) / item.size) }}%。请保持页面打开。</span
       >
 
-      <span v-else-if="item.state === 'importing'"
-        >导入中 {{ Math.floor((item.processed * 100) / item.size) }}%，可关闭浏览器。已检查
-        {{ item.lines.toLocaleString() }} 行，已导入 {{ item.files.toLocaleString() }} 条，去重
-        {{ item.duplicates.toLocaleString() }} 条。</span
-      >
+      <span v-else-if="item.state === 'importing'">{{ importProgress(item) }}可关闭浏览器。</span>
       <span v-else-if="item.state === 'published'"
         >导入完成，共 {{ item.files.toLocaleString() }} 条。请从下载工作台选择实例并启动。</span
       >
       <span v-else-if="item.state === 'failed'" role="alert">{{ item.error || '导入中断' }}</span>
       <span v-else>已取消</span>
       <progress v-if="item.state === 'uploading'" :value="item.received" :max="item.size" />
-      <progress v-else-if="item.state === 'importing'" :value="item.processed" :max="item.size" />
+      <progress v-else-if="item.state === 'importing' && item.phase === 'parsing'" :value="item.processed" :max="item.size" />
+      <progress v-else-if="item.state === 'importing' && item.phase === 'building_manifest'" :value="item.written" :max="item.files" />
+      <progress v-else-if="item.state === 'importing'" />
       <button v-if="item.state === 'failed'" type="button" @click="control(item.id, 'retry')">
         重试
       </button>

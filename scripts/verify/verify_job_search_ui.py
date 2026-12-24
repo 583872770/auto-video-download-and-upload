@@ -50,9 +50,16 @@ def main():
                 page = browser.new_page(viewport={'width': 1440, 'height': 1000})
                 errors = []
                 page.on('pageerror', lambda error: errors.append(str(error)))
+                initial_reads = []
+                def track_reads(request):
+                    if f'/api/jobs/{job}/videos?' in request.url:
+                        initial_reads.append(request.url)
+                page.on('request', track_reads)
                 page.goto(f'http://127.0.0.1:{server.server_port}/jobs/{job}?tab=videos')
                 rows = page.locator('tbody tr').filter(has=page.get_by_role('link'))
                 expect(rows).to_have_count(50)
+                page.remove_listener('request', track_reads)
+                assert len(initial_reads) == 1, initial_reads
                 expect(page.get_by_role('columnheader', name='下载时间')).to_have_attribute('aria-sort', 'descending')
                 expect(rows.first).to_contain_text('V0000000000')
                 expect(rows.first).to_contain_text('2026')
@@ -82,8 +89,6 @@ def main():
                 page.set_viewport_size({'width': 390, 'height': 844})
                 expect(query).to_be_visible()
                 expect(submit).to_be_visible()
-                check_title_column(page)
-                page.goto(f'http://127.0.0.1:{server.server_port}/jobs?view=videos')
                 check_title_column(page)
                 page.set_viewport_size({'width': 1440, 'height': 1000})
                 check_title_column(page)

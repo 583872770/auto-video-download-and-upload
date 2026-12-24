@@ -12,8 +12,8 @@ from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 import urllib3
 
 from webapp.network_proxy import current_proxy
-from webapp.tasks.datasets.errors import TransferError, source_http_error
-from webapp.tasks.datasets.external_log import record_request
+from webapp.tasks.datasets.errors import LinkSourceUnavailable, TransferError, source_http_error
+from webapp.tasks.datasets.external_log import record_failure, record_request
 from webapp.tasks.datasets.sources.base import MAX_LINK_CHARS, DatasetSource
 from webapp.tasks.storage.workspace import MIB
 
@@ -103,7 +103,7 @@ def request_file(parsed):
     try:
         addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError:
-        raise TransferError('无法解析文件服务器域名，请检查 DNS。') from None
+        raise LinkSourceUnavailable('无法解析文件服务器域名，请检查 DNS。') from None
     if not addresses or not all(public_address(entry[4][0]) for entry in addresses):
         raise TransferError('仅允许下载公网地址的文件。', retry=False)
     # 使用已检查的 IP 建立连接，代理也不再解析源站域名。TLS 和 Host 仍按原域名校验。
@@ -125,9 +125,6 @@ def request_file(parsed):
 
 
 def receive(response, item, path, guard, received, check_size):
-    if response.status != 200:
-        raise source_http_error('下载链接', SimpleNamespace(status_code=response.status, headers=response.headers),
-                                access_hint='请确认直链无需登录且未过期', missing_hint='请核对原始链接')
     headers = response.headers
     if headers.get('Content-Type', '').partition(';')[0].strip().lower() in ('text/html', 'application/xhtml+xml'):
         raise TransferError('链接返回了网页，请提供可直接下载的文件地址。', retry=False)
@@ -155,7 +152,7 @@ def receive(response, item, path, guard, received, check_size):
             digest.update(chunk)
             received(len(chunk))
     if expected is not None and size != expected:
-        raise TransferError('实际接收字节数与文件服务器声明的大小不一致。')
+        raise LinkSourceUnavailable('实际接收字节数与文件服务器声明的大小不一致。')
     item.update(size=size, verified_size=size, verified_md5=digest.hexdigest())
 
 
@@ -177,26 +174,50 @@ class LinkSource(DatasetSource):
         url = item['url']
         if not url:
             raise TransferError('清单缺少下载地址。', retry=False)
-        for _ in range(6):
+        for hop in range(6):
             guard()
+            stage = '重定向目标' if hop else '直链源站'
+            details = {'TXT 行号': meta['line'], '请求阶段': stage}
             try:
                 parsed = parse_link(url)
                 with request_file(parsed) as response:
-                    record_request('下载直链文件', method='GET', diagnostics={
-                        'TXT 行号': meta['line'], 'HTTP 状态': response.status})
+                    # 跳转地址可能携带临时签名。只记阶段、行号和状态，不记录地址与响应头。
+                    status = SimpleNamespace(status_code=response.status)
                     if response.status in (301, 302, 303, 307, 308) and response.headers.get('Location'):
+                        if hop == 5:
+                            record_failure('下载直链文件：重定向次数过多', response=status,
+                                           method='GET', diagnostics=details)
+                            raise TransferError('下载链接重定向次数过多。', retry=False)
                         url = urljoin(url, response.headers['Location'])
+                        record_request('下载直链文件：收到重定向，继续请求目标', response=status,
+                                       method='GET', diagnostics=details)
                         continue
+                    if response.status != 200:
+                        record_failure(f'下载直链文件：{stage}请求失败', response=status,
+                                       method='GET', diagnostics=details)
+                        temporary = response.status in (408, 429) or 500 <= response.status < 600
+                        raise source_http_error(stage, SimpleNamespace(status_code=response.status, headers=response.headers),
+                                                error_type=LinkSourceUnavailable if temporary else TransferError,
+                                                access_hint='请确认直链无需登录且未过期', missing_hint='请核对原始链接')
+                    record_request(f'下载直链文件：{stage}开始传输', response=status,
+                                   method='GET', diagnostics=details)
                     return receive(response, item, path, guard, received, check_size)
             except urllib3.exceptions.ProxyError:
-                raise TransferError('无法连接当前代理，请检查实例网络设置。') from None
+                reason = '代理连接失败'
             except urllib3.exceptions.SSLError:
-                raise TransferError('文件服务器的 TLS 证书验证失败。', retry=False) from None
+                reason = 'TLS 证书验证失败'
+            except urllib3.exceptions.NewConnectionError:
+                reason = '连接失败'
+            except urllib3.exceptions.ConnectTimeoutError:
+                reason = '连接超时'
+            except urllib3.exceptions.ReadTimeoutError:
+                reason = '读取超时'
             except urllib3.exceptions.HTTPError:
-                raise TransferError('连接文件服务器失败或传输中断。') from None
+                reason = '连接失败或传输中断'
             except ValueError:
                 raise TransferError('文件地址或重定向地址无效，仅支持公网 HTTP/HTTPS 直链。', retry=False) from None
-        raise TransferError('下载链接重定向次数过多。', retry=False)
+            record_failure(f'下载直链文件：{stage}{reason}', method='GET', diagnostics=details)
+            raise LinkSourceUnavailable(f'{stage}{reason}。') from None
 
     def settlement_metadata(self, db, item, error):
         meta = json.loads(item['source_meta'])

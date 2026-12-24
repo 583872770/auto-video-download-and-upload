@@ -521,6 +521,8 @@ class DiskBudgetTests(unittest.TestCase):
 
     def test_growth_only_promises_unwritten_bytes_above_the_low_watermark(self):
         budget = DiskBudget(self.root, {'disk_min_free_gb': 10, 'disk_resume_free_gb': 10})
+        # 本测试固定 10 GiB 水位，容量也须固定，避免小磁盘的 8% 上限改变夹具语义。
+        budget.disk_capacity = 256 * GIB
         with patch.object(budget, '_free', return_value=12 * GIB):
             with budget.lease('downloads', reserve=16 * MIB) as lease:
                 self._measured_usage(budget, lease, 288 * MIB)
@@ -550,6 +552,8 @@ class DiskBudgetTests(unittest.TestCase):
 
     def test_growth_with_unspent_reservation_still_accounts_for_all_new_bytes(self):
         budget = DiskBudget(self.root, {'disk_min_free_gb': 10, 'disk_resume_free_gb': 10})
+        # 与模拟剩余空间配套，不依赖运行测试的物理盘大小。
+        budget.disk_capacity = 256 * GIB
         with patch.object(budget, '_free', return_value=12 * GIB):
             with budget.lease('downloads', reserve=32 * MIB) as lease:
                 self._measured_usage(budget, lease, 16 * MIB)

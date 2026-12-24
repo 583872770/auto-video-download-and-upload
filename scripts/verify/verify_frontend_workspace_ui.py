@@ -44,6 +44,23 @@ def main():
             expect(page.get_by_role('button',name='打开导航',exact=True)).to_be_hidden()
             page.screenshot(path=str(output / 'jobs-empty-1440.png'), full_page=True)
 
+            # 去重结束前总数未知，写入时按实际提交的条数显示进度。
+            progress = dict(id='a'*32, name='导入进度测试', state='importing', phase='deduplicating',
+                            size=100, received=100, processed=100, lines=13720699, files=0, written=0, duplicates=0)
+            endpoint = '**/api/jobs/datasets/link-imports'
+            page.route(endpoint, lambda route: route.fulfill(json={'items': [progress]}))
+            page.reload()
+            panel = page.get_by_role('region', name='链接导入进度')
+            expect(panel).to_contain_text('正在去重和排序')
+            expect(panel).not_to_contain_text('已导入 0 条')
+            progress.update(phase='building_manifest', files=13720699, written=2296000)
+            page.reload()
+            expect(panel).to_contain_text('生成压缩清单 16%')
+            expect(panel).to_contain_text('已写入 2,296,000 / 13,720,699 条')
+            page.unroute(endpoint)
+            page.reload()
+            expect(page.locator('#task-table')).to_be_visible()
+
             # A nested discard prompt must remain clickable inside a native modal.
             page.locator('#new-task').click()
             page.locator('#editor [name=name]').fill('Unsaved modal draft')
@@ -144,15 +161,15 @@ def main():
             expect(page.get_by_role('heading',name='任务中心',exact=True)).to_be_visible()
             assert page.evaluate('window.__workspaceToken') == 42, 'Navigation reloaded the document'
 
-            # Results and file previews have moved into the task center.
-            # Real media/Range/review coverage lives in verify_task_results_ui.py.
+            # 旧书签应直接显示任务列表，不再加载跨任务视频。
             page.goto(base + '/jobs?view=videos')
-            expect(page.get_by_role('heading', name='全部视频与文件')).to_be_visible()
+            expect(page.locator('#task-table')).to_be_visible()
+            expect(page.get_by_text('全部视频与文件', exact=True)).to_have_count(0)
             expect(page.get_by_role('link', name='素材库', exact=True)).to_have_count(0)
             for width in (1440,768,390):
                 page.set_viewport_size({'width':width,'height':1000})
                 assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), f'overflow {width}'
-                page.screenshot(path=str(output/f'videos-{width}.png'),full_page=True,animations='disabled')
+                page.screenshot(path=str(output/f'jobs-list-{width}.png'),full_page=True,animations='disabled')
                 if width == 390:
                     assert page.locator('.sidebar').bounding_box()['x'] <= -220
                     page.get_by_role('button',name='打开导航',exact=True).click()

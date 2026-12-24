@@ -4,18 +4,18 @@ import re
 import uuid
 from urllib.parse import urlencode
 
-from flask import abort, g, jsonify, request
+from flask import Response, abort, g, jsonify, request
 from sqlalchemy import select
 from werkzeug.exceptions import Conflict, Forbidden
 
 from webapp.tasks.datasets import link_imports
 from webapp.tasks.datasets.errors import TransferError
-from webapp.tasks.datasets.activity import file_history, file_page, file_records
+from webapp.tasks.datasets.activity import failure_rows, file_history, file_page, file_records
 from webapp.tasks.datasets.sources import DATASET_SOURCES, dataset_source as source_adapter
 from webapp.tasks.storage import configuration as task_storage
 from webapp.account_secrets import AccountSecrets
 from webapp.database import (dataset_job_profiles as profiles, dataset_jobs as jobs,
-                             dataset_objects as objects, instances)
+                             dataset_objects as objects, instances, link_failures)
 from webapp.tasks.datasets.transfer import clock, transaction
 from webapp.tasks.datasets.destinations import storage_settings
 from webapp.tasks.datasets.destinations.local import relative_parts
@@ -166,17 +166,66 @@ def register_datasets(app, store, configuration):
             if not db.execute(select(jobs.c.id).where(jobs.c.id == identity, jobs.c.state != 'deleted')).scalar():
                 abort(404, description='数据集任务不存在。')
             now = clock(db, store) if mode == 'running' else 0
-            result = file_page(db, store, identity, mode, page, now)
+            before = request.args.get('before', type=int)
+            if before is not None and not 0 < before <= 2**63 - 1:
+                raise ValueError('无效的文件编号。')
+            result = file_page(db, store, identity, mode, page, now, before=before)
         return jsonify(result)
+
+    @app.get('/api/jobs/datasets/<identity>/objects/export')
+    def export_link_failures(identity):
+        administrator('失败链接导出仅管理员可用。')
+        with store.connect() as db:
+            job = db.execute(select(jobs.c.cursor).where(jobs.c.id == identity,
+                jobs.c.state != 'deleted', jobs.c.source_type == 'links')).first()
+        if not job:
+            abort(404)
+        generation = link_imports.failure_generation(job.cursor)
+
+        def lines():
+            after = 0
+            f = link_failures.c
+            while True:
+                # 每批释放快照再向浏览器发送，慢客户端下载不会占满连接池。
+                with store.db.engine.connect() as db:
+                    if store.db.mysql:
+                        db.execution_options(isolation_level='REPEATABLE READ')
+                    else:
+                        db.exec_driver_sql('BEGIN')
+                    visible = select(jobs.c.id).where(jobs.c.id == identity, jobs.c.state != 'deleted').exists()
+                    seqs = db.execute(select(f.object_seq).where(visible, f.job_id == identity,
+                        f.generation == generation, f.object_seq > after)
+                        .order_by(f.object_seq).limit(2000)).scalars().all()
+                    if not seqs:
+                        return
+                    items = link_imports.manifest_records(db, identity, seqs, max_chunks=3)
+                for after, item in items.items():
+                    yield item['url'] + '\n'
+
+        return Response(lines(), content_type='text/plain; charset=utf-8', headers={
+            'Content-Disposition': f'attachment; filename="{identity}-failed-links.txt"',
+            'Cache-Control': 'no-store'})
 
     @app.get('/api/jobs/datasets/<identity>/objects/<int:seq>/log')
     def dataset_file_log(identity, seq):
         if not 0 < seq <= 2**63 - 1:
             abort(404, description='文件不存在。')
-        with store.connect() as db:
-            visible = select(jobs.c.id).where(jobs.c.id == identity, jobs.c.state != 'deleted').exists()
+        with store.db.engine.connect() as db:
+            if store.db.mysql:
+                db.execution_options(isolation_level='REPEATABLE READ')
+            else:
+                db.exec_driver_sql('BEGIN')
+            job = db.execute(select(jobs.c.source_type, jobs.c.cursor).where(
+                jobs.c.id == identity, jobs.c.state != 'deleted')).first()
+            if not job:
+                abort(404, description='文件不存在。')
             row = db.execute(file_records(include_logs=True).where(
-                visible, objects.c.job_id == identity, objects.c.seq == seq)).mappings().first()
+                objects.c.job_id == identity, objects.c.seq == seq)).mappings().first()
+            if not row and job.source_type == 'links':
+                failures = db.execute(select(link_failures).where(link_failures.c.job_id == identity,
+                    link_failures.c.generation == link_imports.failure_generation(job.cursor),
+                    link_failures.c.object_seq == seq)).all()
+                row = next(failure_rows(db, identity, failures), None)
             if not row:
                 abort(404, description='文件不存在。')
             now = clock(db, store) if row['state'] == 'running' else 0

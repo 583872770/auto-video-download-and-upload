@@ -13,6 +13,10 @@ class TransferError(Exception):
         self.retry_after = retry_after
 
 
+class LinkSourceUnavailable(TransferError):
+    """直链请求暂时失败，结算后向调度器反馈一次，HTTP 跳转不产生反馈。"""
+
+
 def retry_after_seconds(response):
     value = response.headers.get('Retry-After', '').strip()
     if value.isascii() and value.isdecimal():

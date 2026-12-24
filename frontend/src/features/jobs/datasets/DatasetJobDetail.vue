@@ -49,7 +49,8 @@ const detail = useResource<DatasetJob>();
 if (props.initialJob.task_type !== 'youtube')
   detail.data.value = props.initialJob;
 const instances = useResource<{ items: DatasetInstance[] }>();
-const files = useResource<{ items: DatasetFile[]; page: number; total_pages: number; total: number }>();
+const files = useResource<{ items: DatasetFile[]; page: number; total_pages: number; total: number; next_before?: number | null }>();
+const linkPages = ref<(number | null)[]>([null]);
 const tabs = {
   overview: '任务概览',
   files: '文件清单',
@@ -86,7 +87,18 @@ function refresh(signal?: AbortSignal) {
 }
 function loadFiles(page = files.data.value?.page ?? 1) {
   const params = new URLSearchParams({ state: filter.value, page: String(page) });
+  const before = linkPages.value[page - 1];
+  if (before) params.set('before', String(before));
   return files.load((signal) => api.request(endpoint.value + '/objects?' + params, { signal }));
+}
+function changeFilePage(next: boolean) {
+  const data = files.data.value;
+  if (!data) return;
+  if (job.value?.task_type === 'links' && filter.value === 'failed' && next) {
+    if (!data.next_before) return;
+    linkPages.value[data.page] = data.next_before;
+  }
+  void loadFiles(data.page + (next ? 1 : -1));
 }
 async function retryFile(file: DatasetFile) {
   if (!canRetryFiles.value || !retryAvailable.value || retryingFile.value !== null) return;
@@ -125,6 +137,7 @@ watch(
     retryError.value = '';
     retryMessage.value = '';
     files.clear();
+    linkPages.value = [null];
     if (tab.value === 'files') void loadFiles(1);
   },
   { immediate: true },
@@ -249,11 +262,19 @@ const rate = computed(() => {
                 </option>
               </select></label
             >
+            <a v-if="admin && job.task_type === 'links' && filter === 'failed' && job.failed"
+              :href="endpoint + '/objects/export'">导出失败链接 TXT</a>
             <button :disabled="files.loading.value" @click="loadFiles()">刷新</button>
           </div>
         </div>
         <p v-if="job.task_type === 'links' && job.state === 'draft'" class="muted">
           已导入 {{ job.total.toLocaleString() }} 条链接。请在「下载工作台」选择实例和此任务，点击「启动」。
+        </p>
+        <p v-if="job.task_type === 'links' && filter === 'queued' && job.state !== 'draft'" class="muted">
+          共 {{ files.data.value?.total.toLocaleString() ?? job.total.toLocaleString() }} 条待领取链接。此处只预览活跃队列中的少量记录，下载实例会按需补充队列。
+        </p>
+        <p v-if="job.task_type === 'links' && filter === 'complete'" class="muted">
+          已完成 {{ job.completed.toLocaleString() }} 条。此处最多显示最近完成的 50 条记录，正式交付回执和统计均已保留。
         </p>
         <p v-if="files.error.value" class="form-error" role="alert">{{ files.error.value }}</p>
         <p v-if="retryError" class="form-error" role="alert">{{ retryError }}</p>
@@ -301,14 +322,18 @@ const rate = computed(() => {
             </tbody>
           </table>
         </div>
+        <p v-else-if="files.data.value && job.task_type === 'links' && filter === 'queued' && files.data.value.total">
+          清单已就绪，实例启动后将按需加载待领取记录。
+        </p>
         <p v-else-if="files.data.value">当前状态没有文件。</p>
         <ListPagination
-          v-if="files.data.value"
+          v-if="files.data.value && (job.task_type !== 'links' || ['failed', 'running'].includes(filter))"
           label="文件清单分页"
           :previous="files.data.value.page > 1"
-          :next="files.data.value.page < files.data.value.total_pages"
+          :next="job.task_type === 'links' && filter === 'failed'
+            ? !!files.data.value.next_before : files.data.value.page < files.data.value.total_pages"
           :busy="files.loading.value"
-          @change="loadFiles(files.data.value.page + ($event ? 1 : -1))"
+          @change="changeFilePage($event)"
         >
           第 {{ files.data.value.total_pages ? files.data.value.page : 0 }} / {{ files.data.value.total_pages }} 页
           · 共 {{ files.data.value.total.toLocaleString('zh-CN') }} 条

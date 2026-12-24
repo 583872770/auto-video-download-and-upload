@@ -56,6 +56,21 @@ def _number(path):
         return None
 
 
+def cgroup_paths(cgroup='/sys/fs/cgroup'):
+    group = Path(cgroup)
+    # 容器通常直接挂载所在组。普通主机还要检查当前进程所在的组及可见的上级限制。
+    paths = [group]
+    try:
+        relative = next(line.split(':', 2)[2] for line in Path('/proc/self/cgroup').read_text().splitlines()
+                        if line.startswith('0::')).lstrip('/')
+        candidate = group / relative
+        if candidate.is_dir():
+            paths += [candidate, *[p for p in candidate.parents if p != group and group in p.parents]]
+    except (OSError, StopIteration):
+        pass
+    return tuple(dict.fromkeys(paths))
+
+
 def resource_limits(cgroup='/sys/fs/cgroup'):
     """Respect affinity and cgroup v2 ancestors; v1 limits are also recognized."""
     cpu = float(psutil.cpu_count() or 1)
@@ -66,18 +81,7 @@ def resource_limits(cgroup='/sys/fs/cgroup'):
     memory = psutil.virtual_memory()
     total, available = memory.total, memory.available
     group = Path(cgroup)
-    # Containers commonly mount their cgroup as this root. On an ordinary host,
-    # include the process's nested cgroup and every visible ancestor too.
-    paths = [group]
-    try:
-        relative = next(line.split(':', 2)[2] for line in Path('/proc/self/cgroup').read_text().splitlines()
-                        if line.startswith('0::')).lstrip('/')
-        candidate = group / relative
-        if candidate.is_dir():
-            paths += [candidate, *[p for p in candidate.parents if p != group and group in p.parents]]
-    except (OSError, StopIteration):
-        pass
-    for path in dict.fromkeys(paths):
+    for path in cgroup_paths(group):
         try:
             quota, period = (path / 'cpu.max').read_text().split()
             if quota != 'max':

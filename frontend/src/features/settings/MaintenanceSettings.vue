@@ -107,7 +107,7 @@ async function showReport(kind: 'logs' | 'summary', days = 1) {
     <p v-if="disk?.test_samples?.last_cleanup.error" class="form-error" role="alert">
       {{ disk.test_samples.last_cleanup.error }}
     </p>
-    <RouterLink class="text-link" to="/jobs?view=videos">在任务中心核对或清理样本 →</RouterLink>
+    <RouterLink class="text-link" to="/jobs">前往任务中心，在视频清单中核对或清理样本 →</RouterLink>
     <h3>日志与运行排查</h3>
     <p>技术日志用于排查问题。清理过期日志后，任务记录、统计和正式素材继续保留。</p>
     <div class="actions">
