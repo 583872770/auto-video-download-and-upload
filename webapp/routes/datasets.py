@@ -231,6 +231,38 @@ def register_datasets(app, store, configuration):
             now = clock(db, store) if row['state'] == 'running' else 0
         return jsonify(next(file_history(store, [row], now, include_logs=True)))
 
+    @app.get('/api/jobs/datasets/<identity>/objects/<int:seq>/url')
+    def dataset_file_url(identity, seq):
+        if not 0 < seq <= 2**63 - 1:
+            abort(404, description='文件不存在。')
+        with store.db.engine.connect() as db:
+            job = db.execute(select(jobs.c.cursor, jobs.c.source_type).where(
+                jobs.c.id == identity, jobs.c.state != 'deleted',
+                jobs.c.source_type.in_(('links', 'nemo')))).first()
+            if not job:
+                abort(404, description='文件不存在。')
+            if job.source_type == 'nemo':
+                metadata = db.execute(select(objects.c.source_meta).where(
+                    objects.c.job_id == identity, objects.c.seq == seq)).scalar()
+                url = json.loads(metadata).get('source_url') if metadata is not None else None
+                if not isinstance(url, str) or not url:
+                    abort(404, description='文件 URL 不存在。')
+            else:
+                url = db.execute(select(objects.c.url).where(
+                    objects.c.job_id == identity, objects.c.seq == seq)).scalar()
+            if job.source_type == 'links' and url is None:
+                failure = db.execute(select(link_failures.c.object_seq).where(
+                    link_failures.c.job_id == identity,
+                    link_failures.c.generation == link_imports.failure_generation(job.cursor),
+                    link_failures.c.object_seq == seq)).scalar()
+                if failure is None:
+                    abort(404, description='文件不存在。')
+                url = link_imports.manifest_records(db, identity, [seq], max_chunks=1)[seq]['url']
+        response = jsonify(url=url)
+        # 完整直链可能带短期签名，仅在用户点击复制时读取，且禁止浏览器和代理缓存。
+        response.headers['Cache-Control'] = 'private, no-store'
+        return response
+
     @app.route('/api/jobs/datasets/<identity>/saved-files', methods=['GET', 'DELETE'])
     def dataset_saved_files(identity):
         if not re.fullmatch(r'[a-f0-9]{32}', identity):

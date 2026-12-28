@@ -84,7 +84,7 @@ onUnmounted(() => window.removeEventListener('beforeunload', beforeUnload));
       </nav>
       <div class="sidebar-footer">
         <span class="footer-symbol"><AppIcon name="check" /></span>
-        <div>视频交付工作区<small>任务 · 下载 · 交付</small></div>
+        <div>视频交付工作区<small>任务 · 下载 · 交付 · v{{ bootstrap().version }}</small></div>
       </div>
     </aside>
     <button

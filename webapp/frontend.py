@@ -32,10 +32,12 @@ def render_workspace(app):
     from flask import g, render_template, session
     from webapp.tasks.datasets.sources import source_capabilities
     from webapp.tasks.storage.configuration import default_root
+    from webapp.version import VERSION
     bundle = assets(app.static_folder)
     return render_template('frontend.html', assets=bundle, bootstrap={
         'csrf': session['csrf'], 'fleetEnabled': app.extensions.get('fleet') is not None,
         'role': g.console_user['role'] if getattr(g, 'console_user', None) else 'admin',
+        'version': VERSION,
         'taskStorageRoot': default_root(),
         'datasetSources': source_capabilities(),
     })

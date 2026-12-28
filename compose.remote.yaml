@@ -4,13 +4,8 @@ name: youtube-downloader
 # 场景一（应用 + MySQL + Redis）见 compose.local.yaml；二选一，不叠加。
 services:
   app:
-    build:
-      context: .
-      args:
-        MIHOMO_DOWNLOAD_BASE_URL: ${MIHOMO_DOWNLOAD_BASE_URL:-}
-        DEBIAN_MIRROR: ${DEBIAN_MIRROR:-https://mirrors.tuna.tsinghua.edu.cn}
-        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}
-        WITH_LOGIN_BROWSER: "1"
+    # 镜像由 scripts/build_images.py 生成；编排只切换已验证的版本，不重建重型运行时。
+    image: ${FRAMEFLOW_APP_IMAGE:-frameflow-app:latest}
     init: true
     shm_size: 512m
     restart: unless-stopped

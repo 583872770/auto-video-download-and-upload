@@ -9,9 +9,18 @@
 
 两份编排独立使用，不再叠加账号或 IPv6 覆盖文件。每个 app 同时提供管理页面和下载执行，账号在页面新增、导入并绑定实例，无需按账号再部署容器。
 
-需要 Docker Engine 和 Docker Compose V2。镜像包含 FFmpeg / ffprobe、Node.js、Mihomo、Chromium、Xvfb 和 noVNC。以下命令在部署服务器的项目目录执行；Windows PowerShell 将 `cp` 换成 `Copy-Item` 即可。
+需要 Docker Engine 和 Docker Compose V2。低频更新的运行时镜像包含 FFmpeg / ffprobe、Node.js、Mihomo、Chromium、Xvfb、noVNC 和锁定的 Python 依赖；日常应用镜像只增加业务代码和前端产物。以下命令在部署服务器的项目目录执行；Windows PowerShell 将 `cp` 换成 `Copy-Item` 即可。
 
-两套编排共用同一 Dockerfile。构建时自动安装锁定的前端依赖、检查 TypeScript 并打包 Vue 系统设置；运行时由 Flask 在 `/settings` 提供静态资源，无需新增前端容器、端口或 CDN。打包源码必须包含 `frontend/`，宿主机的 `node_modules` 和本地构建产物不会进入镜像上下文。
+`docker/Dockerfile.runtime` 只在首次部署或 `requirements.lock.txt`、系统工具发生变化时使用；其镜像名固定记录在 `docker/runtime-image.txt`。`Dockerfile` 基于该运行时构建应用，自动安装锁定的前端构建依赖、检查 TypeScript 并打包 Vue；最终应用层不包含 `node_modules`。运行时由 Flask 提供静态资源，无需新增前端容器、端口或 CDN。
+
+项目版本唯一来源是根目录 `VERSION`，页面侧栏、`/health` 和镜像标签使用同一版本。候选发布必须先执行版本升级；默认构建会拒绝覆盖同版本镜像：
+
+```bash
+python scripts/bump_version.py patch
+python scripts/build_images.py app
+```
+
+`patch` 可按发布范围替换为 `minor`、`major` 或明确的更高版本号。只有复现同一版本用于排障时才允许使用 `--allow-same-version`，日常发布禁止使用。
 
 ## 应用、MySQL、Redis 一起部署
 
@@ -25,7 +34,9 @@ cp .env.local.example .env
 
 ```bash
 docker compose -f compose.local.yaml config --quiet
-docker compose -f compose.local.yaml up -d --build
+python scripts/build_images.py runtime
+python scripts/build_images.py app
+docker compose -f compose.local.yaml up -d
 docker compose -f compose.local.yaml ps
 docker compose -f compose.local.yaml logs --tail=100 app mysql redis
 ```
@@ -57,7 +68,9 @@ MySQL 密码使用原始值，单引号保留 `$`、`#` 等字符；Redis URL �
 
 ```bash
 docker compose -f compose.remote.yaml config --quiet
-docker compose -f compose.remote.yaml up -d --build
+python scripts/build_images.py runtime
+python scripts/build_images.py app
+docker compose -f compose.remote.yaml up -d
 docker compose -f compose.remote.yaml ps
 docker compose -f compose.remote.yaml logs --tail=100 app
 ```
@@ -72,7 +85,9 @@ docker compose -f compose.remote.yaml logs --tail=100 app
 | --- | --- |
 | `.env` | 数据库、Redis、端口、目录、实例初始信息及密钥；不提交 Git |
 | 两份 `compose.*.yaml` | 容器、端口映射、健康检查和持久卷 |
-| `Dockerfile`、`.dockerignore` | 构建运行镜像；排除本机配置、Cookie、日志和视频 |
+| `docker/Dockerfile.runtime`、`docker/runtime-image.txt` | 构建并固定低频更新的系统与 Python 运行时 |
+| `Dockerfile`、`.dockerignore` | 基于固定运行时构建版本化应用镜像；排除本机配置、Cookie、日志和视频 |
+| `VERSION` | 应用版本唯一来源；候选发布必须递增 |
 | `docker/config.yaml` | 首次启动复制到配置卷的覆盖项，其他值来自项目配置定义 |
 | 配置卷 `app_config` → `/data/config` | 应用配置和本地 Cookie |
 | 状态卷 `app_state` → `/app/.cache/web` | 实例身份、部署设置、管理登录密钥等持久状态 |
@@ -85,7 +100,14 @@ docker compose -f compose.remote.yaml logs --tail=100 app
 
 MySQL 连接池可用模板中的 `VIDEO_DB_*`、`VIDEO_WORKER_DB_*` 调整，多个实例需合计数据库连接预算。实例 ID 留空会自动生成；升级时保留状态卷，新实例不要复制其他实例的状态目录。
 
-构建源可修改 `DEBIAN_MIRROR`、`PIP_INDEX_URL`，洛杉矶服务器可分别使用 `https://deb.debian.org`、`https://pypi.org/simple`。Mihomo 下载源可按需设置 `MIHOMO_DOWNLOAD_BASE_URL`。
+重建运行时的下载源通过 `scripts/build_images.py runtime` 的 `--debian-mirror`、`--pip-index-url`、`--mihomo-download-base-url` 参数修改。系统和锁定依赖没有变化时不得重建运行时。
+
+构建机使用宿主机代理时，显式传入构建网络和代理地址。例如 Linux 服务器上的 `127.0.0.1:7890`：
+
+```bash
+python scripts/build_images.py runtime --network host \
+  --http-proxy http://127.0.0.1:7890 --https-proxy http://127.0.0.1:7890
+```
 
 ## 访问与首次设置
 
@@ -109,13 +131,14 @@ ssh -L 16080:127.0.0.1:6080 用户@服务器
 
 旧 `compose.local-mysql.yaml`、`compose.remote-mysql.yaml` 分别重命名为 `compose.local.yaml`、`compose.remote.yaml`，环境模板对应改为 `.env.local.example`、`.env.remote.example`。旧环境文件可继续通过 `--env-file 原文件` 使用，不必覆盖；PyCharm 或部署脚本中的 Compose 文件路径需同步更新。
 
-更新代码后先验证并构建，镜像就绪后立即停止应用再替换，不等待当前下载完成：
+更新代码后先验证、升级版本并构建小型应用层。镜像就绪后立即停止应用再替换，不等待当前下载完成：
 
 ```bash
 docker compose -f compose.local.yaml config --quiet
-docker compose -f compose.local.yaml build app
+python scripts/bump_version.py patch
+python scripts/build_images.py app
 docker compose -f compose.local.yaml stop -t 0 app
-docker compose -f compose.local.yaml up -d --no-build app
+docker compose -f compose.local.yaml up -d app
 docker compose -f compose.local.yaml ps
 docker compose -f compose.local.yaml logs --tail=100 app
 ```

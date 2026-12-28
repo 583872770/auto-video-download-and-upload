@@ -44,7 +44,9 @@ python scripts/apply_schema_comments.py             # 写入表注释和字段�
 
 ```bash
 docker compose -f compose.remote.yaml config --quiet
-docker compose -f compose.remote.yaml up -d --build
+python scripts/build_images.py runtime
+python scripts/build_images.py app
+docker compose -f compose.remote.yaml up -d
 docker compose -f compose.remote.yaml logs -f --tail=100 app
 ```
 

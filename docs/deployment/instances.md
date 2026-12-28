@@ -53,7 +53,9 @@ Linux 使用 `python app.py` 运行同样的参数。下载机器 B 使用不同
 ```bash
 cp .env.remote.example .env
 # 在 .env 填写共享 MYSQL_*、REDIS_URL 和 VIDEO_ACCOUNT_ENCRYPTION_KEY
-docker compose -f compose.remote.yaml up -d --build
+python scripts/build_images.py runtime
+python scripts/build_images.py app
+docker compose -f compose.remote.yaml up -d
 docker compose -f compose.remote.yaml logs --tail=100 app
 ```
 
@@ -74,7 +76,8 @@ WEB_PORT=5000
 然后各机器运行：
 
 ```bash
-docker compose -f compose.remote.yaml up -d --build
+python scripts/build_images.py app
+docker compose -f compose.remote.yaml up -d
 ```
 
 实例地址填写宿主机公布的地址和端口。管理端需要能通过内网或 VPN 访问它；下载实例会验证管理端携带的独立令牌。令牌自动生成并保存在实例状态目录和 MySQL 中，不会发给管理页面。`VIDEO_WEB_HOSTS` 继续设置管理页面实际使用的域名/IP。每台实例均可启动浏览器环境。

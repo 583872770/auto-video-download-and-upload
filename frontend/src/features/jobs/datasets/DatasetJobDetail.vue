@@ -73,6 +73,9 @@ const logFile = ref<DatasetFile>();
 const retryingFile = ref<number | null>(null);
 const retryError = ref('');
 const retryMessage = ref('');
+const copyingFile = ref<number | null>(null);
+const copiedFile = ref<number | null>(null);
+const copyError = ref('');
 const job = computed(() => detail.data.value);
 const active = computed(() => tab.value !== 'settings');
 const canRetryFiles = computed(() => bootstrap().role !== 'viewer' && filter.value === 'failed');
@@ -127,6 +130,45 @@ async function retryFile(file: DatasetFile) {
 function instanceName(id: string) {
   return instances.data.value?.items.find((item) => item.id === id)?.name ?? id;
 }
+async function writeClipboard(value: string) {
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(value);
+      return;
+    } catch {
+      // 浏览器拒绝现代剪贴板接口时，继续尝试兼容复制。
+    }
+  }
+  // 局域网 HTTP 页面可能没有 Clipboard API，保留浏览器兼容复制路径。
+  const input = document.createElement('textarea');
+  input.value = value;
+  input.readOnly = true;
+  input.style.position = 'fixed';
+  input.style.opacity = '0';
+  document.body.append(input);
+  input.select();
+  const copied = document.execCommand('copy');
+  input.remove();
+  if (!copied) throw new Error('浏览器未允许复制，请检查剪贴板权限。');
+}
+async function copyFileUrl(file: DatasetFile) {
+  if (copyingFile.value !== null) return;
+  const target = endpoint.value;
+  copyingFile.value = file.seq;
+  copiedFile.value = null;
+  copyError.value = '';
+  try {
+    const result = await api.request<{ url: string }>(`${target}/objects/${file.seq}/url`);
+    if (target !== endpoint.value || tab.value !== 'files') return;
+    await writeClipboard(result.url);
+    copiedFile.value = file.seq;
+  } catch (failure) {
+    if (target === endpoint.value && tab.value === 'files')
+      copyError.value = failure instanceof Error ? failure.message : String(failure);
+  } finally {
+    copyingFile.value = null;
+  }
+}
 onMounted(() => {
   void instances.load((signal) => api.request(datasetEndpoint + '/instances', { signal }));
 });
@@ -136,6 +178,8 @@ watch(
     logFile.value = undefined;
     retryError.value = '';
     retryMessage.value = '';
+    copiedFile.value = null;
+    copyError.value = '';
     files.clear();
     linkPages.value = [null];
     if (tab.value === 'files') void loadFiles(1);
@@ -279,6 +323,7 @@ const rate = computed(() => {
         <p v-if="files.error.value" class="form-error" role="alert">{{ files.error.value }}</p>
         <p v-if="retryError" class="form-error" role="alert">{{ retryError }}</p>
         <p v-if="retryMessage" role="status">{{ retryMessage }}</p>
+        <p v-if="copyError" class="form-error" role="alert">{{ copyError }}</p>
         <p v-if="canRetryFiles && job.state === 'finalizing'" class="muted">交付清单生成后可重试失败文件。</p>
         <p v-if="files.loading.value" role="status">正在读取文件…</p>
         <div v-else-if="files.data.value?.items.length" class="table-scroll">
@@ -309,6 +354,19 @@ const rate = computed(() => {
                 <td>
                   <div class="actions">
                     <button @click="logFile = file">查看日志</button>
+                    <button
+                      v-if="['links', 'nemo'].includes(job.task_type)"
+                      :disabled="copyingFile !== null"
+                      @click="copyFileUrl(file)"
+                    >
+                      {{
+                        copyingFile === file.seq
+                          ? '正在复制…'
+                          : copiedFile === file.seq
+                            ? '已复制 URL'
+                            : '复制 URL'
+                      }}
+                    </button>
                     <button
                       v-if="canRetryFiles"
                       :disabled="!retryAvailable || retryingFile !== null || !!files.error.value"

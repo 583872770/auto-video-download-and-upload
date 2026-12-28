@@ -210,7 +210,11 @@ class DockerBootstrapTests(unittest.TestCase):
             runtime = False
             for line in (ROOT / 'Dockerfile').read_text(encoding='utf-8').splitlines():
                 if line.startswith('FROM '):
-                    runtime = line.startswith('FROM python:')
+                    runtime = line.endswith(' AS application')
+                if runtime and line.startswith('COPY --from=frontend-build '):
+                    # CI 已先完成前端构建；这里复现构建阶段复制到最终镜像的产物。
+                    shutil.copytree(ROOT / 'static/frontend', staging / 'static/frontend', dirs_exist_ok=True)
+                    continue
                 if not runtime or not line.startswith('COPY ') or line.startswith('COPY --from='):
                     continue
                 *sources, destination = shlex.split(line)[1:]

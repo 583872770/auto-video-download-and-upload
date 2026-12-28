@@ -104,7 +104,8 @@ cd ..
 ```text
 项目根目录/
 ├─ README.md                     项目介绍与最短启动路径
-├─ Dockerfile、.dockerignore      镜像构建
+├─ VERSION                       应用版本唯一来源
+├─ Dockerfile、.dockerignore      日常应用镜像构建
 ├─ compose.local.yaml            应用 + MySQL + Redis
 ├─ compose.remote.yaml           应用连接远程 MySQL、Redis
 ├─ .env.local.example            本地一起部署的环境模板
@@ -118,6 +119,8 @@ cd ..
 │  └─ archive/                   少量近期发布、回滚与检查记录
 └─ scripts/verify/README.md       验证脚本约定
 ```
+
+`docker/Dockerfile.runtime` 固定低频更新的系统与 Python 依赖，`Dockerfile` 的最终阶段只复制后端代码和前端产物。每次候选发布先用 `scripts/bump_version.py` 递增版本，再用 `scripts/build_images.py app` 构建；依赖未变化时不重建运行时镜像。
 
 当前说明采用小写连字符文件名，近期发布记录使用日期前缀；已由真实页面取代的原型不再保留。
 

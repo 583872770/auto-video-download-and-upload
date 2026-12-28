@@ -20,11 +20,13 @@
 ```bash
 cp .env.local.example .env
 # 填写数据库密码、账号加密密钥，并调整端口和视频目录
+python scripts/build_images.py runtime
+python scripts/build_images.py app
 docker compose -f compose.local.yaml config --quiet
-docker compose -f compose.local.yaml up -d --build
+docker compose -f compose.local.yaml up -d
 ```
 
-远程方案换用对应模板和编排，填写 `MYSQL_*`、`REDIS_URL`。浏览器、FFmpeg、Node.js 和 Mihomo 已包含在镜像内。首次设置、访问地址、保留原数据卷、立即停止更新及备份步骤见 [部署手册](docs/deployment/docker.md)。
+`runtime` 只在首次部署或系统、Python 依赖变化时构建；日常发布先升级 `VERSION`，再只构建 `app`。远程方案换用对应模板和编排，填写 `MYSQL_*`、`REDIS_URL`。浏览器、FFmpeg、Node.js 和 Mihomo 位于运行时基础镜像。首次设置、访问地址、版本升级、保留原数据卷、立即停止更新及备份步骤见 [部署手册](docs/deployment/docker.md)。
 
 ## 本地开发
 

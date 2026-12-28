@@ -26,6 +26,7 @@
 
 ## 开发验证与发布
 
+- `VERSION` 是应用版本唯一来源，使用 `major.minor.patch`；不要用应用版本改写前端依赖清单，否则会破坏 `npm ci` 构建缓存。每次候选发布必须先运行 `python scripts/bump_version.py patch`（按变更范围也可升级 minor 或 major）；同一版本号不得覆盖发布。依赖或系统工具未变化时只运行 `python scripts/build_images.py app`，不得在日常发布中重建运行时镜像。
 - 先运行受影响的回归测试，再按改动范围扩大验证。本地启动及代码职责见 [项目说明](README.md) 和 [项目结构](docs/development/project-layout.md)。
 - 涉及待处理队列、交付和清理时，优先运行 `tests.test_processing_batches`、`tests.test_samples` 和 `tests.test_disk_budget`。统计口径改动运行 `tests.test_output_history`。涉及锁和查询性能时，用隔离 MySQL 验证实际并发和真实量级的数据，集成测试通过 `VIDEO_TEST_MYSQL_URL` 连接独立测试环境。
 - 前端变更在 `frontend/` 执行 `npm.cmd run build`。工作台速度图用 [浏览器验证脚本](scripts/verify/verify_workbench_speeds_ui.py) 检查。

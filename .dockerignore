@@ -3,6 +3,7 @@
 **
 !Dockerfile
 !.dockerignore
+!VERSION
 !requirements.lock.txt
 !app.py
 !web_worker.py

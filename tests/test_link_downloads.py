@@ -109,6 +109,27 @@ class LinkContract:
         self.enterContext(patch.object(links, 'public_address', lambda ip: str(ip) == '127.0.0.1' or public(ip)))
         return f'http://127.0.0.1:{server.server_port}'
 
+    def test_file_url_is_loaded_on_demand_for_active_and_failed_rows(self):
+        from webapp.tasks.datasets.errors import TransferError
+        from webapp.tasks.datasets.transfer import settle
+
+        original = 'https://example.org/file.bin?signature=private-value&part=1'
+        identity = self.create(original)
+        self.assertEqual(start_dataset(self, identity, self.headers).status_code, 200)
+
+        work = claim(self.store, identity)
+        running = self.client.get(f'{self.endpoint}/{identity}/objects?state=running').json['items'][0]
+        self.assertNotIn('url', running)
+        copied = self.client.get(f'{self.endpoint}/{identity}/objects/{running["seq"]}/url')
+        self.assertEqual((copied.status_code, copied.json), (200, {'url': original}))
+        self.assertIn('no-store', copied.headers['Cache-Control'])
+
+        settle(self.store, *work, error=TransferError('fixture', retry=False))
+        failed = self.client.get(f'{self.endpoint}/{identity}/objects?state=failed').json['items'][0]
+        self.assertNotIn('url', failed)
+        copied = self.client.get(f'{self.endpoint}/{identity}/objects/{failed["seq"]}/url')
+        self.assertEqual((copied.status_code, copied.json), (200, {'url': original}))
+
     def test_batch_claims_and_mixed_settlement_keep_distinct_leases(self):
         from webapp.tasks.datasets.transfer import claim_links, settle_links, FileResult, LeaseLost
         from webapp.tasks.datasets.errors import TransferError, LinkSourceUnavailable

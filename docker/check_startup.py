@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ.pop('VIDEO_DATASET_MYSQL_SCHEMA', None)
 
 from app import create_app
+from webapp.version import VERSION
 
 
 def main():
@@ -27,7 +28,8 @@ def main():
                 app.testing = True
                 client = app.test_client()
                 health = client.get('/health')
-                assert health.status_code == 200 and health.json == {'status': 'ok', 'role': 'hybrid'}
+                assert health.status_code == 200 and health.json == {
+                    'status': 'ok', 'role': 'hybrid', 'version': VERSION}
                 assert client.get('/').status_code == 200
                 assert client.get('/api/disk').status_code == 200
                 assert client.get('/api/jobs/catalog').status_code == 200

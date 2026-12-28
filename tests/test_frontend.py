@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from tests import test_console_auth
 from webapp.frontend import assets
+from webapp.version import VERSION
 
 
 class FrontendTests(unittest.TestCase):
@@ -25,7 +26,9 @@ class FrontendTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         bootstrap = json.loads(re.search(r'id="frontend-bootstrap"[^>]*>(.*?)</script>', response.text, re.S)[1])
         self.assertEqual(bootstrap['role'], 'admin')
-        self.assertEqual(set(bootstrap), {'csrf', 'fleetEnabled', 'role', 'taskStorageRoot', 'datasetSources'})
+        self.assertEqual(set(bootstrap), {
+            'csrf', 'fleetEnabled', 'role', 'version', 'taskStorageRoot', 'datasetSources'})
+        self.assertEqual(bootstrap['version'], VERSION)
         self.assertEqual(bootstrap['taskStorageRoot'], '/data/videos')
         self.assertEqual(bootstrap['datasetSources']['nemo']['storageModes'], ['local', 'ks3', 'test'])
         self.assertEqual(bootstrap['datasetSources']['huggingface']['storageModes'], ['local', 'oss', 'tos', 'ks3', 'test'])

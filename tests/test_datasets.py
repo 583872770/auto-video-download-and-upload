@@ -1363,6 +1363,9 @@ class DatasetPageTests(unittest.TestCase):
                 db.execute(dataset_objects.update().where(dataset_objects.c.job_id == identity).values(attempts=4))
             work = claim(self.store, identity)
             seq = work[1]['seq']
+            copied = self.client.get(f'{endpoint}/{identity}/objects/{seq}/url')
+            self.assertEqual((copied.status_code, copied.json), (200, {'url': url}))
+            self.assertIn('no-store', copied.headers['Cache-Control'])
             error = Response()
             error.status_code = 429
             error.reason = 'Too Many Requests'

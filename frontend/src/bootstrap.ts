@@ -14,6 +14,7 @@ export interface Bootstrap {
   csrf: string;
   fleetEnabled: boolean;
   role: 'admin' | 'operator' | 'viewer';
+  version: string;
   taskStorageRoot: string;
   datasetSources: Record<string, DatasetSourceCapabilities>;
 }

@@ -1,6 +1,7 @@
 """Application entrypoint for the Flask console and application factory."""
 if __name__ == '__main__':
-    print('正在加载视频工作台…', flush=True)
+    from webapp.version import VERSION
+    print(f'正在加载视频工作台 v{VERSION}…', flush=True)
 
 from webapp.config.settings import save_settings
 
