@@ -21,7 +21,6 @@ import requests
 from app import create_app
 from webapp.downloader import build_ydl_options
 from webapp.clash import ClashError, ClashManager, GROUP, ROOT, parse_subscription
-from webapp.network_proxy import probe_instance
 
 
 class ClashTests(unittest.TestCase):
@@ -98,9 +97,12 @@ class ClashTests(unittest.TestCase):
                 with patch.dict(os.environ, HTTP_PROXY='http://127.0.0.1:1', NO_PROXY='*'):
                     with use_proxy({'proxy_mode': 'manual', 'proxy': address}):
                         self.assertEqual(fetch_source(requests.get, target, timeout=3).text, target)
-                    with patch.object(self.manager, 'snapshot', return_value={'proxy': address}):
-                        with use_proxy({'proxy_mode': 'clash'}, self.manager):
+                    with patch.object(self.manager, 'snapshot', return_value={'proxy': address, 'node': 'Fixture'}):
+                        with use_proxy({'proxy_mode': 'clash'}, self.manager) as route:
+                            self.assertEqual(route, {'mode': 'clash', 'node': 'Fixture'})
                             self.assertEqual(fetch_source(requests.get, target, timeout=3).text, target)
+                    with use_proxy({'proxy_mode': 'manual', 'proxy': address}) as route:
+                        self.assertEqual(route, {'mode': 'manual', 'node': None})
                 with patch.dict(os.environ, HTTP_PROXY='http://127.0.0.1:1', NO_PROXY=''):
                     with use_proxy({'proxy_mode': 'direct', 'proxy': address}):
                         self.assertEqual(fetch_source(requests.get, address + '/resource', timeout=3).text, '/resource')
@@ -117,41 +119,9 @@ class ClashTests(unittest.TestCase):
         self.assertEqual([(row['delay'], row['delay_checked_at']) for row in rows],
                          [(19, checked_at), (None, checked_at), (None, None)])
 
-    def test_instance_probe_accepts_only_registered_sources_and_requires_csrf(self):
-        path = '/api/network/test'
-        self.assertEqual(self.client.post(path, json={'source': 'youtube'}).status_code, 403)
-        self.assertEqual(self.post(path, {'source': 'http://127.0.0.1'}).status_code, 400)
-        sources = self.client.get('/api/clash').json['probe_sources']
-        self.assertEqual({source['id'] for source in sources}, {'youtube', 'huggingface', 'nemo'})
-        for source in sources:
-            with self.subTest(source=source['id']), patch('webapp.clash_routes.probe_instance', return_value={'ok': True}) as probe:
-                self.assertTrue(self.post(path, {'source': source['id']}).json['ok'])
-                self.assertTrue(probe.call_args.args[2].startswith('https://'))
-
-    def test_probe_reports_upstream_status_and_hides_transport_error_details(self):
-        for mode in ('direct', 'manual', 'clash'):
-            config = {'proxy_mode': mode, 'proxy': 'http://manual.test:8080'}
-            url = 'https://source.test/'
-            with self.subTest(mode=mode), patch.object(self.manager, 'snapshot', return_value={
-                    'proxy': self.manager.proxy_url, 'node': 'Fixture'}), patch('webapp.network_proxy.requests.Session') as factory:
-                session = factory.return_value
-                session.__enter__.return_value = session
-                response = session.get.return_value.__enter__.return_value
-                expected = {'direct': '', 'manual': config['proxy'], 'clash': self.manager.proxy_url}[mode]
-                for code in (204, 403, 429, 503):
-                    response.status_code = code
-                    result = probe_instance(config, self.manager, url)
-                    self.assertEqual((result['ok'], result['status']), (code == 204, code))
-                self.assertEqual(session.proxies, {'http': expected, 'https': expected} if expected else {})
-                self.assertFalse(session.trust_env)
-                self.assertEqual(session.get.call_args.args, (url,))
-                for error, text in ((requests.exceptions.Timeout, '超时'), (requests.exceptions.SSLError, '证书'),
-                                    (requests.exceptions.ProxyError, '连接源站失败')):
-                    session.get.side_effect = error('private-credentials')
-                    result = probe_instance(config, self.manager, url)
-                    self.assertFalse(result['ok'])
-                    self.assertIn(text, result['message'])
-                    self.assertNotIn('private-credentials', json.dumps(result))
+    def test_global_proxy_status_does_not_expose_source_probes(self):
+        self.assertNotIn('probe_sources', self.client.get('/api/clash').json)
+        self.assertNotIn('/api/network/test', {rule.rule for rule in self.app.url_map.iter_rules()})
 
     def test_subscription_parser_rejects_duplicates_and_runtime_ignores_remote_settings(self):
         node = {'name': 'node', 'type': 'http', 'server': '127.0.0.1', 'port': 1234}

@@ -58,7 +58,21 @@ def instance_logs():
         store, config = local_context()
         minimum, maximum = LOG_LINES.limits
         limit = min(maximum, max(minimum, config['workbench_log_lines']))
-        response = jsonify(store.workbench_log.snapshot(limit, request.args.get('revision')))
+        result = store.workbench_log.snapshot(limit, request.args.get('revision'))
+        routes = {}
+        activities = store.progress_cache.read_dataset_activity(store.fleet.id if store.fleet else 'local')
+        for sample in activities.values():
+            route = sample.get('connection') if isinstance(sample, dict) else None
+            if isinstance(route, dict) and route.get('mode'):
+                key = (route['mode'], route.get('node') or '')
+                routes[key] = routes.get(key, 0) + 1
+        result['connection'] = {
+            'mode': config.get('proxy_mode', 'manual'),
+            'active_files': sum(routes.values()),
+            'routes': [{'mode': mode, 'node': node or None, 'files': count}
+                       for (mode, node), count in sorted(routes.items())],
+        }
+        response = jsonify(result)
         response.headers['Cache-Control'] = 'no-store'
         return response
 

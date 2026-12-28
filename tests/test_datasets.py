@@ -488,6 +488,26 @@ class DatasetPageTests(unittest.TestCase):
         self.assertEqual(records[0]['os_file_path'], 'ks3://fixture-bucket/' + key)
         self.assertEqual(records[0]['web_file_path'], url)
 
+    def test_workbench_log_reports_only_active_proxy_node_names(self):
+        self.store.progress_cache.publish_dataset_activity('local', {
+            'first': {'state': 'downloading', 'connection': {'mode': 'clash', 'node': '节点 A'}},
+            'second': {'state': 'testing', 'connection': {'mode': 'clash', 'node': '节点 A'}},
+            'third': {'state': 'downloading', 'connection': {'mode': 'direct', 'node': None}},
+            'old': {'state': 'downloading', 'connection': {
+                'mode': 'manual', 'node': None, 'proxy': 'http://user:secret@example.org:8888'}},
+        })
+        response = self.client.get('/api/disk/logs?view=workbench')
+        self.assertEqual(response.status_code, 200)
+        connection = response.json['connection']
+        self.assertEqual(connection['active_files'], 4)
+        self.assertEqual(connection['routes'], [
+            {'mode': 'clash', 'node': '节点 A', 'files': 2},
+            {'mode': 'direct', 'node': None, 'files': 1},
+            {'mode': 'manual', 'node': None, 'files': 1},
+        ])
+        self.assertNotIn('proxy', response.get_data(as_text=True))
+        self.assertNotIn('secret', response.get_data(as_text=True))
+
     def test_nemo_directory_preserves_paths_and_uses_rounded_sizes_without_probes(self):
         from webapp.tasks.datasets.external_log import collect
         from webapp.tasks.datasets.sources import nemo_http as nemo

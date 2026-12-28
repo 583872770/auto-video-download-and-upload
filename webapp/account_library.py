@@ -17,7 +17,7 @@ from webapp.database import (cookie_profiles, instances, settings, tasks,
 
 
 def context_key(config, generation=''):
-    values = [config.get(k, '') for k in ('proxy_mode', 'proxy', 'youtube_source_address')]
+    values = [config.get(k, '') for k in ('proxy_mode', 'proxy')]
     return hashlib.sha256(json.dumps([values, generation], sort_keys=True).encode()).hexdigest()
 
 

@@ -4,7 +4,7 @@ import re
 import stat
 
 from Utils.config import video_directory
-from webapp.tasks.datasets.destinations.local import relative_parts
+from webapp.tasks.datasets.destinations.local import relative_parts, resolves_to_self
 from webapp.tasks.datasets.errors import TransferError
 from webapp.tasks.datasets.sources import dataset_source
 
@@ -23,7 +23,7 @@ def test_root(job, storage, base):
 def checked_path(root, relative=''):
     target = root.joinpath(*relative_parts(relative)) if relative else root
     # 根目录和子路径都要检查，避免借用符号链接或目录联接访问任务外文件。
-    if target.resolve() != target or target.is_symlink():
+    if not resolves_to_self(target) or target.is_symlink():
         raise ValueError('文件路径包含链接。')
     return target
 

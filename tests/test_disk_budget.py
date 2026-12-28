@@ -65,6 +65,23 @@ def exercise_disk_worker(directory, ready, start, results):
 
 
 class DiskScanTests(unittest.TestCase):
+    def test_link_write_gate_excludes_reads_and_releases_after_rollback(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            lock = threading.Lock()
+            budget = DiskBudget(temporary, writer_lock=lock)
+            with lock, patch('webapp.disk_budget.COORDINATION_TIMEOUT', .01):
+                with budget.connect(write=False) as db:
+                    self.assertEqual(db.execute('SELECT 1').fetchone()[0], 1)
+                with self.assertRaises(DiskCoordinationBusy), budget.connect():
+                    self.fail('写锁等待超时后不能进入事务')
+            with self.assertRaisesRegex(ValueError, '回滚'), budget.connect() as db:
+                self.assertTrue(lock.locked())
+                budget._set(db, 'pending', 1)
+                raise ValueError('回滚')
+            self.assertFalse(lock.locked())
+            with budget.connect() as db:
+                self.assertIsNone(budget._get(db, 'pending'))
+
     def test_empty_test_parent_cleanup_preserves_files_recent_directories_and_owned_paths(self):
         with tempfile.TemporaryDirectory() as temporary:
             budget = DiskBudget(temporary, {'disk_min_free_gb': 0, 'disk_resume_free_gb': 0})

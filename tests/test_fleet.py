@@ -232,14 +232,12 @@ class FleetTests(unittest.TestCase):
         self.assertFalse((self.root / 'manager/Cookies/youtube.txt').exists())
         self.assertFalse(self.b.fleet.local_settings()['config'].get('youtube_cookie'))
 
-    def test_source_probe_runs_on_selected_worker(self):
+    def test_rotation_settings_are_forwarded_to_selected_worker(self):
         self.serve('beta')
-        with patch('webapp.clash_routes.probe_instance', return_value={'ok': True}) as probe:
-            response = self.client.post('/api/network/test', json={'source': 'huggingface'},
-                headers={**self.headers, 'X-Instance-ID': 'beta'})
+        response = self.client.post('/api/clash/rotation', json={'every': 6, 'count_failures': False},
+            headers={**self.headers, 'X-Instance-ID': 'beta'})
         self.assertEqual(response.status_code, 200, response.text)
-        self.assertEqual(probe.call_args.args[1].directory, self.b.directory / 'clash')
-        self.assertTrue(response.json['ok'])
+        self.assertEqual(response.json['rotation']['every'], 6)
 
     def test_import_affinity_and_legacy_claims_are_blocked(self):
         job = self.manager.create('import', {'base': str(self.root / 'manager'), 'import_id': 'fixture'})

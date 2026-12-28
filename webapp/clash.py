@@ -247,24 +247,29 @@ class ClashManager:
                 'id': '', 'start_index': 0, **self.config.get('rotation', {})}
 
     def configure_rotation(self, data):
-        if not isinstance(data, dict) or set(data) != {'enabled', 'nodes', 'every', 'count_failures'}:
-            raise ValueError('请提交完整的节点轮换配置。')
-        enabled, names, every, count_failures = (data[key] for key in ('enabled', 'nodes', 'every', 'count_failures'))
-        if type(enabled) is not bool or type(count_failures) is not bool:
-            raise ValueError('轮换开关和失败计数必须为布尔值。')
-        if type(every) is not int or not 1 <= every <= 1000:
-            raise ValueError('轮换间隔必须是 1 到 1000 之间的整数。')
-        if (not isinstance(names, list) or any(not isinstance(name, str) for name in names)
-                or len(set(names)) != len(names)):
-            raise ValueError('轮换节点必须是无重复的节点名称列表。')
+        pool_fields = {'enabled', 'nodes'}
+        video_fields = {'every', 'count_failures'}
+        fields = pool_fields | video_fields
+        if not isinstance(data, dict) or set(data) not in (pool_fields, video_fields, fields):
+            raise ValueError('请提交共享节点列表或视频轮换规则。')
         with self.guard():
             self.reload()
+            previous = self.rotation()
+            # 共享节点与视频规则分别提交，在同一个锁内合并，避免覆盖另一个页面刚保存的配置。
+            data = {key: data.get(key, previous[key]) for key in fields}
+            enabled, names, every, count_failures = (data[key] for key in ('enabled', 'nodes', 'every', 'count_failures'))
+            if type(enabled) is not bool or type(count_failures) is not bool:
+                raise ValueError('轮换开关和失败计数必须为布尔值。')
+            if type(every) is not int or not 1 <= every <= 1000:
+                raise ValueError('轮换间隔必须是 1 到 1000 之间的整数。')
+            if (not isinstance(names, list) or any(not isinstance(name, str) for name in names)
+                    or len(set(names)) != len(names)):
+                raise ValueError('轮换节点必须是无重复的节点名称列表。')
             available = {node['name'] for node in self.nodes() if not is_notice(node['name'])}
             if any(name not in available for name in names):
                 raise ValueError('轮换列表包含已移除或无效的节点，请重新选择。')
             if enabled and len(names) < 2:
                 raise ValueError('开启自动轮换至少需要选择两个节点。')
-            previous = self.rotation()
             if all(previous[key] == data[key] for key in data):
                 return
             self.config['rotation'] = {**data, 'id': secrets.token_hex(16),

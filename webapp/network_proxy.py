@@ -1,6 +1,5 @@
 """实例对外请求的代理选择。"""
 import os
-import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 
@@ -13,27 +12,33 @@ current_proxy = ContextVar('instance_proxy', default=None)
 PROXY_VARIABLES = {'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy'}
 
 
-def resolve_proxy(config, clash=None, *, nemo=False):
+def resolve_connection(config, clash=None, *, nemo=False):
     mode = config.get('proxy_mode', 'manual')
     if mode == 'clash':
         if clash is not None:
             snapshot = clash.nemo_snapshot() if nemo else clash.snapshot()
-            return snapshot['proxy']
+            return snapshot['proxy'], {'mode': mode, 'node': snapshot.get('node') or None}
         proxy = config.get('_resolved_clash_proxy')
         if not proxy:
             raise ClashError('当前实例代理暂不可用，请检查「网络与代理」。')
-        return proxy
-    return config.get('proxy', '').strip() if mode == 'manual' else ''
+        return proxy, {'mode': mode, 'node': config.get('_resolved_clash_node') or None}
+    proxy = config.get('proxy', '').strip() if mode == 'manual' else ''
+    return proxy, {'mode': mode, 'node': None}
+
+
+def resolve_proxy(config, clash=None, *, nemo=False):
+    return resolve_connection(config, clash, nemo=nemo)[0]
 
 
 @contextmanager
 def use_proxy(config, clash=None, *, nemo=False):
-    # 每次工作固定连接方式并随分片上下文传递，避免并发请求改写进程环境。
-    token = current_proxy.set(resolve_proxy(config, clash, nemo=nemo))
+    # 单次文件执行固定代理及其节点快照，节点名仅用于实例内运行状态展示。
+    proxy, connection = resolve_connection(config, clash, nemo=nemo)
+    proxy_token = current_proxy.set(proxy)
     try:
-        yield
+        yield connection
     finally:
-        current_proxy.reset(token)
+        current_proxy.reset(proxy_token)
 
 
 def proxy_mapping(config=None):
@@ -52,29 +57,6 @@ def configure_requests(session, proxies):
 
 def source_session():
     return configure_requests(requests.Session(), proxy_mapping())
-
-
-def probe_instance(config, clash, url, *, nemo=False):
-    mode = config.get('proxy_mode', 'manual')
-    snapshot = (clash.nemo_snapshot() if nemo else clash.snapshot()) if mode == 'clash' else None
-    proxy = snapshot['proxy'] if snapshot else resolve_proxy(config)
-    result = dict(ok=False, mode=mode, node=snapshot['node'] if snapshot else None)
-    started = time.monotonic()
-    # 用和任务相同的出口发起小请求，只读取响应头，避免拉取大文件或泄漏上游异常详情。
-    with configure_requests(requests.Session(), {'http': proxy, 'https': proxy} if proxy else {}) as session:
-        try:
-            with session.get(url, stream=True, allow_redirects=False, timeout=(5, 10)) as response:
-                status = response.status_code
-        except requests.exceptions.Timeout:
-            return {**result, 'message': '访问源站超时。'}
-        except requests.exceptions.SSLError:
-            return {**result, 'message': '源站证书校验失败。'}
-        except requests.exceptions.RequestException:
-            return {**result, 'message': '连接源站失败，请检查本实例的出口、代理和 DNS。'}
-    message = {403: '源站拒绝访问。', 429: '源站请求受限，请稍后重试。'}.get(status, '源站返回异常响应。')
-    ok = 200 <= status < 300
-    return {**result, 'ok': ok, 'status': status, 'ms': round((time.monotonic() - started) * 1000),
-            'message': '连接成功。' if ok else message}
 
 
 def fetch_source(request, url, **kwargs):

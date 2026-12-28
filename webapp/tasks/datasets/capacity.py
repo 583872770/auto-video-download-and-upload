@@ -1,5 +1,5 @@
 """直链文件的实例内并发控制。只有持有调度锁的线程更新状态。"""
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass
 import time
 
@@ -107,6 +107,9 @@ class LinkCapacity:
         self.hold_until = 0
         self.pressure = ''
         self.awaiting_success = False
+        self.windows = deque(maxlen=3)
+        self.next_source_cut = 0
+        self.last_cut_limit = None
 
     def record(self, job, result):
         # 仅计入本轮任务已结算的文件。重定向、取消、失租及永久错误不参与故障率。
@@ -159,8 +162,17 @@ class LinkCapacity:
         low, recover = memory_bounds(values['memory_total'])
         available = values['memory_available']
         errors, success = self.results['source'], self.results['ok']
-        # 每个窗口独立计数。偶发 502 不降速，密集错误才减少新请求。
-        source_busy = errors >= 3 and errors * 5 >= errors + success
+        # 一批同时结算可能集中上报超时。连续两个有错误的窗口且近期占比达到
+        # 20% 才小幅收缩；当前窗口至少一半失败时快速保护。空闲后的旧样本不参与。
+        while self.windows and now - self.windows[0][0] >= 3 * SAMPLE_SECONDS:
+            self.windows.popleft()
+        self.windows.append((now, errors, success))
+        recent_errors = sum(e for _, e, _ in self.windows)
+        recent_ok = sum(n for _, _, n in self.windows)
+        severe = errors >= 3 and errors >= success
+        sustained = (len(self.windows) >= 2 and self.windows[-2][1] > 0 and errors > 0
+                     and recent_errors >= 3 and recent_errors * 4 >= recent_ok)
+        source_busy = severe or sustained
         reason = ''
         if available < low:
             reason = 'memory'
@@ -183,13 +195,20 @@ class LinkCapacity:
             self.hold_until = now + RECOVERY_SECONDS
             if available < low / 2:
                 return Capacity(1, reason)
-            # 同一批在途文件的迟到反馈不能连续触发多次减半。
-            if used <= limit or reason == 'memory':
-                limit = max(1, limit // 2 if reason in ('memory', 'disk', 'source') else limit * 3 // 4)
+            # 等待在途文件自然收尾，避免同一波延迟错误在每次采样时都触发降容。
+            if reason == 'source':
+                if used <= limit and now >= self.next_source_cut:
+                    self.last_cut_limit = limit
+                    self.next_source_cut = now + RECOVERY_SECONDS
+                    limit = max(1, limit // 2 if severe else limit * 4 // 5)
+            elif used <= limit or reason == 'memory':
+                limit = max(1, limit // 2 if reason in ('memory', 'disk') else limit * 3 // 4)
             return Capacity(limit, reason)
         if limit == 0:
             return Capacity(1, 'ramp')
         if limit >= requested:
+            if now >= self.hold_until:
+                self.pressure = ''
             return Capacity(requested)
         if now < self.hold_until:
             return Capacity(limit, self.pressure)
@@ -198,12 +217,17 @@ class LinkCapacity:
         if cpu >= CPU_RECOVER or io >= IO_HIGH:
             return Capacity(limit, 'cpu' if cpu >= CPU_RECOVER else 'io')
         # 只有现有容量已被使用时才继续扩张。空队列和退避等待不会积累突发额度。
-        if self.awaiting_success or (errors and not success):
+        if self.awaiting_success or (errors and errors * 4 >= success):
             return Capacity(limit, 'source')
         if used + success < limit:
             return Capacity(limit, 'ramp')
         step = max(1, min(START_LIMIT, limit // (4 if self.pressure else 2)))
+        # 接近上次出错的并发数时降低增长幅度，避免恢复后马上回到拥塞点。
+        if self.last_cut_limit and limit >= self.last_cut_limit * .75:
+            step = min(step, max(1, limit // 10))
         limit = min(requested, limit + step)
+        if self.last_cut_limit and limit >= min(requested, self.last_cut_limit):
+            self.last_cut_limit = None
         if limit == requested:
             self.pressure = ''
         return Capacity(limit, 'ramp' if limit < requested else '')

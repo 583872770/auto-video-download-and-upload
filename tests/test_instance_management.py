@@ -96,11 +96,15 @@ class InstanceManagementTests(unittest.TestCase):
                         response = client.post('/api/disk/cleanup', headers=selected)
                     self.assertEqual(response.status_code, 200, response.json)
                     self.assertIs(cleanup.call_args.args[0], app.extensions['task_store'])
-                    with patch('webapp.clash_routes.probe_instance', return_value={'instance': target}) as probe:
-                        response = client.post('/api/network/test', json={'source': 'nemo'}, headers=selected)
+                    rules = {'every': 12, 'count_failures': False}
+                    manager = app.extensions['clash']
+                    with patch.object(manager, 'configure_rotation', wraps=manager.configure_rotation) as configure:
+                        response = client.post('/api/clash/rotation', json=rules, headers=selected)
                     self.assertEqual(response.status_code, 200, response.json)
-                    self.assertEqual(response.json['instance'], target)
-                    probe.assert_called_once()
+                    configure.assert_called_once_with(rules)
+                    readback = client.get('/api/clash/rotation', headers=selected)
+                    self.assertEqual(readback.json['every'], 12)
+                    self.assertFalse(readback.json['count_failures'])
 
     def test_missing_or_offline_target_never_changes_entry_configuration(self):
         client, headers = self.clients()['alpha']
@@ -177,9 +181,9 @@ class InstanceManagementTests(unittest.TestCase):
         response = client.get('/api/clash', headers=selected)
         self.assertEqual(response.status_code, 200, response.json)
         self.assertFalse(response.json['connection_edit_locked'], response.json)
-        with patch('webapp.clash_routes.probe_instance', return_value={'ok': True}):
-            response = client.post('/api/network/test', json={'source': 'nemo'}, headers=selected)
-        self.assertEqual(response.status_code, 200, response.json)
+        rotation = client.get('/api/clash/rotation', headers=selected)
+        self.assertEqual(rotation.status_code, 200, rotation.json)
+        self.assertFalse(rotation.json['locked'])
         self.assertEqual(self.a.get(task['id'])['status'], 'running')
         with self.manager.connect() as db:
             alpha = db.execute(instances.select().where(instances.c.id == 'alpha')).mappings().one()

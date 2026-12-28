@@ -7,11 +7,11 @@ import socket
 from contextlib import contextmanager, nullcontext
 from functools import lru_cache
 from types import SimpleNamespace
-from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 import urllib3
 
-from webapp.network_proxy import current_proxy
+from webapp.tasks.datasets.sources.link_connections import REDIRECTS, open_response
 from webapp.tasks.datasets.errors import LinkSourceUnavailable, TransferError, source_http_error
 from webapp.tasks.datasets.external_log import record_failure, record_request
 from webapp.tasks.datasets.sources.base import MAX_LINK_CHARS, DatasetSource
@@ -107,20 +107,7 @@ def request_file(parsed):
     if not addresses or not all(public_address(entry[4][0]) for entry in addresses):
         raise TransferError('仅允许下载公网地址的文件。', retry=False)
     # 使用已检查的 IP 建立连接，代理也不再解析源站域名。TLS 和 Host 仍按原域名校验。
-    address = addresses[0][4][0]
-    authority = f'[{address}]' if ':' in address else address
-    url = urlunsplit(parsed._replace(netloc=f'{authority}:{port}'))
-    tls = dict(server_hostname=host, assert_hostname=host) if parsed.scheme == 'https' else {}
-    proxy = current_proxy.get()
-    if proxy:
-        auth = urllib3.util.parse_url(proxy).auth
-        headers = urllib3.make_headers(proxy_basic_auth=unquote(auth)) if auth else {}
-        manager = urllib3.ProxyManager(proxy, proxy_headers=headers, **tls)
-    else:
-        manager = urllib3.PoolManager(**tls)
-    with manager, manager.request('GET', url, headers={'Host': parsed.netloc, 'Accept-Encoding': 'identity'},
-                                  timeout=urllib3.Timeout(connect=8, read=35), redirect=False, retries=False,
-                                  preload_content=False, decode_content=False) as response:
+    with open_response(parsed, port, [entry[4][0] for entry in addresses]) as response:
         yield response
 
 
@@ -183,7 +170,7 @@ class LinkSource(DatasetSource):
                 with request_file(parsed) as response:
                     # 跳转地址可能携带临时签名。只记阶段、行号和状态，不记录地址与响应头。
                     status = SimpleNamespace(status_code=response.status)
-                    if response.status in (301, 302, 303, 307, 308) and response.headers.get('Location'):
+                    if response.status in REDIRECTS and response.headers.get('Location'):
                         if hop == 5:
                             record_failure('下载直链文件：重定向次数过多', response=status,
                                            method='GET', diagnostics=details)

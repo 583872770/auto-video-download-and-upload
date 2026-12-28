@@ -134,6 +134,15 @@ function setLimit(event: Event) {
       <SettingField :field="nemoRequestIntervalMax" />
       <SettingField :field="nemoRetryAfterEnabled" />
     </div>
+    <p class="muted">
+      启用 Clash 共享节点轮换时，收到 HTTP 429 后会等待在途请求结束，再尝试切换到其他可用节点。
+      源站冷却时间继续生效。
+    </p>
+    <RouterLink
+      class="text-link"
+      :to="{ path: '/proxy', query: { instance_id: instances.selectedId || undefined } }"
+      >管理全局代理和共享轮换节点 →</RouterLink
+    >
   </section>
   <section class="card">
     <h2>当前运行</h2>

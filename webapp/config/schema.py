@@ -62,7 +62,6 @@ SETTINGS = MappingProxyType({
     'shard_downloads': Setting(True, scope='task'),
     'storage_mode': Setting('local', scope='task'),
     'fragment_concurrency': Setting(8, limits=(1, 16), scope='policy', persist_runtime=True, pipeline_key=True),
-    'youtube_source_address': Setting(),
     'youtube_start_interval': Setting(50, limits=(0, 600)),
     'youtube_task_rest_interval': Setting(10, limits=(0, 3600), persist_runtime=True, pipeline_key=True),
     'youtube_throttle_cooldown': Setting(300, limits=(30, 3600)),

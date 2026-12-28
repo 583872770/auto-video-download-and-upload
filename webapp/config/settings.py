@@ -1,6 +1,5 @@
 """Validate settings used by the YouTube download service."""
 import re
-import ipaddress
 from pathlib import Path
 import tempfile
 from urllib.parse import urlsplit
@@ -40,12 +39,6 @@ def validate_settings(config):
             any(not isinstance(item, str) or not re.fullmatch(r'[a-f0-9]{32}', item) for item in pool) or
             len(set(pool)) != len(pool)):
         raise ValueError('Cookie 账号池必须为不重复的已保存 Cookie ID 列表，最多 50 个。')
-    source = config.get('youtube_source_address', '')
-    try:
-        if source:
-            ipaddress.ip_address(source)
-    except (ValueError, TypeError):
-        raise ValueError('直连源地址必须是本机可用的 IPv4 或 IPv6 地址；留空自动选择。') from None
     sleep_preset = config.get('youtube_sleep_preset', True)
     if sleep_preset in ('true', 'false'):
         config['youtube_sleep_preset'] = sleep_preset == 'true'

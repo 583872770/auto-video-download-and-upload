@@ -109,6 +109,121 @@ class LinkContract:
         self.enterContext(patch.object(links, 'public_address', lambda ip: str(ip) == '127.0.0.1' or public(ip)))
         return f'http://127.0.0.1:{server.server_port}'
 
+    def test_batch_claims_and_mixed_settlement_keep_distinct_leases(self):
+        from webapp.tasks.datasets.transfer import claim_links, settle_links, FileResult, LeaseLost
+        from webapp.tasks.datasets.errors import TransferError, LinkSourceUnavailable
+        from webapp.tasks.datasets.metrics import read_session
+        job = self.create('\n'.join(f'https://example.org/{i}.bin' for i in range(50)), 'test')
+        self.assertEqual(start_dataset(self, job, self.headers).status_code, 200)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            batches = list(pool.map(lambda _: claim_links(self.store, job, 6), range(3)))
+        work = [entry for batch in batches for entry in batch]
+        self.assertEqual(len({w[1]['seq'] for w in work}), 18)
+        self.assertEqual(len({w[2] for w in work}), 18)
+        batch = [FileResult(i, owner) for _, i, owner in batches[0]]
+        for idx, result in enumerate(batch):
+            result.item.update(size=idx+1, verified_size=idx+1, verified_md5='0'*32)
+        batch[1].error = LinkSourceUnavailable('服务繁忙')
+        batch[2].error = TransferError('已删除', retry=False)
+        batch[3].stopped = True
+        batch[4].owner = 'invalid'
+        signals = settle_links(self.store, job, batch + [batch[0]])
+        self.assertEqual(signals[:4], ['ok', 'source', None, None])
+        self.assertIsInstance(signals[4], LeaseLost)
+        self.assertEqual(signals[5], 'ok')
+        self.assertIsInstance(signals[6], LeaseLost)
+        self.assertTrue(all(isinstance(x, LeaseLost) for x in settle_links(self.store, job, batch)))
+        with self.store.connect() as db:
+            j = db.execute(select(dataset_jobs).where(dataset_jobs.c.id == job)).one()
+            self.assertEqual((j.completed, j.failed, j.busy, j.completed_bytes, j.total_bytes), (2, 1, 13, 7, 7))
+            self.assertEqual(read_session(db, job, 'local')['bytes'], 7)
+            self.assertEqual(sorted(db.execute(select(dataset_delivery_receipts.c.size)).scalars()), [1, 6])
+            self.assertEqual(db.execute(select(link_failures.c.object_seq)).scalar_one(), batch[2].item['seq'])
+            for idx, attempts in ((1, 1), (3, 0)):
+                row = db.execute(select(dataset_objects).where(
+                    dataset_objects.c.seq == batch[idx].item['seq'])).one()
+                self.assertEqual((row.state, row.attempts, row.owner), ('queued', attempts, None))
+            db.execute(dataset_objects.update().where(dataset_objects.c.seq == batch[1].item['seq'])
+                       .values(available_at=1))
+            db.execute(dataset_objects.update().where(dataset_objects.c.seq == batch[4].item['seq'])
+                       .values(lease_until=1))
+        again = claim_links(self.store, job, 3)
+        self.assertEqual([w[1]['seq'] for w in again[:2]], [batch[4].item['seq'], batch[1].item['seq']])
+        self.assertNotEqual(again[0][2], batches[0][4][2])
+        with self.store.connect() as db:
+            self.assertEqual(db.execute(select(dataset_jobs.c.busy)).scalar_one(), 15)
+        self.assertEqual(claim_links(self.store, job, 0), [])
+
+    def test_link_batches_pause_and_transfer_expired_lease_across_instances(self):
+        from tests.test_fleet import FleetTests
+        from webapp.tasks.datasets.transfer import claim_links, settle_links, FileResult, LeaseLost
+        self.url = self.store.db.url
+        FleetTests.setup_fleet(self)
+        self.store = self.manager
+        job = self.create('\n'.join(f'https://cdn.example/{i}.bin' for i in range(9)), 'test')
+        alpha = {**self.headers, 'X-Instance-ID': 'alpha'}
+        beta = {**self.headers, 'X-Instance-ID': 'beta'}
+        for headers in (alpha, beta):
+            self.assertEqual(start_dataset(self, job, headers).status_code, 200)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a, b = list(pool.map(lambda node: claim_links(node, job, 4), (self.a, self.b)))
+        self.assertEqual(len({i['seq'] for _, i, _ in a + b}), 8)
+        self.assertEqual(workbench_action(self, job, 'pause', alpha).status_code, 200)
+        self.assertEqual(claim_links(self.a, job, 4), [])
+        with self.store.connect() as db:
+            db.execute(dataset_objects.update().where(dataset_objects.c.seq == a[0][1]['seq']).values(lease_until=0))
+        b.extend(claim_links(self.b, job, 4))
+        self.assertEqual(b[4][1]['seq'], a[0][1]['seq'])
+
+        def finish(node, work):
+            batch = []
+            for _, item, owner in work:
+                item.update(size=7, verified_size=7, verified_md5='0'*32)
+                batch.append(FileResult(item, owner))
+            return settle_links(node, job, batch)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = pool.submit(finish, self.a, a), pool.submit(finish, self.b, b)
+            signals = first.result()
+            self.assertIsInstance(signals[0], LeaseLost)
+            self.assertEqual(signals[1:], ['ok']*3)
+            self.assertEqual(second.result(), ['ok']*6)
+        with self.store.connect() as db:
+            counts = db.execute(select(dataset_delivery_receipts.c.instance_id, func.count()).group_by(
+                dataset_delivery_receipts.c.instance_id)).all()
+            self.assertEqual(dict(counts), {'alpha': 3, 'beta': 6})
+            row = db.execute(select(dataset_jobs).where(dataset_jobs.c.id == job)).one()
+            self.assertEqual((row.completed, row.busy, row.completed_bytes, row.state), (9, 0, 63, 'complete'))
+
+    def test_batch_rollback_does_not_repeat_placeholder_write(self):
+        from sqlalchemy.exc import OperationalError
+        from webapp.tasks.datasets import transfer
+        from webapp.tasks.datasets.transfer import claim_links, settle_links, FileResult
+        job = self.create('https://example.org/a.bin\nhttps://example.org/b.bin', 'test')
+        self.assertEqual(start_dataset(self, job, self.headers).status_code, 200)
+        items = [FileResult(item, owner, placeholder=self.root / item['path'])
+                 for _, item, owner in claim_links(self.store, job, 2)]
+        for result in items:
+            result.item.update(size=7, verified_size=7, verified_md5='0'*32)
+        record = transfer.metrics.record_delivery
+        calls = 0
+
+        def conflict(*args):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise OperationalError(None, None, Exception(1213, 'deadlock'))
+            return record(*args)
+
+        with patch.object(transfer.metrics, 'record_delivery', side_effect=conflict), \
+             patch.object(transfer, 'save_placeholder', wraps=transfer.save_placeholder) as save:
+            self.assertEqual(settle_links(self.store, job, items), ['ok', 'ok'])
+            self.assertEqual((calls, save.call_count), (2, 2))
+        with self.store.connect() as db:
+            row = db.execute(select(dataset_jobs)).one()
+            self.assertEqual((row.state, row.completed, row.completed_bytes, row.busy), ('complete', 2, 14, 0))
+            self.assertEqual(db.execute(select(func.count()).select_from(dataset_delivery_receipts)).scalar_one(), 2)
+
     def test_large_import_cross_chunk_dedup_and_cleanup(self):
         # 同时超过原先文件和条数上限，且大量大小写相同的文件名跨事务冲突。
         chunks = [b''.join(f'https://example.org/a.bin?i={i}&s={"z"*390}\r\n'.encode()
@@ -571,6 +686,55 @@ class LinkContract:
         with self.store.connect() as db:
             self.assertIsNone(db.execute(select(link_manifest_chunks).where(link_manifest_chunks.c.job_id == identity)).first())
 
+
+
+class LinkWorkerTests(unittest.TestCase):
+    def test_writer_routes_results_and_survives_failed_commit(self):
+        from concurrent.futures import Future
+        from webapp.tasks.datasets.settlements import LinkWriter
+        from webapp.tasks.datasets.transfer import LeaseLost
+
+        calls = []
+
+        def commit(job_id, items):
+            calls.append((job_id, items))
+            if job_id == 'failed':
+                raise RuntimeError('写入失败')
+            if job_id == 'missing':
+                return []
+            return items
+
+        writer = LinkWriter(commit)
+        pending = [Future() for _ in range(4)]
+        # 启动前排入同一批，确定性覆盖不同任务混排、部分失租和写库异常。
+        for (job, item), done in zip([('a', 'ok'), ('failed', 'disk'), ('a', LeaseLost()), ('missing', 'ok')],
+                                     pending, strict=True):
+            writer.queue.put((job, item, done))
+        with writer:
+            self.assertEqual(pending[0].result(timeout=5), 'ok')
+            with self.assertRaisesRegex(RuntimeError, '写入失败'):
+                pending[1].result(timeout=5)
+            with self.assertRaises(LeaseLost):
+                pending[2].result(timeout=5)
+            with self.assertRaisesRegex(RuntimeError, '文件数'):
+                pending[3].result(timeout=5)
+            self.assertEqual(writer.submit('a', 'source'), 'source')
+        self.assertEqual([(job, len(rows)) for job, rows in calls],
+                         [('a', 2), ('failed', 1), ('missing', 1), ('a', 1)])
+        self.assertFalse(writer.thread.is_alive())
+
+    def test_directory_creation_race_requires_confirmed_path(self):
+        from pathlib import PureWindowsPath
+        from webapp.tasks.datasets.destinations.local import resolves_to_self
+
+        path = PureWindowsPath('C:/links/file.dat')
+        extended = PureWindowsPath('//?/C:/links/file.dat')
+        elsewhere = PureWindowsPath('C:/outside/file.dat')
+        with patch.object(PureWindowsPath, 'resolve', create=True, side_effect=[extended, path]):
+            self.assertTrue(resolves_to_self(path))
+        for results in ([extended, elsewhere], [extended, extended], [elsewhere]):
+            with patch.object(PureWindowsPath, 'resolve', create=True, side_effect=results):
+                self.assertFalse(resolves_to_self(path))
 
 
 class SQLiteFixture:

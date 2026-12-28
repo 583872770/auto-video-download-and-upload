@@ -90,8 +90,6 @@ def build_ydl_options(config, base):
         options['proxy'] = config['proxy']
     if config.get('proxy_mode') == 'direct':
         options['proxy'] = ''
-        if config.get('youtube_source_address'):
-            options['source_address'] = config['youtube_source_address']
     elif config.get('proxy_mode') == 'clash':
         if not config.get('_resolved_clash_proxy'):
             raise ValueError('请通过 Web 页面创建使用 Clash 订阅代理的下载任务。')

@@ -12,24 +12,16 @@ import { confirmAction } from '../../composables/dialogs';
 interface Rotation {
   enabled: boolean;
   nodes: string[];
-  every: number;
-  count_failures: boolean;
-  completed?: number;
-  remaining?: number;
-  next_node?: string;
-  workers?: Array<{ slot: number; completed: number; next_node: string }>;
 }
 interface Clash {
   installed: boolean;
   running: boolean;
   selected: string;
-  proxy_url: string;
   mode: string;
   error: string;
   locked: boolean;
   connection_edit_locked: boolean;
   connection_lock_reason: string;
-  probe_sources: Array<{ id: string; name: string }>;
   subscription_locked: boolean;
   rotation_locked: boolean;
   rotation_lock_reason: string;
@@ -52,6 +44,7 @@ interface Clash {
   testing: { running: boolean; total?: number; done?: number };
   rotation: Rotation;
 }
+const activeTab = ref<'connection' | 'nodes'>('connection');
 const instances = useInstances(),
   resource = useResource<Clash>(),
   op = useOperation();
@@ -61,17 +54,9 @@ const modeLabels: Record<string, string> = {
   manual: '手动代理',
   clash: 'Clash 订阅代理',
 };
-interface ProbeResult {
-  mode: string;
-  node: string | null;
-  status?: number;
-  ms?: number;
-  message: string;
-}
-const probes = ref<Record<string, ProbeResult>>({});
-const connection = reactive({ proxy_mode: 'direct', proxy: '', youtube_source_address: '' }),
+const connection = reactive({ proxy_mode: 'direct', proxy: '' }),
   connectionBaseline = ref('');
-const rotation = reactive<Rotation>({ enabled: false, nodes: [], every: 1, count_failures: true }),
+const rotation = reactive<Rotation>({ enabled: false, nodes: [] }),
   rotationBaseline = ref('');
 const subscription = reactive({ id: '', name: '', url: '' }),
   subscriptionBaseline = ref(JSON.stringify(subscription));
@@ -120,8 +105,6 @@ function resetRotation() {
   Object.assign(rotation, {
     enabled: saved.enabled,
     nodes: [...saved.nodes],
-    every: saved.every,
-    count_failures: saved.count_failures,
   });
   rotationBaseline.value = JSON.stringify(rotation);
 }
@@ -132,13 +115,11 @@ async function loadConnection() {
   Object.assign(connection, {
     proxy_mode: response.config.proxy_mode,
     proxy: response.config.proxy || '',
-    youtube_source_address: response.config.youtube_source_address || '',
   });
   connectionBaseline.value = JSON.stringify(connection);
 }
 async function changed() {
   resource.clear();
-  probes.value = {};
   connectionBaseline.value = '';
   rotationBaseline.value = '';
   Object.assign(subscription, { id: '', name: '', url: '' });
@@ -156,31 +137,8 @@ async function action(path: string, body: unknown = {}) {
     });
     await refresh();
     if (resource.error.value) throw new Error('操作已提交，读取状态失败，请刷新核对。');
-    if (path === '/api/clash/select' || path === '/api/clash/stop') probes.value = {};
     op.message.value = value.message || '操作已提交，状态已刷新。';
     op.message.value = `「${instances.name}」${op.message.value}`;
-  });
-}
-function probeResult(source: string) {
-  const result = probes.value[source];
-  if (!result) return '待检测';
-  return [
-    result.message,
-    result.status && 'HTTP ' + result.status,
-    result.ms == null ? '' : result.ms + ' ms',
-    result.node || modeLabels[result.mode],
-  ]
-    .filter(Boolean)
-    .join(' · ');
-}
-async function runProbe(source: string) {
-  await op.run(async () => {
-    delete probes.value[source];
-    probes.value[source] = await api.request<ProbeResult>('/api/network/test', {
-      method: 'POST',
-      body: { source },
-      scope: instances.scope(),
-    });
   });
 }
 async function saveConnection() {
@@ -198,7 +156,6 @@ async function saveConnection() {
     )
       throw new Error('连接配置尚未读回确认，草稿已保留。');
     connectionBaseline.value = JSON.stringify(connection);
-    probes.value = {};
     await refresh();
     op.message.value = '连接配置已保存，后续任务使用新配置。';
   });
@@ -219,7 +176,6 @@ async function saveSubscription(actionName: string) {
       },
     );
     subscription.url = '';
-    probes.value = {};
     await loadConnection();
     await refresh();
     if (resource.error.value) throw new Error('订阅操作已提交，状态读取失败，请刷新核对。');
@@ -245,13 +201,11 @@ async function saveRotation() {
       JSON.stringify({
         enabled: r.enabled,
         nodes: r.nodes,
-        every: r.every,
-        count_failures: r.count_failures,
       }) !== expected
     )
       throw new Error('轮换配置尚未读回确认，草稿已保留。');
     rotationBaseline.value = expected;
-    op.message.value = '自动轮换配置已保存。';
+    op.message.value = '共享节点轮换已保存。';
   });
 }
 usePolling(
@@ -266,7 +220,7 @@ usePolling(
       <div>
         <span class="eyebrow">NETWORK & PROXY</span>
         <h1>网络与代理</h1>
-        <p>为所选实例配置网络出口并检查源站连通性。</p>
+        <p>管理所选实例的全局代理。该实例的各类任务共用此连接设置。</p>
       </div>
       <button :disabled="dirty || op.busy.value" @click="changed">刷新状态</button>
     </div>
@@ -276,13 +230,44 @@ usePolling(
     </p>
     <p v-if="op.message.value" class="notice" role="status">{{ op.message.value }}</p>
     <template v-if="resource.data.value">
+      <section class="connection-summary" aria-label="全局代理状态">
+        <div>
+          <span class="connection-label">全局连接方式</span>
+          <strong>{{ modeLabels[resource.data.value.mode] || resource.data.value.mode }}</strong>
+        </div>
+        <div v-if="resource.data.value.mode === 'clash'">
+          <span class="connection-label">默认节点</span>
+          <strong>{{ resource.data.value.selected || '尚未选择' }}</strong>
+        </div>
+        <div v-if="resource.data.value.mode === 'clash'">
+          <span class="connection-label">代理服务</span>
+          <strong>{{
+            resource.data.value.running
+              ? '运行中'
+              : resource.data.value.installed
+                ? '已安装，未启动'
+                : '未安装'
+          }}</strong>
+        </div>
+      </section>
+      <nav class="proxy-tabs" aria-label="网络与代理设置">
+        <button
+          type="button"
+          :aria-pressed="activeTab === 'connection'"
+          @click="activeTab = 'connection'"
+        >
+          全局代理
+        </button>
+        <button type="button" :aria-pressed="activeTab === 'nodes'" @click="activeTab = 'nodes'">
+          订阅与节点
+        </button>
+      </nav>
       <p v-if="resource.data.value.locked" class="notice">
         {{ resource.data.value.connection_lock_reason }}
       </p>
-      <form class="card" @submit.prevent="saveConnection">
-        <h2>实例连接</h2>
-        <p>当前使用 {{ modeLabels[resource.data.value.mode] || resource.data.value.mode }}</p>
-        <p class="muted">本实例所有任务的来源读取、文件下载和云端交付共用此配置。</p>
+      <form v-show="activeTab === 'connection'" class="card" @submit.prevent="saveConnection">
+        <h2>全局连接方式</h2>
+        <p class="muted">下载工作台会显示在途任务实际使用的连接和节点。</p>
         <fieldset
           :disabled="!editable || op.busy.value || resource.data.value.connection_edit_locked"
         >
@@ -305,64 +290,17 @@ usePolling(
               />
             </label>
           </div>
-          <details v-if="connection.proxy_mode === 'direct'">
-            <summary>YouTube 直连设置</summary>
-            <label>
-              本地出口 IP
-              <input
-                v-model.trim="connection.youtube_source_address"
-                placeholder="留空自动选择，:: 仅使用 IPv6"
-              />
-            </label>
-            <p class="muted">用于 YouTube 登录检测和下载。</p>
-          </details>
-          <button :disabled="!connectionDirty">保存连接</button>
+          <button :disabled="!connectionDirty">保存全局代理</button>
         </fieldset>
       </form>
-      <section class="card">
-        <h2>来源连通性</h2>
-        <p class="muted">使用本实例已保存的连接做短请求，结果反映本次源站访问。</p>
-        <div class="table-scroll">
-          <table>
-            <thead>
-              <tr>
-                <th>任务来源</th>
-                <th>检测结果</th>
-                <th>操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="source in resource.data.value.probe_sources" :key="source.id">
-                <td>{{ source.name }}</td>
-                <td aria-live="polite">{{ probeResult(source.id) }}</td>
-                <td>
-                  <button
-                    :disabled="!editable || op.busy.value || connectionDirty"
-                    @click="runProbe(source.id)"
-                  >
-                    检测
-                  </button>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </section>
-      <section class="card">
-        <h2>Clash 代理</h2>
-        <p>
-          {{
-            resource.data.value.mode === 'clash' ? '当前实例使用 Clash' : '当前实例使用其他连接方式'
-          }}
-          ·
-          {{
-            resource.data.value.running
-              ? '内核运行中'
-              : resource.data.value.installed
-                ? '内核未启动'
-                : '内核未安装'
-          }}
-          · 节点 {{ resource.data.value.selected || '未选择' }}
+      <section
+        v-show="activeTab === 'connection'"
+        class="card"
+        v-if="resource.data.value.mode === 'clash' || resource.data.value.running"
+      >
+        <h2>Clash 服务</h2>
+        <p v-if="resource.data.value.mode !== 'clash'" class="muted">
+          内核仍在运行。当前全局连接使用{{ modeLabels[resource.data.value.mode] }}。
         </p>
         <p v-if="resource.data.value.error" class="notice error">{{ resource.data.value.error }}</p>
         <div class="actions">
@@ -390,7 +328,7 @@ usePolling(
           </button>
         </div>
       </section>
-      <form class="card" @submit.prevent="saveSubscription('save')">
+      <form v-show="activeTab === 'nodes'" class="card" @submit.prevent="saveSubscription('save')">
         <h2>订阅管理</h2>
         <fieldset
           :disabled="
@@ -463,35 +401,19 @@ usePolling(
         </fieldset>
         <p v-for="notice in resource.data.value.notices" :key="notice">{{ notice }}</p>
       </form>
-      <section class="card">
+      <section v-show="activeTab === 'nodes'" class="card">
         <h2>订阅节点</h2>
         <form @submit.prevent="saveRotation">
           <fieldset :disabled="!rotationEditable">
             <div class="toolbar">
               <label class="rotation-toggle">
-                <input v-model="rotation.enabled" type="checkbox" role="switch" />自动轮换
+                <input v-model="rotation.enabled" type="checkbox" role="switch" />启用共享节点轮换
               </label>
-              <template v-if="rotation.enabled">
-                <label>
-                  YouTube 每处理视频数
-                  <input
-                    v-model.number="rotation.every"
-                    type="number"
-                    min="1"
-                    max="1000"
-                    required
-                  />
-                </label>
-                <label>
-                  <input v-model="rotation.count_failures" type="checkbox" />YouTube
-                  失败任务计入次数
-                </label>
-              </template>
               <button
                 type="submit"
                 :disabled="!rotationDirty || (rotation.enabled && rotation.nodes.length < 2)"
               >
-                保存轮换配置
+                保存共享轮换
               </button>
             </div>
           </fieldset>
@@ -509,14 +431,18 @@ usePolling(
         </p>
         <template v-if="rotation.enabled">
           <p class="muted">
-            在下方勾选至少两个节点。YouTube 按视频数轮换。组学数据遇到 HTTP 429
-            时等在途请求退出后切换节点，并遵守源站冷却时间。
+            勾选至少两个节点。支持轮换的任务类型共用此列表，各自的规则见实例设置。
           </p>
           <p v-if="rotation.nodes.length">轮换顺序：{{ rotation.nodes.join(' → ') }}</p>
-          <p v-for="worker in resource.data.value.rotation.workers" :key="worker.slot">
-            进程 {{ worker.slot + 1 }}：已处理 {{ worker.completed }}，下一节点
-            {{ worker.next_node }}
-          </p>
+          <RouterLink
+            class="text-link"
+            :to="{
+              path: '/settings',
+              query: { instance_id: instances.selectedId || undefined },
+              hash: '#youtube',
+            }"
+            >查看 YouTube 轮换规则 →</RouterLink
+          >
         </template>
         <div class="toolbar">
           <input
@@ -564,7 +490,7 @@ usePolling(
                   />
                 </td>
                 <td>
-                  {{ node.name }}{{ node.name === resource.data.value.selected ? '（当前）' : '' }}
+                  {{ node.name }}{{ node.name === resource.data.value.selected ? '（默认）' : '' }}
                 </td>
                 <td>{{ node.type }}</td>
                 <td>
@@ -603,6 +529,37 @@ usePolling(
 </template>
 
 <style scoped>
+.connection-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 14px;
+  padding: 18px 20px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #fff;
+}
+.connection-summary > div {
+  display: grid;
+  gap: 5px;
+}
+.connection-label {
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+.connection-summary strong {
+  overflow-wrap: anywhere;
+}
+.proxy-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 16px 0;
+  border-bottom: 1px solid var(--line);
+}
+.proxy-tabs button[aria-pressed='true'] {
+  color: var(--accent);
+  border-color: var(--accent);
+}
 .toolbar > .rotation-toggle {
   display: inline-flex;
   align-items: center;

@@ -36,7 +36,13 @@ class FileActivity:
         self.lock = threading.Lock()
         self.started_at = time.time() if started_at is None else started_at
         self.state = 'preparing'
+        self.connection = None
         self.logs = deque([dict(time=self.started_at, message=MESSAGES[self.state])], maxlen=ATTEMPT_LOG_LIMIT)
+
+    def set_connection(self, connection):
+        # 只保存连接方式及 Clash 节点名，代理地址和认证信息不进入进度缓存。
+        with self.lock:
+            self.connection = dict(connection) if connection else None
 
     def event(self, message, *, level='info', details=''):
         with self.lock:
@@ -51,10 +57,11 @@ class FileActivity:
     def snapshot(self):
         with self.lock:
             speed = self.meter.speed() if self.state in TRANSFER_STAGES else 0
-            return dict(state=self.state, started_at=self.started_at, download_bps=speed, logs=list(self.logs))
+            return dict(state=self.state, started_at=self.started_at, download_bps=speed,
+                        connection=dict(self.connection) if self.connection else None, logs=list(self.logs))
 
 
-def save_file_run(db, store, item, activity, finished_at, message, *, error=None):
+def file_run(item, activity, finished_at, message, *, error=None):
     # 结算已校验租约。同一事务保存文件结果和原始阶段日志，旧执行者无法覆盖新执行的记录。
     if activity is None:
         activity = FileActivity(item['started_at'])
@@ -71,8 +78,8 @@ def save_file_run(db, store, item, activity, finished_at, message, *, error=None
         if used > HISTORY_BYTE_LIMIT:
             break
         logs.appendleft(line)
-    db.execute(store.db.upsert(dataset_file_runs, dict(object_seq=item['seq'], started_at=activity.started_at,
-        finished_at=finished_at, logs='[' + ','.join(logs) + ']'), ['object_seq']))
+    return dict(object_seq=item['seq'], started_at=activity.started_at,
+                finished_at=finished_at, logs='[' + ','.join(logs) + ']')
 
 
 def live_samples(store, rows):

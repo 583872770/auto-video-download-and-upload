@@ -15,6 +15,7 @@ import type { DatasetSource } from '../jobs/datasets/model';
 import { validate } from './model';
 import ScopePanel from '../../components/ScopePanel.vue';
 import YouTubeSettings from './YouTubeSettings.vue';
+import YouTubeRotationSettings from './YouTubeRotationSettings.vue';
 import DatasetSettings from './DatasetSettings.vue';
 import MaintenanceSettings from './MaintenanceSettings.vue';
 import DiagnosticsSettings from './DiagnosticsSettings.vue';
@@ -24,7 +25,7 @@ const boot = bootstrap(),
   admin = boot.role === 'admin';
 const datasetTypes = Object.keys(boot.datasetSources) as DatasetSource[];
 const sections: Array<[Section, string, string]> = [
-  ['youtube', 'YouTube', '视频下载、后处理与重试'],
+  ['youtube', 'YouTube', '视频下载、轮换与重试'],
   ...datasetTypes.map((source): [Section, string, string] => [
     source,
     taskSources[source],
@@ -80,7 +81,9 @@ async function save() {
   settings.issues = Object.fromEntries(issues.map((item) => [item.key, item.message]));
   if (issues.length) {
     const key = issues[0]!.key;
-    const dataset = datasetTypes.find((source) => boot.datasetSources[source].concurrencyKey === key);
+    const dataset = datasetTypes.find(
+      (source) => boot.datasetSources[source].concurrencyKey === key,
+    );
     show(dataset || allFields.find((field) => field.key === key)?.section || 'youtube');
     await nextTick();
     const element = document.querySelector<HTMLElement>(`[name="${key}"]`);
@@ -123,7 +126,7 @@ onMounted(() => {
       <div>
         <span class="eyebrow">WORKSPACE SETTINGS</span>
         <h1>实例设置</h1>
-        <p>按用途管理配置，所有分类的修改统一保存到当前实例。</p>
+        <p>按任务类型管理所选实例的运行策略与资源设置。</p>
       </div>
     </div>
     <ScopePanel
@@ -188,6 +191,12 @@ onMounted(() => {
               <MaintenanceSettings v-else :key="instances.epoch" />
             </fieldset>
           </form>
+          <YouTubeRotationSettings
+            v-show="section === 'youtube'"
+            :key="instances.epoch"
+            :active="section === 'youtube'"
+            :busy="busy"
+          />
           <details
             v-if="section === 'maintenance'"
             class="card"
@@ -204,9 +213,9 @@ onMounted(() => {
   <footer class="savebar">
     <div>
       <strong>{{
-        anyDirty ? `有 ${settings.changedCount} 项未保存修改` : '修改将在此统一保存'
+        anyDirty ? `有 ${settings.changedCount} 项未保存修改` : '下载与资源设置将在此保存'
       }}</strong
-      ><small>作用实例：{{ instances.name }} · 包含所有设置分类</small>
+      ><small>作用实例：{{ instances.name }} · 节点轮换在对应区块单独保存</small>
     </div>
     <div class="actions">
       <ElButton :disabled="!anyDirty || busy || !admin" @click="discard">放弃修改</ElButton

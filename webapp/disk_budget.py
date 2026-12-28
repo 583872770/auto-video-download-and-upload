@@ -213,7 +213,8 @@ def resource_blocks(db, identities):
 
 
 class DiskBudget:
-    def __init__(self, directory, config=None):
+    def __init__(self, directory, config=None, *, writer_lock=None):
+        self.writer_lock = writer_lock
         self.directory = Path(directory).resolve()
         self.config = {**DISK_DEFAULTS, **(config or {})}
         # Production downloads are staged beside their final media files.  The
@@ -297,6 +298,20 @@ class DiskBudget:
 
     @contextmanager
     def connect(self, *, write=True):
+        # 批量开工的直链线程共用实例内写锁，减少 SQLite 忙等待和锁饥饿。
+        # 只保护一次写事务。读检查、网络传输和文件发布均在锁外，跨进程仍由 SQLite 仲裁。
+        lock = self.writer_lock if write else None
+        if lock is not None and not lock.acquire(timeout=COORDINATION_TIMEOUT):
+            raise DiskCoordinationBusy('本机磁盘协调繁忙，等待后自动重试。')
+        try:
+            with self._transaction(write) as db:
+                yield db
+        finally:
+            if lock is not None:
+                lock.release()
+
+    @contextmanager
+    def _transaction(self, write):
         # SQLite's busy handler retries transient locks within this deadline.
         db = sqlite3.connect(self.database, timeout=COORDINATION_TIMEOUT)
         db.row_factory = sqlite3.Row

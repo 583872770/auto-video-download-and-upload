@@ -123,7 +123,7 @@ def execute_task(action, payload, report_progress=None, rotation_completed=None,
                         'cookie_profile_name': cookie_profile_name})
                 selected['_cookie_pool_profile_name'] = cookie_profile_name
                 event('cookie_pool_selected', profile_id=selected['_cookie_pool_selected'],
-                      source_address=selected.get('youtube_source_address', ''), identity_retry=bool(retry_profile))
+                      identity_retry=bool(retry_profile))
                 result = _execute(action, {**payload, 'config': selected}, report,
                                   rotation_completed, store, worker_slot)
                 if not result.get('skipped') and (result.get('file_count', 0) > 0 or result.get('processing_pending')):

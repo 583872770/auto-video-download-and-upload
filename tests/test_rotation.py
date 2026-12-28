@@ -54,7 +54,11 @@ class RotationTests(unittest.TestCase):
         response = self.post('/api/clash/rotation', good)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json['rotation']['nodes'], ['C', 'B', 'A'])
-        self.assertEqual(response.json['rotation']['next_node'], 'B')
+        config = self.client.put('/api/config', json={'proxy_mode': 'clash'}, headers=self.headers)
+        self.assertEqual(config.status_code, 200, config.json)
+        self.assertEqual(self.client.get('/api/clash/rotation').json['workers'], [])
+        status = self.client.get('/api/clash/rotation?progress=1').json
+        self.assertEqual(status['workers'][0]['next_node'], 'B')
         generation = response.json['rotation']['id']
         self.assertEqual(ClashManager(self.manager.directory).rotation()['id'], generation)
         self.assertEqual(self.post('/api/clash/rotation', good).json['rotation']['id'], generation)
@@ -70,6 +74,21 @@ class RotationTests(unittest.TestCase):
         self.assertEqual(self.client.post('/api/clash/rotation', json=good).status_code, 403)
         self.store.create('download', {})
         self.assertEqual(self.post('/api/clash/rotation', self.rotation(every=3)).status_code, 409)
+
+    def test_pool_and_video_settings_save_independently(self):
+        self.seed()
+        url = '/api/clash/rotation'
+        video = {'every': 8, 'count_failures': False}
+        pool = {'enabled': True, 'nodes': ['C', 'A']}
+        self.assertEqual(self.post(url, video).status_code, 200)
+        response = self.post(url, pool)
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertEqual({key: response.json['rotation'][key] for key in video}, video)
+        updated = self.post(url, {'every': 4, 'count_failures': True})
+        self.assertEqual(updated.status_code, 200, updated.json)
+        self.assertEqual({key: updated.json['rotation'][key] for key in pool}, pool)
+        for invalid in ({'every': 4}, {'nodes': ['A', 'C']}, {**video, 'start_index': 1}):
+            self.assertEqual(self.post(url, invalid).status_code, 400)
 
     def test_ledger_counts_failures_optionally_and_never_skips_or_other_configurations(self):
         for status, skipped, generation in [('succeeded', False, 'rotation-1'),

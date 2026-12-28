@@ -15,7 +15,7 @@ from webapp.downloader import build_ydl_options
 from webapp.downloads import DownloadLeaseLost, DownloadFailure, YouTubeAccountLimited
 from webapp.config.settings import validate_settings
 from webapp.store import TaskStore
-from webapp.youtube_auth import YouTubeAuth, ProbeResult, SourceHTTPSHandler
+from webapp.youtube_auth import YouTubeAuth, ProbeResult
 import hashlib
 import json
 
@@ -70,21 +70,13 @@ class YouTubePolicyTests(unittest.TestCase):
         failure=DownloadFailure();failure.error('This video is DRM protected')
         self.assertEqual(failure_evidence(failure.as_error()).kind,'content_restriction')
 
-    def test_source_only_applies_to_direct_downloads(self):
-        config = {'path':'videos', 'proxy_mode':'direct', 'youtube_source_address':'::'}
-        self.assertEqual(build_ydl_options(config, self.root)['source_address'], '::')
-        config.update(proxy_mode='manual', proxy='http://127.0.0.1:8080')
-        self.assertNotIn('source_address', build_ydl_options(config, self.root))
-        for value in ('youtube.com', '127.0.0.1:80', 'invalid'):
-            with self.subTest(value=value), self.assertRaises(ValueError):
-                validate_settings({'youtube_source_address':value})
-
-    def test_source_handler_binds_tls_connection(self):
-        handler = SourceHTTPSHandler('::')
-        with patch('webapp.youtube_auth.HTTPSConnection') as connection:
-            handler.do_open = lambda factory, request, **kw: factory('www.youtube.com', timeout=15, **kw)
-            handler.https_open(Mock())
-        self.assertEqual(connection.call_args.kwargs['source_address'], ('::', 0))
+    def test_direct_download_uses_system_source_address(self):
+        config = {'path': 'videos', 'proxy_mode': 'direct'}
+        options = build_ydl_options(config, self.root)
+        self.assertEqual(options['proxy'], '')
+        self.assertNotIn('source_address', options)
+        with self.assertRaises(ValueError):
+            validate_settings({'youtube_source_address': '::'})
 
     def test_official_sleep_preset_can_be_saved_and_only_applies_to_native_downloader(self):
         config = {'path':'videos', 'youtube_sleep_preset':True}
@@ -98,16 +90,17 @@ class YouTubePolicyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_settings({'youtube_sleep_preset':1})
 
-    def test_auth_cache_isolated_by_source_and_probe_uses_same_source(self):
+    def test_auth_cache_isolated_by_proxy_and_probe_uses_same_proxy(self):
         config = {'youtube_cookie':self.cookie_path, 'proxy_mode':'direct'}
         auth = YouTubeAuth(self.store)
         with patch('webapp.youtube_auth.probe', return_value=('valid','ok')) as probe:
             auth.check(config, self.root)
             auth.check(config, self.root)
-            auth.check({**config,'youtube_source_address':'::'}, self.root)
-            auth.check({**config,'youtube_source_address':'::'}, self.root)
+            manual = {**config, 'proxy_mode': 'manual', 'proxy': 'http://127.0.0.1:8080'}
+            auth.check(manual, self.root)
+            auth.check(manual, self.root)
         self.assertEqual(probe.call_count, 2)
-        self.assertEqual(probe.call_args.kwargs, {'source_address':'::'})
+        self.assertEqual(probe.call_args.args[1], manual['proxy'])
 
 
     def test_preflight_evidence_survives_cache_and_workbench_lookup(self):

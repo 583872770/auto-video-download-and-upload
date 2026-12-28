@@ -1,6 +1,6 @@
 """Read-only YouTube session preflight, shared across download processes."""
 import hashlib
-from http.client import HTTPException, HTTPSConnection
+from http.client import HTTPException
 from http.cookiejar import MozillaCookieJar
 import json
 from pathlib import Path
@@ -9,7 +9,7 @@ import ssl
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import Request, ProxyHandler, HTTPCookieProcessor, HTTPSHandler, build_opener
+from urllib.request import Request, ProxyHandler, HTTPCookieProcessor, build_opener
 import uuid
 
 from sqlalchemy import select
@@ -58,18 +58,6 @@ def logged_in(document):
     return authenticated
 
 
-class SourceHTTPSHandler(HTTPSHandler):
-    """Use the same direct source address as the media downloader."""
-    def __init__(self, source):
-        super().__init__()
-        self.source = source
-
-    def https_open(self, request):
-        def connection(host, **kwargs):
-            return HTTPSConnection(host, source_address=(self.source, 0), **kwargs)
-        return self.do_open(connection, request, context=self._context)
-
-
 class ProbeResult(tuple):
     """Keep the two-value probe API while retaining actual HTTP evidence."""
     def __new__(cls, state, message, *, http_status=None, retry_after=None, verification_reason=None):
@@ -79,7 +67,7 @@ class ProbeResult(tuple):
         return value
 
 
-def probe(cookie_data, proxy, *, source_address=''):
+def probe(cookie_data, proxy):
     # Load from the checked bytes, not a path that may change mid-request.
     import tempfile
     with tempfile.TemporaryDirectory(prefix='youtube-preflight-') as directory:
@@ -88,8 +76,6 @@ def probe(cookie_data, proxy, *, source_address=''):
         jar = MozillaCookieJar(str(file))
         jar.load(ignore_discard=True)
         handlers = [ProxyHandler({'http': proxy, 'https': proxy} if proxy else {}), HTTPCookieProcessor(jar)]
-        if source_address and not proxy:
-            handlers.append(SourceHTTPSHandler(source_address))
         opener = build_opener(*handlers)
         request = Request('https://www.youtube.com/feed/history?hl=en', headers={
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
@@ -252,9 +238,6 @@ class YouTubeAuth:
         if proxy is None:
             proxy = '' if config.get('proxy_mode') == 'direct' else config.get('proxy', '')
         connection = ('Clash · ' + node) if node else '手动代理' if proxy else '直连'
-        source = config.get('youtube_source_address', '') if config.get('proxy_mode') == 'direct' else ''
-        if source:
-            connection += ' · 源地址 ' + source
         result = {'state': 'missing', 'message': '请先登录 YouTube 或上传 Cookie，再开始下载。',
                   'connection': connection, 'checked_at': time.time()}
         try:
@@ -284,7 +267,7 @@ class YouTubeAuth:
             result.update(state='not_logged_in', message='Cookie 中没有 YouTube 登录凭据，请先登录或上传登录后的 Cookie。')
             publish(result)
             return result
-        signature = hashlib.sha256(data + b'\0' + json.dumps([proxy, node, source, generation]).encode()).hexdigest()
+        signature = hashlib.sha256(data + b'\0' + json.dumps([proxy, node, generation]).encode()).hexdigest()
         key = 'youtube_auth:' + signature
         deadline = time.monotonic() + 20
         while True:
@@ -298,7 +281,7 @@ class YouTubeAuth:
                         publish(cached)
                         return cached
                     try:
-                        checked = probe(data, proxy, **({'source_address': source} if source else {}))
+                        checked = probe(data, proxy)
                         state, message = checked
                         if getattr(checked, 'http_status', None):
                             result.update(http_status=checked.http_status, retry_after=checked.retry_after)

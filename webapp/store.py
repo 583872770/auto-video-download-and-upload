@@ -2,6 +2,7 @@
 import json
 import os
 import socket
+import threading
 import uuid
 
 from webapp.database import Database
@@ -27,6 +28,7 @@ class TaskStore(TaskCodec, TaskWrites, TaskQueries, QueueControl, TaskLeases, Ta
         from webapp.progress_cache import ProgressCache
         self.progress_cache = ProgressCache(self.db.url)
         self.link_capacity = None
+        self.link_disk_writer = threading.Lock()
         self._progress_checkpoints = {}
         runtime = self.directory / 'fleet-runtime.json'
         if runtime.is_file():

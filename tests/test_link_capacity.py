@@ -81,14 +81,31 @@ class LinkCapacityTests(unittest.TestCase):
             self.control.record('current', 'source')
         for _ in range(12):
             self.control.record('current', 'ok')
-        self.assertEqual(self.tick(4, 33), 24)
-        self.assertEqual(self.tick(14, 24), 24)
+        self.assertEqual(self.tick(4, 33), 48)
+        for _ in range(3):
+            self.control.record('current', 'source')
+        self.assertEqual(self.tick(6, 45), 24)
+        self.assertEqual(self.tick(16, 24), 24)
         self.assertEqual(self.control.snapshot[2].reason, 'source')
         self.control.record('current', 'ok')
-        self.assertEqual(self.tick(16, 23), 30)
+        self.assertEqual(self.tick(18, 23), 30)
         self.control.record('current', 'disk')
-        self.assertEqual(self.tick(18, 28), 15)
+        self.assertEqual(self.tick(20, 28), 15)
         self.assertEqual(self.control.snapshot[2].reason, 'disk')
+
+    def test_moderate_pressure_holds_then_reduces_once_and_recovers_gently(self):
+        self.tick(0, 0)
+        self.assertEqual(self.tick(2, 32), 48)
+        for tick, expected in [(4, 48), (6, 38), (8, 38), (10, 38)]:
+            for _ in range(3):
+                self.control.record('current', 'source')
+            for _ in range(9):
+                self.control.record('current', 'ok')
+            self.assertEqual(self.tick(tick, 32), expected)
+        self.control.record('current', 'ok')
+        self.assertEqual(self.tick(14, 38), 38)
+        self.assertEqual(self.tick(20, 38), 41)
+        self.assertEqual(self.tick(22, 41), 45)
 
     def test_system_headroom_limits_new_claims_only(self):
         self.values.update(free_slots=0)

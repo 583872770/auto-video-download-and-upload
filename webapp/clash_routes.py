@@ -3,15 +3,9 @@ from flask import abort, jsonify, request
 
 from webapp.clash import ClashError
 from webapp.config.settings import save_settings
-from webapp.network_proxy import probe_instance
 
 
 def register_clash(app, manager, store, media_lock, settings_lock, settings, config_path, sync_runtime):
-    from webapp.tasks.datasets.sources import DATASET_SOURCES
-
-    probes = {'youtube': ('YouTube', 'https://www.youtube.com/generate_204'),
-              **{kind: source.network_probe for kind, source in DATASET_SOURCES.items() if source.network_probe}}
-
     @app.errorhandler(ClashError)
     def clash_error(error):
         return jsonify(error=str(error)), 502
@@ -31,51 +25,29 @@ def register_clash(app, manager, store, media_lock, settings_lock, settings, con
                 abort(409, description='请先停止全部下载并等待当前任务结束，再修改轮换配置。')
             abort(409, description='请先停止全部下载并等待当前任务结束，再切换节点或停止代理。')
 
-    def status():
-        config, _ = settings()
-        data = manager.status()
-        rotation = data['rotation']
-        completed = store.rotation_completed(rotation['id'], rotation['count_failures']) if rotation['id'] else 0
-        rotation.update(completed=completed, remaining=rotation['every'] - completed % rotation['every'])
-        rotation['next_node'] = (rotation['nodes'][(rotation['start_index'] + completed // rotation['every']) % len(rotation['nodes'])]
-                                 if rotation['enabled'] and rotation['nodes'] else '')
-        from webapp.throughput import runtime_limits
-        rotation['worker_count'] = runtime_limits(config, store.directory)['workers']
-        rotation['workers'] = []
-        if rotation['enabled']:
-            for slot in range(rotation['worker_count']):
-                value = store.rotation_completed(rotation['id'] + (f':{slot}' if slot else ''), rotation['count_failures'])
-                rotation['workers'].append({'slot': slot, 'completed': value,
-                    'next_node': rotation['nodes'][(rotation['start_index'] + value // rotation['every']) % len(rotation['nodes'])]})
+    def change_locks():
         login = app.extensions.get('youtube_login')
         login_active = bool(login and login.status()['active'])
         paused_changes_locked = rotation_locked() or login_active
         connection_reason = ('请先完成或取消 YouTube 登录，再修改实例连接。' if login_active else
                              '请先暂停当前实例领取并等待在途任务结束，再修改实例连接。' if paused_changes_locked else '')
-        return {**data, 'locked': paused_changes_locked,
+        return {'locked': paused_changes_locked,
                 'connection_edit_locked': paused_changes_locked,
                 'connection_lock_reason': connection_reason,
-                'probe_sources': [{'id': kind, 'name': target[0]} for kind, target in probes.items()],
                 'subscription_locked': paused_changes_locked,
                 'subscription_lock_reason': '请先完成或取消 YouTube 登录，再更新订阅。' if login_active else
                                             '请先停止全部下载并等待当前任务结束，再更新订阅。' if paused_changes_locked else '',
                 'rotation_locked': paused_changes_locked,
                 'rotation_lock_reason': '请先完成或取消 YouTube 登录，再修改轮换配置。' if login_active else
-                                        '请先停止全部下载并等待当前任务结束，再修改轮换配置。',
-                'mode': config.get('proxy_mode', 'manual')}
+                                        '请先暂停当前实例领取并等待在途任务结束，再修改轮换配置。' if paused_changes_locked else ''}
+
+    def status():
+        config, _ = settings()
+        return {**manager.status(), **change_locks(), 'mode': config.get('proxy_mode', 'manual')}
 
     @app.get('/api/clash')
     def get_clash():
         return jsonify(status())
-
-    @app.post('/api/network/test')
-    def test_connection():
-        data = request.get_json(silent=True)
-        kind = data.get('source') if isinstance(data, dict) else None
-        if not isinstance(kind, str) or kind not in probes:
-            raise ValueError('请选择支持检测的任务来源。')
-        config, _ = settings()
-        return jsonify(probe_instance(config, manager, probes[kind][1], nemo=kind == 'nemo'))
 
     @app.post('/api/clash/subscription')
     def subscription():
@@ -137,6 +109,28 @@ def register_clash(app, manager, store, media_lock, settings_lock, settings, con
             idle()
             manager.select(name)
         return jsonify(status())
+
+    @app.get('/api/clash/rotation')
+    def get_rotation():
+        config, _ = settings()
+        mode = config.get('proxy_mode', 'manual')
+        with manager.guard():
+            manager.reload()
+            rotation = manager.rotation()
+        locks = change_locks()
+        workers = []
+        # 仅在展开进度时查询各下载进程的计数。读取规则无需探测内核或加载订阅节点。
+        if request.args.get('progress') == '1' and mode == 'clash' and rotation['enabled'] and rotation['nodes']:
+            from webapp.throughput import runtime_limits
+            worker_count = runtime_limits(config, store.directory)['workers']
+            for slot in range(worker_count):
+                count = store.rotation_completed(rotation['id'] + (f':{slot}' if slot else ''),
+                                                 rotation['count_failures'])
+                index = (rotation['start_index'] + count // rotation['every']) % len(rotation['nodes'])
+                workers.append({'slot': slot, 'completed': count, 'next_node': rotation['nodes'][index]})
+        return jsonify(mode=mode, enabled=rotation['enabled'], every=rotation['every'],
+                       count_failures=rotation['count_failures'], workers=workers,
+                       locked=locks['rotation_locked'], lock_reason=locks['rotation_lock_reason'])
 
     @app.post('/api/clash/rotation')
     def rotation():

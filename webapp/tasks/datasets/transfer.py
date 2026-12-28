@@ -3,13 +3,16 @@ import logging
 import threading
 import time
 import uuid
+from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager
 from contextvars import copy_context
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, case, select
 
 from webapp.tasks.datasets import metrics, nemo_scan
+from webapp.db_retry import transaction_retry
+from webapp.tasks.datasets.sources.link_connections import link_connections
 from webapp.tasks.datasets.errors import LinkSourceUnavailable, TransferError
 from webapp.account_secrets import AccountSecrets
 from webapp.config.schema import DEFAULTS
@@ -21,7 +24,8 @@ from webapp.fleet import database_time
 from webapp.network_proxy import use_proxy
 from webapp.clash import ClashError
 from webapp.tasks.admission import DATASET_ACTIVE_STATES
-from webapp.tasks.datasets.activity import FileActivity, save_file_run
+from webapp.tasks.datasets.activity import FileActivity, file_run
+from webapp.tasks.datasets.settlements import LINK_BATCH, FileResult, LinkWriter
 from webapp.tasks.datasets.external_log import collect, record_failure, secret_values
 from webapp.tasks.datasets.destinations import DATASET_DESTINATIONS, storage_settings
 from webapp.tasks.datasets.destinations.placeholders import save_placeholder, verify_test
@@ -109,8 +113,7 @@ def claim(store, job_id, *, local_manifest=False, scan=None, nemo_download_enabl
         if not allow_transfer or scan is True or (job['state'] != 'transferring' and not streaming_scan):
             return None
         if job['source_type'] == 'links':
-            from webapp.tasks.datasets.link_imports import fill_queue
-            fill_queue(db, job)
+            return next(iter(_reserve_links(db, store, job, instance, stamp, 1)), None)
         available = objects.c.job_id == job_id
         history = select(dataset_file_runs.c.logs).where(dataset_file_runs.c.object_seq == objects.c.seq).scalar_subquery()
         file_with_history = select(objects, history.label('previous_logs'))
@@ -119,16 +122,7 @@ def claim(store, job_id, *, local_manifest=False, scan=None, nemo_download_enabl
         item = db.execute(expired).mappings().first()
         if not item:
             ready = (available, objects.c.state == 'queued', objects.c.available_at <= stamp)
-            if job['source_type'] == 'links':
-                # 新清单持续补入时间为 0 的文件。按同一索引分别取到期重试和新文件的队首，
-                # 优先最早到期的重试，避免全窗口排序。任务行锁仍覆盖选取、领取和计数。
-                head = select(objects.c.seq).where(*ready).order_by(
-                    objects.c.available_at, objects.c.seq).limit(1).correlate(None)
-                retry = head.where(objects.c.available_at > 0).scalar_subquery()
-                fresh = head.where(objects.c.available_at == 0).scalar_subquery()
-                queued = file_with_history.where(objects.c.seq == func.coalesce(retry, fresh))
-            else:
-                queued = file_with_history.where(*ready).order_by(objects.c.available_at, objects.c.seq).limit(1)
+            queued = file_with_history.where(*ready).order_by(objects.c.available_at, objects.c.seq).limit(1)
             item = db.execute(queued).mappings().first()
         if not item:
             return None
@@ -141,6 +135,64 @@ def claim(store, job_id, *, local_manifest=False, scan=None, nemo_download_enabl
             db.execute(jobs.update().where(jobs.c.id == job_id).values(
                 busy=jobs.c.busy + 1, transfer_started_at=job['transfer_started_at'] or stamp))
         return dict(job), {**item, 'attempts': tries, 'session_id': session['id'], 'started_at': stamp}, owner
+
+
+def claim_links(store, job_id, slots):
+    if slots <= 0:
+        return []
+
+    def reserve():
+        with transaction(store) as db:
+            job = db.execute(select(jobs).where(jobs.c.id == job_id).with_for_update()).mappings().first()
+            if not job or job['paused'] or job['state'] != 'transferring' or job['source_type'] != 'links':
+                return []
+            instance = current_instance(db, store)
+            assigned = db.execute(select(assignments.c.dataset_state).where(
+                assignments.c.job_id == job_id, assignments.c.instance_id == instance)).scalar()
+            if assigned != 'running':
+                return []
+            return _reserve_links(db, store, job, instance, clock(db, store), min(slots, LINK_BATCH))
+
+    return transaction_retry(reserve)
+
+
+def _reserve_links(db, store, job, instance, stamp, slots):
+    from webapp.tasks.datasets.link_imports import fill_queue
+    fill_queue(db, job)
+    job_id = job['id']
+    # 任务行已锁定。分三次走索引取队首，先回收超时租约，再取到期重试和新文件。
+    # 只取当前空位数，不在内存中预领下一批。续租不锁任务行，锁对象后需再次核对到期时间。
+    c = objects.c
+    head = select(c.seq).where(c.job_id == job_id)
+    expired = head.where(c.state == 'running', c.lease_until <= stamp).order_by(c.lease_until, c.seq)
+    ready = head.where(c.state == 'queued', c.available_at <= stamp).order_by(c.available_at, c.seq)
+    ids = []
+    for query in (expired, ready.where(c.available_at > 0), ready.where(c.available_at == 0)):
+        ids.extend(db.execute(query.limit(slots - len(ids))).scalars())
+        if len(ids) >= slots:
+            break
+    if not ids:
+        return []
+    history = select(dataset_file_runs.c.logs).where(dataset_file_runs.c.object_seq == c.seq).scalar_subquery()
+    locked = db.execute(select(objects, history.label('previous_logs')).where(
+        c.job_id == job_id, c.seq.in_(ids)).order_by(c.seq).with_for_update()).mappings()
+    rows = {row['seq']: row for row in locked if row['state'] == 'queued' or
+            (row['state'] == 'running' and row['lease_until'] <= stamp)}
+    if not rows:
+        return []
+    session = metrics.read_session(db, job_id, instance) or metrics.start_session(db, store, job_id, instance, stamp)
+    owners = {seq: uuid.uuid4().hex for seq in rows}
+    changed = db.execute(objects.update().where(c.job_id == job_id, c.seq.in_(list(rows))).values(
+        state='running', owner=case(owners, value=c.seq), instance_id=instance,
+        attempts=c.attempts + 1, error=None, lease_until=stamp + LEASE)).rowcount
+    if changed != len(rows):
+        raise LeaseLost()
+    added = sum(row['state'] == 'queued' for row in rows.values())
+    if added:
+        db.execute(jobs.update().where(jobs.c.id == job_id).values(
+            busy=jobs.c.busy + added, transfer_started_at=job['transfer_started_at'] or stamp))
+    return [(dict(job), {**rows[seq], 'attempts': rows[seq]['attempts'] + 1,
+             'session_id': session['id'], 'started_at': stamp}, owners[seq]) for seq in ids if seq in rows]
 
 
 def lease_where(job, item, owner, stamp):
@@ -281,7 +333,16 @@ def local_manifest_job(store, instance):
 
 
 def settle(store, job, item, owner, error=None, *, space=False, destination_blocked=False, stopped=False,
-           source_url=None, activity=None, placeholder=None):
+           source_url=None, activity=None, placeholder=None, writer=None):
+    result = FileResult(item, owner, error, space=space, destination_blocked=destination_blocked,
+                        stopped=stopped, source_url=source_url, activity=activity, placeholder=placeholder)
+    if item is not None and job['source_type'] == 'links':
+        if writer is not None:
+            return writer.submit(job['id'], result)
+        signal, = settle_links(store, job['id'], [result])
+        if isinstance(signal, Exception):
+            raise signal
+        return signal
     with transaction(store) as db:
         saved = checked_job(db, store, job, item, owner)
         target = jobs.update().where(jobs.c.id == job['id'])
@@ -312,128 +373,203 @@ def settle(store, job, item, owner, error=None, *, space=False, destination_bloc
                                      scan_until=clock(db, store) + delay if retry else 0,
                                      error=str(error)))
             return
-        stamp = clock(db, store)
-        meta = None
-        size_change = 0
-        if not stopped:
-            meta, error, size_change = dataset_source(saved['source_type']).settlement_metadata(db, item, error)
-            if error is None and placeholder is not None:
-                # 先核对清单最新摘要和租约，再保存空文件。数据库提交中断后可复用空文件重试。
-                try:
-                    save_placeholder(placeholder)
-                except TransferError as failure:
-                    error = failure
-                except OSError as failure:
-                    space = is_disk_full(failure)
-                    error = TransferError('等待当前实例的磁盘空间。' if space else '无法写入测试空文件，请检查保存目录。')
-        rate_limited = isinstance(error, NemoRateLimited)
-        unspent_attempt = space or destination_blocked or stopped or rate_limited
-        if stopped:
-            state = 'queued'
-        elif error is None:
-            state = 'complete'
-        elif unspent_attempt or (error.retry and item['attempts'] < 5):
-            state = 'queued'
-        else:
-            state = 'failed'
-        instance = store.fleet.id if store.fleet else 'local'
-        message = str(error) if error and not stopped else None
-        if state == 'failed' and error.retry:
-            message += '已用完自动重试次数，可从文件清单手动重试。'
-        retry_at = 0
-        if state == 'queued' and not stopped:
-            # 429 使用源站冷却时长，避免通用退避覆盖限流开关与等待区间。
-            delay = error.retry_after if rate_limited else max(
-                min(300, 5 * 2 ** min(item['attempts'], 6)), error.retry_after)
-            retry_at = stamp + delay
-        values = dict(
-            state=state, owner=None, lease_until=0,
-            instance_id=None if stopped else instance,
-            available_at=retry_at, attempts=item['attempts'] - int(unspent_attempt), error=message)
-        if meta is not None and state in ('complete', 'failed'):
-            if state == 'complete' and meta.get('size_estimated') and 'verified_size' in item:
-                meta.pop('size_estimated')
-                meta['size'] = str(item['size'])
-                values['size'] = item['size']
-            meta['downloaded_at'] = int(stamp)
-            if source_url:
-                meta['source_url'] = source_url
-            values['source_meta'] = json.dumps(meta, ensure_ascii=False)
-        if not (state == 'failed' and saved['source_type'] == 'links'):
-            changed = db.execute(objects.update().where(objects.c.seq == item['seq'],
-                objects.c.owner == owner, objects.c.state == 'running').values(**values)).rowcount
-            if changed != 1:
+        _save_results(db, store, saved, clock(db, store), [(0, result)], [None])
+
+
+def _file_outcome(db, saved, result, stamp, instance):
+    item, error, space = result.item, result.error, result.space
+    stopped, destination_blocked = result.stopped, result.destination_blocked
+    placeholder, source_url = result.placeholder, result.source_url
+    meta = None
+    size_change = 0
+    if not stopped:
+        meta, error, size_change = dataset_source(saved['source_type']).settlement_metadata(db, item, error)
+        if error is None and placeholder is not None:
+            # 先核对清单最新摘要和租约，再保存空文件。数据库提交中断后可复用空文件重试。
+            try:
+                save_placeholder(placeholder)
+            except TransferError as failure:
+                error = failure
+            except OSError as failure:
+                space = is_disk_full(failure)
+                error = TransferError('等待当前实例的磁盘空间。' if space else '无法写入测试空文件，请检查保存目录。')
+            result.placeholder = None
+            result.error, result.space = error, space
+    rate_limited = isinstance(error, NemoRateLimited)
+    unspent_attempt = space or destination_blocked or stopped or rate_limited
+    if stopped:
+        state = 'queued'
+    elif error is None:
+        state = 'complete'
+    elif unspent_attempt or (error.retry and item['attempts'] < 5):
+        state = 'queued'
+    else:
+        state = 'failed'
+    message = str(error) if error and not stopped else None
+    if state == 'failed' and error.retry:
+        message += '已用完自动重试次数，可从文件清单手动重试。'
+    retry_at = 0
+    if state == 'queued' and not stopped:
+        # 429 使用源站冷却时长，避免通用退避覆盖限流开关与等待区间。
+        delay = error.retry_after if rate_limited else max(
+            min(300, 5 * 2 ** min(item['attempts'], 6)), error.retry_after)
+        retry_at = stamp + delay
+    values = dict(
+        state=state, owner=None, lease_until=0,
+        instance_id=None if stopped else instance,
+        available_at=retry_at, attempts=item['attempts'] - int(unspent_attempt), error=message)
+    if meta is not None and state in ('complete', 'failed'):
+        if state == 'complete' and meta.get('size_estimated') and 'verified_size' in item:
+            meta.pop('size_estimated')
+            meta['size'] = str(item['size'])
+            values['size'] = item['size']
+        meta['downloaded_at'] = int(stamp)
+        if source_url:
+            meta['source_url'] = source_url
+        values['source_meta'] = json.dumps(meta, ensure_ascii=False)
+    if state == 'complete':
+        outcome = '文件核验完成。' if saved['storage_mode'] == 'test' else '文件交付完成。'
+    elif state == 'failed':
+        outcome = '文件处理失败。'
+    elif stopped:
+        outcome = '已停止，文件已返回待领取队列。'
+    elif destination_blocked:
+        outcome = '目标位置需要处理，文件已返回待领取队列。'
+    else:
+        outcome = f'本次执行结束，文件将在 {int(values["available_at"] - stamp)} 秒后重新参与领取。'
+        if rate_limited:
+            outcome += '限流等待不占用自动重试次数。'
+    return values, outcome, error, space, size_change
+
+
+def settle_links(store, job_id, results):
+    # 只重试已回滚的数据库事务。占位文件在租约校验后创建一次，重试复用创建结果。
+    def commit():
+        with transaction(store) as db:
+            saved = db.execute(select(jobs).where(jobs.c.id == job_id).with_for_update()).mappings().first()
+            if not saved or saved['state'] == 'deleted' or saved['source_type'] != 'links':
                 raise LeaseLost()
-        if state == 'complete':
-            outcome = '文件核验完成。' if saved['storage_mode'] == 'test' else '文件交付完成。'
-        elif state == 'failed':
-            outcome = '文件处理失败。'
-        elif stopped:
-            outcome = '已停止，文件已返回待领取队列。'
-        elif destination_blocked:
-            outcome = '目标位置需要处理，文件已返回待领取队列。'
-        else:
-            outcome = f'本次执行结束，文件将在 {int(values["available_at"] - stamp)} 秒后重新参与领取。'
-            if rate_limited:
-                outcome += '限流等待不占用自动重试次数。'
+            instance = current_instance(db, store)
+            c = objects.c
+            ids = [r.item['seq'] for r in results]
+            # 与领取保持相同锁序。过期、已换主或重复提交的结果只拒绝该项。
+            rows = db.execute(select(c.seq, c.owner, c.lease_until).where(
+                c.job_id == job_id, c.seq.in_(ids), c.state == 'running', c.instance_id == instance
+            ).order_by(c.seq).with_for_update()).all()
+            stamp = clock(db, store)
+            owners = {row.seq: row.owner for row in rows if row.lease_until > stamp}
+            accepted = []
+            signals = [LeaseLost() for _ in results]
+            for index, result in enumerate(results):
+                seq = result.item['seq']
+                if seq in owners and owners[seq] == result.owner:
+                    del owners[seq]
+                    accepted.append((index, result))
+            if accepted:
+                _save_results(db, store, saved, stamp, accepted, signals)
+            return signals
+    return transaction_retry(commit)
+
+
+def _save_results(db, store, saved, stamp, accepted, signals):
+    # 已先锁定任务及各对象，统一写回状态、日志、回执和任务汇总。其他来源每次仅结算一个文件。
+    job_id = saved['id']
+    instance = store.fleet.id if store.fleet else 'local'
+    updates, failures, runs, receipts = {}, [], [], []
+    sessions = Counter()
+    size_delta = failed_delta = 0
+    blocked = None
+    for index, result in accepted:
+        item = result.item
+        seq = item['seq']
+        values, outcome, error, space, size_change = _file_outcome(db, saved, result, stamp, instance)
+        state = values['state']
+        if result.destination_blocked:
+            blocked = str(error)
+        if state == 'failed':
+            failed_delta += 1
         if state == 'failed' and saved['source_type'] == 'links':
-            # 失败表保留原因和时间，移除自动重试期间的长日志。
-            db.execute(dataset_file_runs.delete().where(dataset_file_runs.c.object_seq == item['seq']))
-        else:
-            save_file_run(db, store, item, activity, stamp, outcome, error=message)
-        if state == 'complete':
-            # 租约已在同一事务内校验。回执跟随成功结算提交，由实际完成的实例记账。
-            db.execute(dataset_delivery_receipts.insert().values(object_seq=item['seq'],
-                instance_id=instance, completed_at=stamp, size=item['size']))
-            metrics.record_delivery(db, job['id'], instance, item['session_id'], item['size'])
-            if saved['source_type'] == 'links' and (saved['completed'] + 1) % 100 == 0:
-                old_ids = db.execute(select(objects.c.seq).join(dataset_file_runs,
-                    dataset_file_runs.c.object_seq == objects.c.seq).where(objects.c.job_id == job['id'],
-                    objects.c.state == 'complete').order_by(dataset_file_runs.c.finished_at.desc(),
-                    objects.c.seq.desc()).offset(500).limit(100)).scalars().all()
-                if old_ids:
-                    db.execute(dataset_file_runs.delete().where(dataset_file_runs.c.object_seq.in_(old_ids)))
-                    db.execute(objects.delete().where(objects.c.seq.in_(old_ids), objects.c.job_id == job['id']))
-        elif state == 'failed' and saved['source_type'] == 'links':
-            db.execute(link_failures.insert().values(job_id=job['id'], object_seq=item['seq'],
-                attempts=item['attempts'], instance_id=instance, error=(message or '下载失败')[:128],
+            failures.append(dict(job_id=job_id, object_seq=seq, attempts=item['attempts'],
+                instance_id=instance, error=(values['error'] or '下载失败')[:128],
                 generation=json.loads(saved['cursor'] or '{}').get('generation', 0), failed_at=stamp))
-            removed = db.execute(objects.delete().where(objects.c.seq == item['seq'],
-                objects.c.job_id == job['id'], objects.c.owner == owner, objects.c.state == 'running')).rowcount
-            if removed != 1:
-                raise RuntimeError('直链失败结算时租约记录已变化。')
-        completed = saved['completed'] + int(state == 'complete')
-        failed = saved['failed'] + int(state == 'failed')
-        parent = saved['state']
-        cursor = saved['cursor']
-        if parent == 'transferring' and completed + failed == saved['total']:
-            if delivers_manifest(saved):
-                parent, cursor = 'finalizing', manifest_slots(db, store, saved)
-            else:
-                parent = 'failed' if failed else 'complete'
-        if destination_blocked:
-            db.execute(assignments.update().where(assignments.c.job_id == job['id'],
-                assignments.c.dataset_state == 'running')
-                .values(dataset_state='paused'))
-        db.execute(target.values(state=parent, cursor=cursor, busy=saved['busy'] - 1,
-            completed=completed, failed=failed,
-            total_bytes=saved['total_bytes'] + (size_change if state == 'complete' else 0),
-            completed_bytes=saved['completed_bytes'] + (item['size'] if state == 'complete' else 0),
-            paused=int(destination_blocked or saved['paused']),
-            finished_at=stamp if parent in ('failed', 'complete') else None,
-            error=str(error) if destination_blocked else saved['error']))
-
-    # 测试空文件在结算时仍可能写盘失败。只在事务提交后反馈最终结果，取消和失租不计。
-    if job['source_type'] == 'links' and not stopped:
-        if space:
-            return 'disk'
-        if isinstance(error, LinkSourceUnavailable):
-            return 'source'
+        else:
+            updates[seq] = values
+            runs.append(file_run(item, result.activity, stamp, outcome, error=values['error']))
         if state == 'complete':
-            return 'ok'
+            receipts.append(dict(object_seq=seq, instance_id=instance, completed_at=stamp, size=item['size']))
+            sessions[item['session_id']] += item['size']
+            size_delta += size_change
+        if saved['source_type'] == 'links' and not result.stopped:
+            if space:
+                signals[index] = 'disk'
+            elif isinstance(error, LinkSourceUnavailable):
+                signals[index] = 'source'
+            elif state == 'complete':
+                signals[index] = 'ok'
+            else:
+                signals[index] = None
+        else:
+            signals[index] = None
+
+    if updates:
+        # 同批状态不同，未提供的元数据保持原值。相同常量只绑定一次。
+        c = objects.c
+        changes = {}
+        for key in sorted(set().union(*updates.values())):
+            fields = {seq: row[key] for seq, row in updates.items() if key in row}
+            if len(fields) == len(updates) and len(set(fields.values())) == 1:
+                changes[key] = next(iter(fields.values()))
+            else:
+                changes[key] = case(fields, value=c.seq, else_=c[key])
+        changed = db.execute(objects.update().where(c.job_id == job_id, c.seq.in_(list(updates)),
+            c.state == 'running').values(**changes)).rowcount
+        if changed != len(updates):
+            raise LeaseLost()
+        db.execute(store.db.upsert(dataset_file_runs, runs, ['object_seq']))
+    if failures:
+        # 最终失败移出活跃表，保留可按清单序号反查的轻量失败记录。
+        ids = [row['object_seq'] for row in failures]
+        db.execute(dataset_file_runs.delete().where(dataset_file_runs.c.object_seq.in_(ids)))
+        db.execute(link_failures.insert(), failures)
+        removed = db.execute(objects.delete().where(objects.c.job_id == job_id,
+            objects.c.seq.in_(ids), objects.c.state == 'running')).rowcount
+        if removed != len(ids):
+            raise LeaseLost()
+
+    completed = saved['completed'] + len(receipts)
+    failed = saved['failed'] + failed_delta
+    if receipts:
+        db.execute(dataset_delivery_receipts.insert(), receipts)
+        for session_id, size in sessions.items():
+            metrics.record_delivery(db, job_id, instance, session_id, size)
+        if saved['source_type'] == 'links' and completed // 100 > saved['completed'] // 100:
+            old_ids = db.execute(select(objects.c.seq).join(dataset_file_runs,
+                dataset_file_runs.c.object_seq == objects.c.seq).where(objects.c.job_id == job_id,
+                objects.c.state == 'complete').order_by(dataset_file_runs.c.finished_at.desc(),
+                objects.c.seq.desc()).offset(500).limit(100 + LINK_BATCH)).scalars().all()
+            if old_ids:
+                db.execute(dataset_file_runs.delete().where(dataset_file_runs.c.object_seq.in_(old_ids)))
+                db.execute(objects.delete().where(objects.c.seq.in_(old_ids), objects.c.job_id == job_id))
+    parent = saved['state']
+    cursor = saved['cursor']
+    if parent == 'transferring' and completed + failed == saved['total']:
+        if delivers_manifest(saved):
+            parent, cursor = 'finalizing', manifest_slots(db, store, saved)
+        else:
+            parent = 'failed' if failed else 'complete'
+    if blocked is not None:
+        db.execute(assignments.update().where(assignments.c.job_id == job_id,
+            assignments.c.dataset_state == 'running').values(dataset_state='paused'))
+    db.execute(jobs.update().where(jobs.c.id == job_id).values(
+        state=parent, cursor=cursor, busy=saved['busy'] - len(accepted),
+        completed=completed, failed=failed, total_bytes=saved['total_bytes'] + size_delta,
+        completed_bytes=saved['completed_bytes'] + sum(sessions.values()),
+        paused=int(blocked is not None or saved['paused']),
+        finished_at=stamp if parent in ('failed', 'complete') else None,
+        error=blocked if blocked is not None else saved['error']))
 
 
-def run_one(store, settings, claimed, received=None, cancellation=None, activity=None, *, clash=None):
+def run_one(store, settings, claimed, received=None, cancellation=None, activity=None, *, clash=None, writer=None):
     job, item, owner = claimed
     if item is not None and activity is None:
         activity = FileActivity(item['started_at'])
@@ -473,7 +609,9 @@ def run_one(store, settings, claimed, received=None, cancellation=None, activity
             config, _ = settings()
             if clash is not None or 'proxy_mode' in config:
                 uses_nemo_source = job['source_type'] == 'nemo' and job['state'] != 'finalizing'
-                stack.enter_context(use_proxy(config, clash, nemo=uses_nemo_source))
+                route = stack.enter_context(use_proxy(config, clash, nemo=uses_nemo_source))
+                if activity is not None:
+                    activity.set_connection(route)
             source = dataset_source(job['source_type'])
             secret = AccountSecrets().decrypt(job)
             if trace is not None:
@@ -551,7 +689,7 @@ def run_one(store, settings, claimed, received=None, cancellation=None, activity
         else:
             report('disk_wait' if space else 'settling')
             return settle(store, job, item, owner, error, space=space, destination_blocked=destination_blocked,
-                          source_url=source_url, activity=activity, placeholder=placeholder)
+                          source_url=source_url, activity=activity, placeholder=placeholder, writer=writer)
 
 
 def nemo_proxy_ready(pacing, config, clash, pending, report_event):
@@ -590,7 +728,9 @@ def start_worker(store, settings, clash=None):
             meter = metrics.DownloadMeter()
             next_sample = 0
             had_activity = False
-            with ThreadPoolExecutor(max_workers=MAX_FILE_CONCURRENCY, thread_name_prefix='dataset-transfer') as pool:
+            with (link_connections() as connections,
+                  LinkWriter(lambda job_id, results: settle_links(store, job_id, results)) as writer,
+                  ThreadPoolExecutor(max_workers=MAX_FILE_CONCURRENCY, thread_name_prefix='dataset-transfer') as pool):
                 pending = {}
                 activities = {}
                 pending_lock = threading.Lock()
@@ -607,7 +747,7 @@ def start_worker(store, settings, clash=None):
                     job, item, owner = work
                     activity = FileActivity(item['started_at']) if item is not None else None
                     future = pool.submit(copy_context().run, run_one, store, settings, work,
-                                         meter.received, cancellation, activity, clash=clash)
+                                         meter.received, cancellation, activity, clash=clash, writer=writer)
                     pending[future] = job['id']
                     if activity is not None:
                         activities[future] = (owner, activity)
@@ -630,6 +770,7 @@ def start_worker(store, settings, clash=None):
                                 except Exception as error:
                                     LOGGER.warning('数据集文件执行暂不可用（%s）。', type(error).__name__)
                         if now >= next_sample:
+                            connections.expire(all_idle=not pending and store.link_capacity is None)
                             # 每个实例批量上报所有在途文件，分片回调只更新内存计数。
                             store.progress_cache.publish_dataset_speed(identity, meter.speed())
                             if activities or had_activity:
@@ -686,27 +827,41 @@ def start_worker(store, settings, clash=None):
                                             scan_future = submit(work)
                                 # 仅扫描时保留游标和已发现的文件，停止领取正文；已有文件租约照常结算。
                                 used = len(pending) - int(scan_future in pending)
-                                capacity = 0
                                 if selected.source_type == 'links' and selected.state == 'transferring':
                                     if store.link_capacity is None or store.link_capacity.job != selected.id:
                                         store.link_capacity = LinkCapacity(selected.id)
                                     configured = config.get('links_file_concurrency', DEFAULTS['links_file_concurrency'])
                                     capacity = store.link_capacity.update(configured, used, now)
-                                elif allow_transfer:
-                                    capacity, _ = file_capacity_limits(resource_limits(), config, selected.source_type)
-                                for _ in range(capacity - used):
-                                    # 目录站退避期间先留在队列，避免重复领取、申请空间和结算。
-                                    if uses_nemo_source and (pacing.directory_waiting() or not nemo_proxy_ready(
-                                            pacing, config, clash, pending, event)):
-                                        break
-                                    with pending_lock:
-                                        work = claim(store, selected.id, scan=False if streaming_scan else None,
-                                                     nemo_download_enabled=nemo_download_enabled)
-                                        if work is None:
+                                    if capacity == 0:
+                                        # 句柄不足时先释放空闲连接，避免只能等连接到期才能再次领取。
+                                        connections.expire(all_idle=True)
+                                    # 小批之间重新检查领取状态，避免调大并发后长时间阻塞暂停操作。
+                                    while used < capacity:
+                                        size = min(capacity - used, LINK_BATCH)
+                                        with pending_lock:
+                                            batch = claim_links(store, selected.id, size)
+                                            for work in batch:
+                                                submit(work)
+                                        used += len(batch)
+                                        if len(batch) < size:
                                             break
-                                        submit(work)
-                                    if work[1] is None:
-                                        break
+                                else:
+                                    capacity = 0
+                                    if allow_transfer:
+                                        capacity, _ = file_capacity_limits(resource_limits(), config, selected.source_type)
+                                    for _ in range(capacity - used):
+                                        # 目录站退避期间先留在队列，避免重复领取、申请空间和结算。
+                                        if uses_nemo_source and (pacing.directory_waiting() or not nemo_proxy_ready(
+                                                pacing, config, clash, pending, event)):
+                                            break
+                                        with pending_lock:
+                                            work = claim(store, selected.id, scan=False if streaming_scan else None,
+                                                         nemo_download_enabled=nemo_download_enabled)
+                                            if work is None:
+                                                break
+                                            submit(work)
+                                        if work[1] is None:
+                                            break
                         if pending:
                             wait(tuple(pending), timeout=1.5, return_when=FIRST_COMPLETED)
                         else:

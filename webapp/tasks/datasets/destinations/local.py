@@ -52,6 +52,15 @@ def relative_parts(raw):
     return parts
 
 
+def resolves_to_self(target):
+    resolved = target.resolve()
+    if resolved == target:
+        return True
+    # Windows 并发创建父目录时，首次解析可能仅多出扩展路径前缀。
+    # 重新向系统解析一次，仍要求完整路径相等，不能直接剥掉前缀放行。
+    return resolved.drive.startswith('\\\\?\\') and target.resolve() == target
+
+
 def publish_local(store, settings, job, item, storage, token, guard, received, report):
     try:
         parts = relative_parts(item['path'])
@@ -60,7 +69,7 @@ def publish_local(store, settings, job, item, storage, token, guard, received, r
     runtime, base = settings()
     root = local_root(job, storage, base)
     target = root.joinpath(*parts)
-    if target.resolve() != target:
+    if not resolves_to_self(target):
         raise TransferError('本地目标路径包含符号链接，请检查任务目录。', retry=False)
     target.parent.mkdir(parents=True, exist_ok=True)
 
@@ -77,7 +86,8 @@ def publish_local(store, settings, job, item, storage, token, guard, received, r
         validate_local(target, item, guard, md5, verify_digest=verify_digest)
         return
     # 使用实例共享的临时额度，同盘发布不复制内容。跨盘时在目标磁盘上完成副本后再发布。
-    with DiskBudget(store.directory, runtime).lease(
+    writer_lock = store.link_disk_writer if job['source_type'] == 'links' else None
+    with DiskBudget(store.directory, runtime, writer_lock=writer_lock).lease(
             'downloads', task=workspace_task(job['id']), reserve=max(MIB, item['size'])) as lease:
         lease.check_media_space(target.parent)
         guard()

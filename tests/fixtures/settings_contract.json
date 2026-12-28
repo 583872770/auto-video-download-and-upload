@@ -14,7 +14,6 @@
     "shard_downloads": true,
     "storage_mode": "local",
     "fragment_concurrency": 8,
-    "youtube_source_address": "",
     "youtube_start_interval": 50,
     "youtube_task_rest_interval": 10,
     "youtube_throttle_cooldown": 300,
@@ -132,7 +131,6 @@
     "youtube_daily_start_limit",
     "youtube_hourly_start_limit",
     "youtube_sleep_preset",
-    "youtube_source_address",
     "youtube_start_interval",
     "youtube_task_rest_interval",
     "youtube_throttle_cooldown"
@@ -321,7 +319,6 @@
     "youtube_daily_start_limit",
     "youtube_hourly_start_limit",
     "youtube_sleep_preset",
-    "youtube_source_address",
     "youtube_start_interval",
     "youtube_task_rest_interval",
     "youtube_throttle_cooldown"

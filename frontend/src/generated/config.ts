@@ -10,7 +10,6 @@ export interface ConsoleConfig {
   max_log_mb: number;
   workbench_log_lines: number;
   fragment_concurrency: number;
-  youtube_source_address: string;
   youtube_start_interval: number;
   youtube_task_rest_interval: number;
   youtube_throttle_cooldown: number;
@@ -248,7 +247,6 @@ export const defaultConfig: ConsoleConfig = {
   "max_log_mb": 10,
   "workbench_log_lines": 500,
   "fragment_concurrency": 8,
-  "youtube_source_address": "",
   "youtube_start_interval": 50,
   "youtube_task_rest_interval": 10,
   "youtube_throttle_cooldown": 300,

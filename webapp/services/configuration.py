@@ -77,9 +77,9 @@ class ConfigurationService:
         with self.context.media_lock, self.context.settings_lock:
             config, _ = self.context.settings()
             config = {key: value for key, value in config.items() if key not in FIELDS}
-            if any(key in data for key in ('proxy', 'proxy_mode', 'youtube_source_address')):
+            if any(key in data for key in ('proxy', 'proxy_mode')):
                 self.cookies.require_login_idle()
-            if any(key in data and data[key] != config.get(key, DEFAULTS[key]) for key in ('proxy', 'proxy_mode', 'youtube_source_address')):
+            if any(key in data and data[key] != config.get(key, DEFAULTS[key]) for key in ('proxy', 'proxy_mode')):
                 if self.context.store.download_connection_busy():
                     return dict(error='请先暂停当前实例领取并等待在途任务结束，再修改连接。'), 409
             config.update(data)
@@ -98,11 +98,11 @@ class ConfigurationService:
                     self.context.fleet.control(self.context.fleet.id, limits)
             self.context.dependencies.save_settings(self.context.config_path, config)
             self.context.sync_runtime(config, self.context.config_path.parent)
-            if any(key in data for key in ('proxy', 'proxy_mode', 'youtube_source_address')):
+            if any(key in data for key in ('proxy', 'proxy_mode')):
                 self.context.youtube_auth.invalidate()
         message = ('配置已保存；下载与资源策略从后续领取的视频生效，无需暂停或重启。'
                    '配置仅作用于当前实例，正在执行的视频保持本次配置。')
-        if any(key in data for key in ('proxy', 'proxy_mode', 'youtube_source_address')):
+        if any(key in data for key in ('proxy', 'proxy_mode')):
             message = '实例连接已保存，后续领取的任务自动使用当前配置。'
         if 'download_auto_reduce' in data:
             message += '自动降低下载进程上限将在下一次资源采样生效，通常不超过 5 秒。'

@@ -79,7 +79,8 @@ def main(*, settings_only=False):
                     'rotation': {'id': '', 'enabled': False, 'nodes': [], 'every': 1, 'count_failures': True, 'start_index': 0}}
             proxy_states[identity] = fake
             stack.enter_context(patch.object(manager, 'status', side_effect=lambda fake=fake: {**fake, 'rotation': dict(fake['rotation'])}))
-            stack.enter_context(patch.object(manager, 'configure_rotation', side_effect=lambda data, fake=fake: fake.update(rotation={**data, 'id': '', 'start_index': 0})))
+            stack.enter_context(patch.object(manager, 'rotation', side_effect=lambda fake=fake: dict(fake['rotation'])))
+            stack.enter_context(patch.object(manager, 'configure_rotation', side_effect=lambda data, fake=fake: fake.update(rotation={**fake['rotation'], **data, 'id': '', 'start_index': 0})))
             stack.enter_context(patch.object(manager, 'select', side_effect=lambda name, fake=fake: fake.update(selected=name)))
             stack.enter_context(patch.object(manager, 'test_delays', return_value=None))
             def subscription(url, *, identity=None, name=None, activate=True, manager=manager, fake=fake):
@@ -344,18 +345,24 @@ def main(*, settings_only=False):
 
                 proxy_states['beta']['testing'] = {'running': True, 'done': 1, 'total': 2}
                 page.goto(base + '/proxy?instance_id=beta')
+                page.get_by_role('button', name='订阅与节点', exact=True).click()
                 expect(page.get_by_role('status')).to_contain_text('1 / 2')
                 expect(page.get_by_role('button', name='全部测速', exact=True)).to_be_disabled()
                 proxy_states['beta']['testing'] = {'running': False}
                 page.reload()
+                page.get_by_role('button', name='订阅与节点', exact=True).click()
                 expect(page.get_by_role('button', name='全部测速', exact=True)).to_be_enabled()
-                expect(page.get_by_role('cell', name='beta-one（当前）', exact=True)).to_be_visible()
-                page.get_by_text('YouTube 直连设置', exact=True).click()
-                page.get_by_label('本地出口 IP', exact=True).fill('::')
-                page.get_by_role('button', name='保存连接', exact=True).click()
+                expect(page.get_by_role('cell', name='beta-one（默认）', exact=True)).to_be_visible()
+                page.get_by_role('button', name='全局代理', exact=True).click()
+                expect(page.get_by_label('本地出口 IP', exact=True)).to_have_count(0)
+                expect(page.get_by_role('heading', name='源站连通性', exact=True)).to_have_count(0)
+                page.get_by_label('连接方式', exact=True).select_option('manual')
+                page.get_by_label('手动代理地址', exact=True).fill('http://127.0.0.1:7890')
+                page.get_by_role('button', name='保存全局代理', exact=True).click()
                 expect(page.get_by_role('status')).to_contain_text('连接配置已保存')
-                assert client.get('/api/config', headers={'X-Instance-ID': 'alpha'}).json['config']['youtube_source_address'] == ''
-                assert client.get('/api/config', headers={'X-Instance-ID': 'beta'}).json['config']['youtube_source_address'] == '::'
+                assert client.get('/api/config', headers={'X-Instance-ID': 'alpha'}).json['config']['proxy_mode'] == 'direct'
+                assert client.get('/api/config', headers={'X-Instance-ID': 'beta'}).json['config']['proxy_mode'] == 'manual'
+                page.get_by_role('button', name='订阅与节点', exact=True).click()
                 page.get_by_label('订阅名称',exact=True).fill('Beta subscription')
                 page.get_by_label('订阅链接',exact=True).fill('https://subscription.test/private-token')
                 page.get_by_role('button',name='保存 / 更新订阅',exact=True).click()
@@ -364,9 +371,9 @@ def main(*, settings_only=False):
                 assert 'private-token' not in page.content()
                 nodes_card = page.locator('section.card').filter(
                     has=page.get_by_role('heading', name='订阅节点', exact=True))
-                rotation_switch = nodes_card.get_by_role('switch', name='自动轮换', exact=True)
-                rotation_save = nodes_card.get_by_role('button', name='保存轮换配置', exact=True)
-                expect(page.get_by_role('heading', name='节点自动轮换', exact=True)).to_have_count(0)
+                rotation_switch = nodes_card.get_by_role('switch', name='启用共享节点轮换', exact=True)
+                rotation_save = nodes_card.get_by_role('button', name='保存共享轮换', exact=True)
+                expect(page.get_by_label('每处理视频数', exact=True)).to_have_count(0)
                 expect(nodes_card.get_by_role('columnheader', name='参与轮换')).to_have_count(0)
                 rotation_switch.check()
                 nodes_card.get_by_role('row').filter(has_text='beta-one').get_by_role(
@@ -377,19 +384,25 @@ def main(*, settings_only=False):
                     'checkbox', name='beta-two 参与轮换', exact=True).check()
                 expect(nodes_card.get_by_text('轮换顺序：beta-one → beta-two')).to_be_visible()
                 rotation_save.click()
-                expect(page.get_by_role('status')).to_contain_text('自动轮换配置已保存')
+                expect(page.get_by_role('status')).to_contain_text('共享节点轮换已保存')
                 page.reload()
+                page.get_by_role('button', name='订阅与节点', exact=True).click()
                 expect(rotation_switch).to_be_checked()
                 expect(nodes_card.get_by_role('checkbox', name='beta-one 参与轮换', exact=True)).to_be_checked()
                 expect(nodes_card.get_by_role('checkbox', name='beta-two 参与轮换', exact=True)).to_be_checked()
-                with patch('webapp.clash_routes.probe_instance', return_value={
-                        'status': 200, 'ms': 12, 'message': '连接成功。', 'node': 'beta-one'}) as probe:
-                    for source in ('YouTube', 'Hugging Face', 'NeMOArchive'):
-                        row = page.get_by_role('row').filter(has=page.get_by_role('cell', name=source, exact=True))
-                        row.get_by_role('button', name='检测', exact=True).click()
-                        expect(row).to_contain_text('HTTP 200 · 12 ms · beta-one')
-                    assert all(call.args[1] is apps['beta'].extensions['clash'] for call in probe.call_args_list)
                 page.screenshot(path=str(output / 'proxy.png'), full_page=True)
+                page.get_by_role('link', name='查看 YouTube 轮换规则 →', exact=True).click()
+                expect(page.get_by_role('heading', name='YouTube 节点轮换', exact=True)).to_be_visible()
+                page.get_by_label('每处理视频数', exact=True).fill('7')
+                page.get_by_label('失败任务计入次数', exact=True).uncheck()
+                page.get_by_role('button', name='保存 YouTube 轮换规则', exact=True).click()
+                expect(page.get_by_text('YouTube 轮换规则已保存。', exact=True)).to_be_visible()
+                assert proxy_states['beta']['rotation']['nodes'] == ['beta-one', 'beta-two']
+                assert proxy_states['beta']['rotation']['every'] == 7 and not proxy_states['beta']['rotation']['count_failures']
+                assert proxy_states['alpha']['rotation']['every'] == 1
+                page.get_by_text('查看各进程的轮换进度', exact=True).click()
+                expect(page.get_by_text('进程 1 · 已处理 0 · 计划节点 beta-one', exact=True)).to_be_visible()
+                page.screenshot(path=str(output / 'youtube-rotation.png'), full_page=True)
 
                 page.goto(base + '/deployment?instance_id=beta')
                 expect(page.get_by_label('数据库地址', exact=True)).to_have_value('beta.mysql.test')
