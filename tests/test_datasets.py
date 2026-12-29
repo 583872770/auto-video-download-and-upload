@@ -23,7 +23,7 @@ from webapp.tasks.datasets.cleanup import clean_next, multipart, track_upload, w
 from webapp.tasks.datasets.errors import TransferError
 from webapp.tasks.datasets.sources.huggingface import source_page
 from webapp.tasks.datasets.sources.huggingface_ranges import RangeUnavailable, read_range
-from webapp.tasks.datasets.capacity import LinkCapacity, file_capacity_limits, worker_capacity
+from webapp.tasks.datasets.capacity import file_capacity_limits, worker_capacity
 from webapp.tasks.datasets.transfer import LeaseLost, claim, run_one, save_page, settle
 
 
@@ -1604,44 +1604,39 @@ class DatasetPageTests(unittest.TestCase):
             self.assertEqual([call.args[0] for call in received.call_args_list], [2, 1])
             self.assertNotIn('authorization', start.call_args.kwargs['custom_headers'])
 
-    def test_link_capacity_tracks_available_memory_and_manual_limit(self):
+    def test_link_capacity_keeps_saved_limit_across_resource_sizes(self):
         mib = 1024**2
         resources = dict(cpu_cores=4, memory_total=7538*mib, memory_available=3740*mib)
         config = dict(links_file_concurrency=32, dataset_file_concurrency=32, nemo_file_concurrency=32)
         for source in ('huggingface', 'nemo'):
             self.assertEqual(file_capacity_limits(resources, config, source), (15, 32))
-        self.assertEqual(file_capacity_limits(resources, dict(links_file_concurrency=0), 'links'), (8, 8))
+        self.assertEqual(file_capacity_limits(resources, {}, 'links'), (64, 64))
         self.assertEqual(file_capacity_limits(resources, dict(links_file_concurrency=3), 'links'), (3, 3))
-        # 小容器先从少量文件起步。
+        # 小容器和资源充足的实例使用同一个固定配置，不再估算启动名额。
         small = dict(cpu_cores=0.75, memory_total=512*mib, memory_available=500*mib)
-        self.assertEqual(file_capacity_limits(small, config, 'links'), (4, 32))
+        self.assertEqual(file_capacity_limits(small, config, 'links'), (32, 32))
 
         saved = self.client.put('/api/config', json={'links_file_concurrency': 32}, headers=self.headers)
         self.assertEqual(saved.status_code, 200, saved.json)
-        for available, expected in [(3740, 32), (768, 8), (64, 1), (3072, 32)]:
+        for available in (3740, 768, 64, 3072):
             resources['memory_available'] = available*mib
-            self.assertEqual(file_capacity_limits(resources, config, 'links'), (expected, 32))
+            self.assertEqual(file_capacity_limits(resources, config, 'links'), (32, 32))
             with patch('webapp.throughput.resource_limits', return_value=resources):
                 response = self.client.get('/api/config/dataset-capacity?source_type=links', headers=self.headers)
             self.assertEqual(response.status_code, 200, response.json)
-            self.assertEqual(response.json, dict(configured_limit=32, effective_limit=expected,
-                                                 memory_limited=expected < 32, inflight=0, live=False,
-                                                 limit_reason='memory' if expected < 32 else ''))
+            self.assertEqual(response.json, dict(configured_limit=32, effective_limit=32,
+                                                 memory_limited=False, inflight=0))
 
-    def test_link_capacity_api_reads_live_limit_without_resampling(self):
-        saved = self.client.put('/api/config', json={'links_file_concurrency': 100}, headers=self.headers)
-        self.assertEqual(saved.status_code, 200)
-        control = self.store.link_capacity = LinkCapacity('job')
-        resources = dict(cpu_cores=2, memory_total=8*1024**3, memory_available=4*1024**3, cpu_percent=10)
-        with patch('webapp.tasks.datasets.capacity.sample', return_value=resources) as sample:
-            control.update(100, 0, time.monotonic() - 3)
-            for _ in range(3):
-                control.record('job', 'source')
-            control.update(100, 20, time.monotonic())
-            result = self.client.get('/api/config/dataset-capacity?source_type=links', headers=self.headers)
-            self.assertEqual(result.json, dict(configured_limit=100, effective_limit=16, live=True,
-                                               memory_limited=False, limit_reason='source', inflight=0))
-            self.assertEqual(sample.call_count, 2)
+    def test_link_capacity_api_uses_latest_setting_without_resource_sampling(self):
+        with patch('webapp.throughput.resource_limits', side_effect=AssertionError('直链不应采样容量')):
+            for limit in (100, 3, 64):
+                saved = self.client.put('/api/config', json={'links_file_concurrency': limit}, headers=self.headers)
+                self.assertEqual(saved.status_code, 200)
+                result = self.client.get('/api/config/dataset-capacity?source_type=links', headers=self.headers)
+                self.assertEqual(result.json, dict(configured_limit=limit, effective_limit=limit,
+                                                   memory_limited=False, inflight=0))
+        rejected = self.client.put('/api/config', json={'links_file_concurrency': 0}, headers=self.headers)
+        self.assertEqual(rejected.status_code, 400)
 
     def test_resource_admission_scales_and_bounds_transfer_memory(self):
         gib = 2**30
@@ -1766,15 +1761,17 @@ class DatasetFleetTests(unittest.TestCase):
         first, second, other = claim(self.a, job_id), claim(self.a, job_id), claim(self.b, job_id)
         activity = FileActivity()
         activity.stage('downloading')
+        activity.set_total_size(200_000)
         with patch('webapp.tasks.datasets.metrics.time.monotonic', return_value=100):
-            activity.meter.received(120_000)
+            activity.received(120_000)
         with patch('webapp.tasks.datasets.metrics.time.monotonic', return_value=101):
             producer.publish_dataset_activity('alpha', {first[2]: activity.snapshot()})
 
         control('pause', 'alpha')
         rows = files('alpha')
         self.assertEqual([(row['path'], row['size'], row['state'], row['download_bps']) for row in rows],
-                         [('data/1.tar', 100, 'downloading', 30_000), ('data/2.tar', 200, 'claimed', None)])
+                         [('data/1.tar', 200_000, 'downloading', 30_000), ('data/2.tar', 200, 'claimed', None)])
+        self.assertEqual([row['downloaded_bytes'] for row in rows], [120_000, None])
         self.assertIn('正在从源站下载', rows[0]['logs'][-1]['message'])
         self.assertEqual([row['seq'] for row in files('beta')], [other[1]['seq']])
 
@@ -1786,6 +1783,7 @@ class DatasetFleetTests(unittest.TestCase):
         reclaimed = claim(self.a, job_id)
         self.assertEqual(reclaimed[1]['seq'], first[1]['seq'])
         self.assertEqual([(row['attempts'], row['download_bps'], row['logs']) for row in files('alpha')], [(2, None, [])])
+        self.assertEqual([(row['size'], row['downloaded_bytes']) for row in files('alpha')], [(100, None)])
 
     def test_retry_file_only_requeues_selected_failure_and_keeps_instance_paused(self):
         endpoint = '/api/jobs/datasets'

@@ -13,7 +13,7 @@ from sqlalchemy import and_, case, select
 from webapp.tasks.datasets import metrics, nemo_scan
 from webapp.db_retry import transaction_retry
 from webapp.tasks.datasets.sources.link_connections import link_connections
-from webapp.tasks.datasets.errors import LinkSourceUnavailable, TransferError
+from webapp.tasks.datasets.errors import TransferError
 from webapp.account_secrets import AccountSecrets
 from webapp.config.schema import DEFAULTS
 from webapp.database import dataset_delivery_receipts, dataset_file_runs, link_failures, settings as settings_table
@@ -30,7 +30,7 @@ from webapp.tasks.datasets.external_log import collect, record_failure, secret_v
 from webapp.tasks.datasets.destinations import DATASET_DESTINATIONS, storage_settings
 from webapp.tasks.datasets.destinations.placeholders import save_placeholder, verify_test
 from webapp.tasks.datasets.sources import dataset_source
-from webapp.tasks.datasets.capacity import LinkCapacity, MAX_FILE_CONCURRENCY, file_capacity_limits
+from webapp.tasks.datasets.capacity import MAX_FILE_CONCURRENCY, file_capacity_limits
 from webapp.tasks.datasets.sources.nemo_http import NemoRateLimited, SourcePacing, source_pacing
 from webapp.tasks.datasets.cleanup import clean_next
 from webapp.tasks.storage.configuration import CLOUD_MODES
@@ -499,17 +499,7 @@ def _save_results(db, store, saved, stamp, accepted, signals):
             receipts.append(dict(object_seq=seq, instance_id=instance, completed_at=stamp, size=item['size']))
             sessions[item['session_id']] += item['size']
             size_delta += size_change
-        if saved['source_type'] == 'links' and not result.stopped:
-            if space:
-                signals[index] = 'disk'
-            elif isinstance(error, LinkSourceUnavailable):
-                signals[index] = 'source'
-            elif state == 'complete':
-                signals[index] = 'ok'
-            else:
-                signals[index] = None
-        else:
-            signals[index] = None
+        signals[index] = None
 
     if updates:
         # 同批状态不同，未提供的元数据保持原值。相同常量只绑定一次。
@@ -602,7 +592,7 @@ def run_one(store, settings, claimed, received=None, cancellation=None, activity
             if received is not None:
                 received(size)
             if activity is not None:
-                activity.meter.received(size)
+                activity.received(size)
 
         try:
             guard()
@@ -759,18 +749,16 @@ def start_worker(store, settings, clash=None):
                         for future in tuple(pending):
                             if future.done():
                                 with pending_lock:
-                                    finished_job = pending.pop(future)
+                                    pending.pop(future)
                                 activities.pop(future, None)
                                 try:
-                                    result = future.result()
-                                    if store.link_capacity is not None:
-                                        store.link_capacity.record(finished_job, result)
+                                    future.result()
                                 except LeaseLost:
                                     pass
                                 except Exception as error:
                                     LOGGER.warning('数据集文件执行暂不可用（%s）。', type(error).__name__)
                         if now >= next_sample:
-                            connections.expire(all_idle=not pending and store.link_capacity is None)
+                            connections.expire(all_idle=not pending)
                             # 每个实例批量上报所有在途文件，分片回调只更新内存计数。
                             store.progress_cache.publish_dataset_speed(identity, meter.speed())
                             if activities or had_activity:
@@ -786,9 +774,6 @@ def start_worker(store, settings, clash=None):
                             cleanup = pool.submit(clean_next, store, settings, busy_jobs, clash=clash)
                             next_cleanup = now + 3
                         selected = selection(store, identity)
-                        if not (selected and selected.source_type == 'links' and not selected.paused
-                                and selected.selection_state == 'running' and selected.state == 'transferring'):
-                            store.link_capacity = None
                         config = None
                         nemo_download_enabled = DEFAULTS['nemo_download_enabled']
                         if selected and selected.source_type == 'nemo':
@@ -828,13 +813,7 @@ def start_worker(store, settings, clash=None):
                                 # 仅扫描时保留游标和已发现的文件，停止领取正文；已有文件租约照常结算。
                                 used = len(pending) - int(scan_future in pending)
                                 if selected.source_type == 'links' and selected.state == 'transferring':
-                                    if store.link_capacity is None or store.link_capacity.job != selected.id:
-                                        store.link_capacity = LinkCapacity(selected.id)
-                                    configured = config.get('links_file_concurrency', DEFAULTS['links_file_concurrency'])
-                                    capacity = store.link_capacity.update(configured, used, now)
-                                    if capacity == 0:
-                                        # 句柄不足时先释放空闲连接，避免只能等连接到期才能再次领取。
-                                        connections.expire(all_idle=True)
+                                    capacity, _ = file_capacity_limits({}, config, 'links')
                                     # 小批之间重新检查领取状态，避免调大并发后长时间阻塞暂停操作。
                                     while used < capacity:
                                         size = min(capacity - used, LINK_BATCH)

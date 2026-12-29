@@ -12,8 +12,8 @@ from urllib.parse import unquote, urljoin, urlsplit
 import urllib3
 
 from webapp.tasks.datasets.sources.link_connections import REDIRECTS, open_response
-from webapp.tasks.datasets.errors import LinkSourceUnavailable, TransferError, source_http_error
-from webapp.tasks.datasets.external_log import record_failure, record_request
+from webapp.tasks.datasets.errors import TransferError, source_http_error
+from webapp.tasks.datasets.external_log import record_failure, record_file_size, record_request
 from webapp.tasks.datasets.sources.base import MAX_LINK_CHARS, DatasetSource
 from webapp.tasks.storage.workspace import MIB
 
@@ -103,7 +103,7 @@ def request_file(parsed):
     try:
         addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError:
-        raise LinkSourceUnavailable('无法解析文件服务器域名，请检查 DNS。') from None
+        raise TransferError('无法解析文件服务器域名，请检查 DNS。') from None
     if not addresses or not all(public_address(entry[4][0]) for entry in addresses):
         raise TransferError('仅允许下载公网地址的文件。', retry=False)
     # 使用已检查的 IP 建立连接，代理也不再解析源站域名。TLS 和 Host 仍按原域名校验。
@@ -121,6 +121,7 @@ def receive(response, item, path, guard, received, check_size):
     expected = int(length) if length is not None else None
     if expected is None and not response.chunked:
         raise TransferError('源站未提供文件长度或分块结束标记，无法确认文件完整。')
+    record_file_size(expected)
     if check_size and expected:
         check_size(expected)
     size = 0
@@ -139,7 +140,7 @@ def receive(response, item, path, guard, received, check_size):
             digest.update(chunk)
             received(len(chunk))
     if expected is not None and size != expected:
-        raise LinkSourceUnavailable('实际接收字节数与文件服务器声明的大小不一致。')
+        raise TransferError('实际接收字节数与文件服务器声明的大小不一致。')
     item.update(size=size, verified_size=size, verified_md5=digest.hexdigest())
 
 
@@ -182,9 +183,7 @@ class LinkSource(DatasetSource):
                     if response.status != 200:
                         record_failure(f'下载直链文件：{stage}请求失败', response=status,
                                        method='GET', diagnostics=details)
-                        temporary = response.status in (408, 429) or 500 <= response.status < 600
                         raise source_http_error(stage, SimpleNamespace(status_code=response.status, headers=response.headers),
-                                                error_type=LinkSourceUnavailable if temporary else TransferError,
                                                 access_hint='请确认直链无需登录且未过期', missing_hint='请核对原始链接')
                     record_request(f'下载直链文件：{stage}开始传输', response=status,
                                    method='GET', diagnostics=details)
@@ -204,7 +203,7 @@ class LinkSource(DatasetSource):
             except ValueError:
                 raise TransferError('文件地址或重定向地址无效，仅支持公网 HTTP/HTTPS 直链。', retry=False) from None
             record_failure(f'下载直链文件：{stage}{reason}', method='GET', diagnostics=details)
-            raise LinkSourceUnavailable(f'{stage}{reason}。') from None
+            raise TransferError(f'{stage}{reason}。') from None
 
     def settlement_metadata(self, db, item, error):
         meta = json.loads(item['source_meta'])

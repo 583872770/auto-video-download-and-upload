@@ -6,11 +6,12 @@ import { usePolling } from '../../../composables/polling';
 import { useResource } from '../../../composables/resource';
 import ExecutionSummary from '../../logs/ExecutionSummary.vue';
 import DatasetFileLog from './DatasetFileLog.vue';
-import { datasetEndpoint, datasetFileNotice, datasetFileStatus, type DatasetFileLogEntry, type DatasetFileStatus } from './model';
+import { datasetEndpoint, datasetFileNotice, datasetFileSize, datasetFileStatus, datasetTransferProgress,
+  type DatasetFileLogEntry, type DatasetFileProgress, type DatasetFileStatus } from './model';
 
 const props = defineProps<{ jobId: string; seq: number; path: string }>();
 defineEmits<{ close: [] }>();
-const activity = useResource<DatasetFileStatus & {
+const activity = useResource<DatasetFileStatus & DatasetFileProgress & {
   started_at: number | null;
   finished_at: number | null;
   instance_id: string | null;
@@ -48,6 +49,8 @@ usePolling(following, load, 3000);
         :started-at="result.started_at"
         :finished-at="result.finished_at"
       />
+      <p>文件大小：{{ datasetFileSize(result) }}</p>
+      <p v-if="result.live">下载进度：{{ datasetTransferProgress(result) }}</p>
       <p v-if="result.error" :class="result.retry_at ? 'muted' : 'form-error'" :role="result.retry_at ? 'status' : 'alert'">
         {{ datasetFileNotice(result) }}
       </p>

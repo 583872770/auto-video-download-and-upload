@@ -89,6 +89,13 @@ def collect(activity, *, publish=None, count_result=None):
         current.reset(token)
 
 
+def record_file_size(size):
+    # 复用本次执行上下文发布响应头，不增加源站探测或数据库进度写入。
+    trace = current.get()
+    if trace is not None and trace.activity is not None:
+        trace.activity.set_total_size(size)
+
+
 def response_fields(response):
     if isinstance(response, dict):
         metadata = response.get('ResponseMetadata')

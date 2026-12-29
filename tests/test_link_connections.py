@@ -5,7 +5,7 @@ from threading import Thread
 import unittest
 from unittest.mock import Mock, patch
 
-from webapp.tasks.datasets.errors import LinkSourceUnavailable, TransferError
+from webapp.tasks.datasets.errors import TransferError
 from webapp.tasks.datasets.sources import link_connections as pool, links
 
 
@@ -98,7 +98,7 @@ class ConnectionTests(unittest.TestCase):
         with self.assertRaisesRegex(TransferError, '公网'):
             self.fetch('/go')
         self.assertEqual(len(self.server.calls), 1)
-        with self.assertRaises(LinkSourceUnavailable):
+        with self.assertRaises(TransferError):
             self.fetch('/cut')
         self.assertFalse(self.connections.idle)
         self.fetch('/close')
@@ -149,7 +149,7 @@ class ConnectionTests(unittest.TestCase):
             self.fetch('/second')
             self.assertEqual(names, ['one.example'])
             self.origin = f'https://two.example:{self.port}'
-            with self.assertRaisesRegex(LinkSourceUnavailable, 'TLS'):
+            with self.assertRaisesRegex(TransferError, 'TLS'):
                 self.fetch('/untrusted')
             self.assertEqual(len(self.server.calls), 2)
             self.assertEqual(names, ['one.example', 'two.example'])

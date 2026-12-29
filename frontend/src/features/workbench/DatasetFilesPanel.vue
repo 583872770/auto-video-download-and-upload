@@ -8,8 +8,11 @@ import DatasetFileLog from '../jobs/datasets/DatasetFileLog.vue';
 import DatasetFileLogDialog from '../jobs/datasets/DatasetFileLogDialog.vue';
 import {
   datasetBytes,
+  datasetFileSize,
   datasetFileTime,
+  datasetTransferProgress,
   type DatasetFileLogEntry,
+  type DatasetFileProgress,
   type DatasetSelection,
 } from '../jobs/datasets/model';
 
@@ -26,11 +29,9 @@ const labels = {
   disk_wait: '等待磁盘空间',
   stopping: '停止中',
 };
-interface ActiveFile {
+interface ActiveFile extends DatasetFileProgress {
   seq: number;
   path: string;
-  size: number;
-  size_estimated?: boolean;
   attempts: number;
   state: keyof typeof labels;
   download_bps: number | null;
@@ -92,7 +93,11 @@ const { refresh } = usePolling(observing, load, 3000);
           </div>
           <div>
             <dt>文件大小</dt>
-            <dd>{{ datasetBytes(file.size, file.size_estimated) }}</dd>
+            <dd>{{ datasetFileSize(file) }}</dd>
+          </div>
+          <div>
+            <dt>下载进度</dt>
+            <dd>{{ datasetTransferProgress(file) }}</dd>
           </div>
           <div>
             <dt>开始时间</dt>

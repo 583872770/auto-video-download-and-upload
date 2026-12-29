@@ -333,16 +333,16 @@ watch(selectedMatches, (isVideo) => {
       :live-error="headerStatus.liveError"
     />
     <RuntimeLogPanel v-if="ready" :key="instances.epoch" />
+    <DeliverySpeedPanel
+      v-if="selectedSource"
+      :key="'history:' + instances.epoch + ':' + selectedSource"
+      :source="selectedSource"
+    />
     <DatasetFilesPanel
       v-if="dataset"
       :key="'dataset-files:' + instances.epoch + ':' + dataset.id"
       :job="dataset"
       :online="!!queue?.online"
-    />
-    <DeliverySpeedPanel
-      v-if="selectedSource"
-      :key="'history:' + instances.epoch + ':' + selectedSource"
-      :source="selectedSource"
     />
     <template v-if="selectedMatches">
       <p v-if="status.error.value" class="form-error" role="alert">

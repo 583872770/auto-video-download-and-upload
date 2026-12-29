@@ -18,20 +18,21 @@ import {
   datasetBytes,
   datasetEndpoint,
   datasetFileNotice,
+  datasetFileSize,
   datasetFileTime,
   datasetJobNotice,
   datasetStatus,
+  datasetTransferProgress,
+  type DatasetFileProgress,
   type DatasetFileStatus,
   type DatasetInstance,
   type DatasetJob,
 } from './model';
 
-interface DatasetFile extends DatasetFileStatus {
+interface DatasetFile extends DatasetFileStatus, DatasetFileProgress {
   seq: number;
   path: string;
   source_line?: number;
-  size: number;
-  size_estimated?: boolean;
   attempts: number;
   started_at: number | null;
   finished_at: number | null;
@@ -345,7 +346,10 @@ const rate = computed(() => {
               <tr v-for="file in files.data.value.items" :key="file.seq">
                 <td v-if="job.task_type === 'links'">{{ file.source_line }}</td>
                 <td class="file-path">{{ file.path }}</td>
-                <td>{{ datasetBytes(file.size, file.size_estimated) }}</td>
+                <td>
+                  {{ datasetFileSize(file) }}
+                  <div v-if="file.downloaded_bytes != null" class="muted">{{ datasetTransferProgress(file) }}</div>
+                </td>
                 <td>{{ file.instance_id ? instanceName(file.instance_id) : '未领取' }}</td>
                 <td>{{ file.attempts }}</td>
                 <td>{{ datasetFileTime(file.started_at) }}</td>

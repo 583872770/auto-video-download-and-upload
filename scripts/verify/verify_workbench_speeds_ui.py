@@ -70,8 +70,8 @@ def main():
                         # 暂停领取保留实例的任务选择，与当前工作台数据合同一致。
                         dataset = dict(id='fixture-hf', task_type='huggingface', customer='测试客户',
                                        name='数据集速度图', source='fixture/bucket', state='transferring',
-                                       storage_mode='test', selected_here=True, in_flight=False, stopping=False,
-                                       total=0, busy=0, completed=0, failed=0, completed_bytes=0, paused=int(paused))
+                                       storage_mode='test', selected_here=True, in_flight=not paused, stopping=False,
+                                       total=4, busy=0 if paused else 4, completed=0, failed=0, completed_bytes=0, paused=int(paused))
                         dataset_metrics = dict(download_bps=None, output_mbps=None) if paused else dict(
                             download_bps=12_000_000, output_mbps=24, session_bytes_exact='1200000000')
                         lock = None if paused else dict(job_id=dataset['id'], reason='active')
@@ -117,6 +117,19 @@ def main():
                 page.route('**/api/jobs/workbench*', status)
                 page.route('**/api/workbench/live', live)
                 page.route('**/api/workbench/delivery-speed?source=*', delivery_speed)
+                files = [dict(seq=index, path=name, size=size, size_estimated=estimated,
+                              downloaded_bytes=downloaded, attempts=1, state='testing',
+                              download_bps=1000, started_at=time.time(), logs=[])
+                         for index, (name, size, estimated, downloaded) in enumerate([
+                             ('known.bin', 10_000_000, False, 2_000_000),
+                             ('unknown.bin', 0, True, 3_000_000),
+                             ('empty.bin', 0, False, 0),
+                             ('waiting.bin', 0, True, None)], start=1)]
+                page.route('**/api/workbench/dataset-files?*', lambda route: route.fulfill(
+                    json=dict(job_id='fixture-hf', files=[] if state['mode'] == 'paused' else files)))
+                page.route('**/api/jobs/datasets/fixture-hf/objects/*/log', lambda route: route.fulfill(
+                    json=dict(files[0], state='running', live=True, error=None, retry_at=None,
+                              instance_id='beta', finished_at=None)))
                 page.goto(base + '/workbench?instance_id=alpha')
                 expect(page.get_by_role('heading', name='近 24 小时平均交付速度')).to_be_visible()
                 expect(page.locator('.delivery-column')).to_have_count(144)
@@ -184,6 +197,21 @@ def main():
                 expect(download).to_have_text('12.00')
                 expect(produced).to_have_text('3.00')
                 expect(panel).to_contain_text('本会话已产出 1.200000 GB')
+                active_files = page.get_by_role('region', name='处理中的文件', exact=True)
+                expect(active_files).to_contain_text('已下载 2 MB / 10 MB')
+                expect(active_files).to_contain_text('已下载 3 MB / 总大小未知')
+                expect(active_files).to_contain_text('已下载 0 B / 0 B')
+                expect(active_files.locator('.file-row').last).to_contain_text('待上报')
+                for width in (1440, 390, 360):
+                    page.set_viewport_size({'width': width, 'height': 1050})
+                    assert chart.bounding_box()['y'] + chart.bounding_box()['height'] <= active_files.bounding_box()['y']
+                    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), width
+                    page.screenshot(path=str(output / f'file-progress-{width}.png'), full_page=True)
+                active_files.get_by_role('button', name='查看执行详情').first.click()
+                dialog = page.get_by_role('dialog')
+                expect(dialog).to_contain_text('文件大小：10 MB')
+                expect(dialog).to_contain_text('下载进度：已下载 2 MB / 10 MB')
+                dialog.get_by_role('button', name='关闭对话框', exact=True).click()
                 page.set_viewport_size({'width': 1440, 'height': 1050})
                 for target in ('任务中心', '下载工作台'):
                     nav.get_by_role('link', name=target, exact=True).click()

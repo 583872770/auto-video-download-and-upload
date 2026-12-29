@@ -129,3 +129,19 @@ export function datasetBytes(bytes: number | null, estimated = false) {
   }
   return (estimated ? '约 ' : '') + bytes.toLocaleString('zh-CN', { maximumFractionDigits: 2 }) + ' ' + units[unit];
 }
+
+export interface DatasetFileProgress {
+  size: number;
+  size_estimated?: boolean;
+  downloaded_bytes?: number | null;
+}
+
+export function datasetFileSize(file: DatasetFileProgress) {
+  return file.size_estimated && file.size === 0 ? '总大小未知' : datasetBytes(file.size, file.size_estimated);
+}
+
+export function datasetTransferProgress(file: DatasetFileProgress) {
+  return file.downloaded_bytes == null
+    ? '待上报'
+    : `已下载 ${datasetBytes(file.downloaded_bytes)} / ${datasetFileSize(file)}`;
+}

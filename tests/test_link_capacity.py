@@ -1,142 +1,90 @@
+from concurrent.futures import Future
 from contextlib import nullcontext
+from contextvars import copy_context
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from webapp.tasks.datasets.capacity import Capacity, LinkCapacity, sample
-from webapp.tasks.datasets.errors import LinkSourceUnavailable, TransferError
+from webapp.tasks.datasets.capacity import file_capacity_limits
+from webapp.tasks.datasets.errors import TransferError
 from webapp.tasks.datasets.sources import links
-from webapp.tasks.storage.workspace import MIB
+from webapp.tasks.datasets import transfer
 
 
 class LinkCapacityTests(unittest.TestCase):
-    def setUp(self):
-        self.values = dict(cpu_cores=4, memory_total=7538*MIB, memory_available=3740*MIB,
-                           cpu_percent=15, io_pressure=None)
-        self.control = LinkCapacity('current')
-        self.probe = self.enterContext(patch('webapp.tasks.datasets.capacity.sample',
-                                             side_effect=lambda: dict(self.values)))
+    def test_fixed_concurrency_ignores_resource_pressure_and_starts_at_saved_limit(self):
+        for resources in ({}, dict(cpu_cores=.25, memory_total=128*1024**2,
+                                   memory_available=1024, cpu_percent=100, io_pressure=100, free_slots=0),
+                          dict(cpu_cores=64, memory_total=256*1024**3, memory_available=200*1024**3)):
+            for requested in (1, 32, 64, 100, 256):
+                with self.subTest(resources=resources, requested=requested):
+                    self.assertEqual(file_capacity_limits(resources, dict(links_file_concurrency=requested), 'links'),
+                                     (requested, requested))
+        self.assertEqual(file_capacity_limits({}, {}, 'links'), (64, 64))
 
-    def tick(self, now, used, target=100):
-        return self.control.update(target, used, now)
+    def test_scheduler_fills_saved_limit_and_applies_edits_without_ramp(self):
+        # 运行真实调度循环，阻塞文件 Future；验证首次补齐、完成后补位和调低时的在途保留。
+        class StopScheduler(BaseException):
+            pass
 
-    def test_ramp_uses_demand_and_honors_edits_between_samples(self):
-        self.assertEqual(self.tick(0, 0), 32)
-        self.assertEqual(self.tick(2, 0), 32)
-        self.assertEqual(self.tick(4, 32), 48)
-        self.assertEqual(self.tick(6, 48), 72)
-        self.assertEqual(self.tick(8, 72), 100)
-        self.assertEqual(self.tick(8.1, 100, 14), 14)
-        self.assertEqual(self.tick(8.2, 100), 14)
-        self.assertEqual(self.probe.call_count, 5)
-        self.assertEqual(self.tick(9, 100, 0), 8)
-        with patch('webapp.tasks.datasets.capacity.time.monotonic', return_value=10):
-            self.assertEqual(self.control.current(0), Capacity(8))
-            self.assertIsNone(self.control.current(100))
-        with patch('webapp.tasks.datasets.capacity.time.monotonic', return_value=19):
-            self.assertIsNone(self.control.current(0))
+        config = dict(links_file_concurrency=64)
+        store = SimpleNamespace(fleet=None, directory=Path('.'), progress_cache=Mock())
+        selected = SimpleNamespace(id='job', source_type='links', paused=False,
+                                   selection_state='running', state='transferring')
+        pool = Mock()
+        pool.__enter__ = Mock(return_value=pool)
+        pool.__exit__ = Mock(return_value=False)
+        files = []
+        turns = []
 
-    def test_small_container_can_exceed_start_but_respects_memory_and_cooldown(self):
-        self.values.update(memory_total=512*MIB, memory_available=480*MIB)
-        self.assertEqual(self.tick(0, 0), 4)
-        self.assertEqual(self.tick(2, 4), 6)
-        self.values.update(memory_available=96*MIB)
-        self.assertEqual(self.tick(4, 6), 3)
-        self.assertEqual(self.control.snapshot[2].reason, 'memory')
-        self.values.update(memory_available=180*MIB)
-        self.assertEqual(self.tick(14, 3), 3)
-        self.values.update(memory_available=48*MIB)
-        self.assertEqual(self.tick(16, 3), 1)
-        self.values.update(memory_available=480*MIB)
-        self.assertEqual(self.tick(24, 1), 1)
-        self.assertEqual(self.tick(26, 1), 2)
+        def submit(fn, *args, **kwargs):
+            future = Future()
+            if fn != transfer.clean_next:
+                files.append(future)
+            return future
 
-    def test_container_cpu_and_io_need_separate_consecutive_samples(self):
-        self.values.update(quota_cores=.5, cpu_usec=0)
-        self.tick(0, 0)
-        self.values.update(io_pressure=25)
-        self.assertEqual(self.tick(2, 32), 32)
-        self.values.update(io_pressure=0)
-        for i in (1, 2, 3):
-            self.values.update(cpu_usec=i*950000)
-            self.assertEqual(self.tick(2 + i*2, 32), 32 if i < 3 else 24)
-        self.assertEqual(self.control.snapshot[2], Capacity(24, 'cpu'))
-        self.values.update(io_pressure=25)
-        for now in (10, 12, 14):
-            self.tick(now, 24)
-        self.assertEqual(self.control.snapshot[2], Capacity(18, 'io'))
+        def claim(store, job, count):
+            return [(dict(id=job), dict(started_at=0), f'owner-{len(files)+i}') for i in range(count)]
 
-    def test_errors_are_per_job_and_source_recovery_needs_success(self):
-        self.tick(0, 0)
-        for _ in range(5):
-            self.control.record('other', 'source')
-            self.control.record('current', None)
-        self.control.record('current', 'source')
-        for _ in range(6):
-            self.control.record('current', 'ok')
-        self.assertEqual(self.tick(2, 26), 48)
-        for _ in range(3):
-            self.control.record('current', 'source')
-        for _ in range(12):
-            self.control.record('current', 'ok')
-        self.assertEqual(self.tick(4, 33), 48)
-        for _ in range(3):
-            self.control.record('current', 'source')
-        self.assertEqual(self.tick(6, 45), 24)
-        self.assertEqual(self.tick(16, 24), 24)
-        self.assertEqual(self.control.snapshot[2].reason, 'source')
-        self.control.record('current', 'ok')
-        self.assertEqual(self.tick(18, 23), 30)
-        self.control.record('current', 'disk')
-        self.assertEqual(self.tick(20, 28), 15)
-        self.assertEqual(self.control.snapshot[2].reason, 'disk')
+        def wait(pending, **kwargs):
+            turns.append(len(pending))
+            if len(turns) == 1:
+                self.assertEqual(len(files), 64)
+                for future in pending[:7]:
+                    future.set_result(None)
+                config['links_file_concurrency'] = 100
+            elif len(turns) == 2:
+                self.assertEqual(len(files), 107)
+                for future in pending[:95]:
+                    future.set_result(None)
+                config['links_file_concurrency'] = 3
+            else:
+                self.assertEqual(len(files), 107)
+                raise StopScheduler()
 
-    def test_moderate_pressure_holds_then_reduces_once_and_recovers_gently(self):
-        self.tick(0, 0)
-        self.assertEqual(self.tick(2, 32), 48)
-        for tick, expected in [(4, 48), (6, 38), (8, 38), (10, 38)]:
-            for _ in range(3):
-                self.control.record('current', 'source')
-            for _ in range(9):
-                self.control.record('current', 'ok')
-            self.assertEqual(self.tick(tick, 32), expected)
-        self.control.record('current', 'ok')
-        self.assertEqual(self.tick(14, 38), 38)
-        self.assertEqual(self.tick(20, 38), 41)
-        self.assertEqual(self.tick(22, 41), 45)
+        pool.submit.side_effect = submit
+        with patch.object(transfer, 'file_lock', return_value=nullcontext(True)), \
+             patch.object(transfer, 'LinkWriter', return_value=nullcontext(Mock())), \
+             patch.object(transfer, 'ThreadPoolExecutor', return_value=pool), \
+             patch.object(transfer.threading, 'Thread') as thread, \
+             patch.object(transfer, 'selection', return_value=selected), \
+             patch.object(transfer, 'local_manifest_job', return_value=None), \
+             patch.object(transfer, 'claim_links', side_effect=claim), \
+             patch.object(transfer, 'wait', side_effect=wait), \
+             patch('webapp.throughput.resource_limits', side_effect=AssertionError('直链不应采样容量')):
+            transfer.start_worker(store, lambda: (config, None))
+            with self.assertRaises(StopScheduler):
+                copy_context().run(thread.call_args.kwargs['target'])
+        self.assertEqual(turns, [64, 100, 5])
 
-    def test_system_headroom_limits_new_claims_only(self):
-        self.values.update(free_slots=0)
-        self.assertEqual(self.tick(0, 0), 0)
-        self.assertEqual(self.control.snapshot[2].reason, 'system')
-        self.values.update(free_slots=3)
-        self.assertEqual(self.tick(2, 0), 1)
-        self.assertEqual(self.tick(4, 1), 2)
-        self.values.update(free_slots=0)
-        self.assertEqual(self.tick(6, 2), 2)
-
-    def test_linux_group_sample_reserves_threads_and_reads_quota(self):
-        with TemporaryDirectory() as directory:
-            group = Path(directory)
-            for name, value in [('pids.max', '50'), ('pids.current', '20'),
-                                ('cpu.max', '50000 100000'), ('cpu.stat', 'usage_usec 12345')]:
-                (group / name).write_text(value)
-            with patch('webapp.throughput.cgroup_paths', return_value=[group]):
-                measured = sample()
-            self.assertEqual(measured['quota_cores'], .5)
-            self.assertEqual(measured['cpu_usec'], 12345)
-            self.assertEqual(measured['free_slots'], 11)
-
-    def test_http_rate_limit_is_temporary_but_missing_file_is_permanent(self):
+    def test_http_retry_policy_is_independent_of_file_concurrency(self):
         item = dict(source_meta='{"line": 3}', url='https://example.org/file')
-        for status, temporary in ((429, True), (408, True), (502, True), (404, False)):
+        for status, temporary in ((429, True), (408, True), (502, True), (403, False), (404, False)):
             response = SimpleNamespace(status=status, headers={'Retry-After': '60'})
             with patch.object(links, 'request_file', return_value=nullcontext(response)):
                 with self.assertRaises(TransferError) as caught:
                     links.LinkSource().download({}, item, {}, None, lambda: None, lambda _: None)
-            self.assertEqual(isinstance(caught.exception, LinkSourceUnavailable), temporary)
             self.assertEqual(caught.exception.retry, temporary)
             if temporary:
                 self.assertEqual(caught.exception.retry_after, 60)

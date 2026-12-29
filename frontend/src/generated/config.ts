@@ -160,7 +160,7 @@ export const constraints: Partial<Record<ConfigKey, readonly [number, number]>> 
     2147483647
   ],
   "links_file_concurrency": [
-    0,
+    1,
     2147483647
   ],
   "nemo_file_concurrency": [
@@ -257,7 +257,7 @@ export const defaultConfig: ConsoleConfig = {
   "download_task_limit": 0,
   "download_auto_reduce": false,
   "dataset_file_concurrency": 64,
-  "links_file_concurrency": 0,
+  "links_file_concurrency": 64,
   "nemo_file_concurrency": 64,
   "nemo_download_enabled": true,
   "nemo_request_interval_enabled": true,

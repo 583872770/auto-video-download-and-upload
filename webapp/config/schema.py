@@ -75,7 +75,7 @@ SETTINGS = MappingProxyType({
                                               persist_runtime=True, pipeline_key=True),
     'download_auto_reduce': Setting(False, persist_runtime=True, pipeline_key=True),
     'dataset_file_concurrency': Setting(64, limits=(0, 2**31 - 1)),
-    'links_file_concurrency': Setting(0, limits=(0, 2**31 - 1)),
+    'links_file_concurrency': Setting(64, limits=(1, 2**31 - 1)),
     'nemo_file_concurrency': Setting(64, limits=(0, 2**31 - 1)),
     'nemo_download_enabled': Setting(True),
     'nemo_request_interval_enabled': Setting(True),

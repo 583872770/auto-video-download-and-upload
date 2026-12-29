@@ -35,7 +35,7 @@ class ConfigurationService:
         from sqlalchemy import func, select
         from webapp.database import dataset_jobs as jobs, dataset_objects as objects
         from webapp.tasks.datasets.transfer import clock
-        from webapp.tasks.datasets.capacity import automatic_workers, file_capacity_limits, initial_capacity
+        from webapp.tasks.datasets.capacity import file_capacity_limits
         from webapp.tasks.admission import DATASET_ACTIVE_STATES
         from webapp.throughput import resource_limits
         store = self.context.store
@@ -45,18 +45,7 @@ class ConfigurationService:
                 objects.c.instance_id == (fleet.id if fleet else 'local'), objects.c.state == 'running',
                 objects.c.lease_until > clock(db, store))).scalar_one()
         config, _ = self.context.settings()
-        if source_type == 'links':
-            configured = config[source.concurrency_key]
-            controller = store.link_capacity
-            current = controller.current(configured) if controller else None
-            if current is None:
-                resources = resource_limits()
-                value = initial_capacity(resources, configured or automatic_workers(resources))
-            else:
-                value = current
-            return dict(configured_limit=configured, effective_limit=value.limit, inflight=inflight,
-                        live=current is not None, limit_reason=value.reason, memory_limited=value.reason == 'memory')
-        effective, requested = file_capacity_limits(resource_limits(), config, source_type)
+        effective, requested = file_capacity_limits({} if source_type == 'links' else resource_limits(), config, source_type)
         downloads_enabled = source_type != 'nemo' or config['nemo_download_enabled']
         return dict(configured_limit=config[source.concurrency_key],
                     effective_limit=effective if downloads_enabled else 0, inflight=inflight,

@@ -36,6 +36,8 @@ class FileActivity:
         self.lock = threading.Lock()
         self.started_at = time.time() if started_at is None else started_at
         self.state = 'preparing'
+        self.downloaded_bytes = 0
+        self.total_size = None
         self.connection = None
         self.logs = deque([dict(time=self.started_at, message=MESSAGES[self.state])], maxlen=ATTEMPT_LOG_LIMIT)
 
@@ -43,6 +45,18 @@ class FileActivity:
         # 只保存连接方式及 Clash 节点名，代理地址和认证信息不进入进度缓存。
         with self.lock:
             self.connection = dict(connection) if connection else None
+
+    def set_total_size(self, size):
+        # 响应头只用于当前租约的实时展示；完整性核验通过后才写入正式文件大小。
+        with self.lock:
+            self.total_size = size
+
+    def received(self, size):
+        if size > 0:
+            # 与 snapshot 保持相同锁序，避免采样和接收字节时交叉等待。
+            with self.lock:
+                self.downloaded_bytes += size
+                self.meter.received(size)
 
     def event(self, message, *, level='info', details=''):
         with self.lock:
@@ -58,6 +72,7 @@ class FileActivity:
         with self.lock:
             speed = self.meter.speed() if self.state in TRANSFER_STAGES else 0
             return dict(state=self.state, started_at=self.started_at, download_bps=speed,
+                        downloaded_bytes=self.downloaded_bytes, total_size=self.total_size,
                         connection=dict(self.connection) if self.connection else None, logs=list(self.logs))
 
 
@@ -87,6 +102,14 @@ def live_samples(store, rows):
     instances = {row['instance_id'] for row in rows if row['instance_id'] and row['owner']}
     return {owner: sample for instance in instances
             for owner, sample in store.progress_cache.read_dataset_activity(instance).items()}
+
+
+def transfer_progress(public, sample):
+    # 仅叠加有效租约对应的快照，重试时不继承上一次执行的大小与进度。
+    public['downloaded_bytes'] = sample.get('downloaded_bytes')
+    if sample.get('total_size') is not None:
+        public.update(size=sample['total_size'], size_estimated=False)
+    return public
 
 
 def file_records(*, include_logs=False):
@@ -192,6 +215,7 @@ def file_history(store, rows, now, *, include_logs=False, samples=None):
         if row['state'] == 'running':
             # 当前时间取实时租约，已结算的尝试仅在打开日志时追加到时间线。
             sample = samples.get(owner, {}) if lease_until > now else {}
+            transfer_progress(public, sample)
             public.update(started_at=sample.get('started_at'), finished_at=None)
             if include_logs:
                 public.update(logs=[*json.loads(saved_logs or '[]'), *sample.get('logs', [])], live=lease_until > now)
@@ -218,9 +242,9 @@ def active_files(store, instance, job_id):
         state = sample['state'] if sample else 'claimed'
         if row['dataset_state'] == 'stopping':
             state = 'stopping'
-        files.append(dict(seq=row['seq'], path=row['path'], size=row['size'], attempts=row['attempts'],
+        files.append(transfer_progress(dict(seq=row['seq'], path=row['path'], size=row['size'], attempts=row['attempts'],
             size_estimated=bool(json.loads(row['source_meta']).get('size_estimated')),
             state=state, download_bps=sample['download_bps'] if sample else None,
             started_at=sample.get('started_at') if sample else None,
-            logs=sample['logs'][-8:] if sample else []))
+            logs=sample['logs'][-8:] if sample else []), sample or {}))
     return dict(job_id=job_id, files=files)

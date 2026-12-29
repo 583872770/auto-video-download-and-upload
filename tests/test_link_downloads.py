@@ -1,11 +1,13 @@
 """直链清单、实例准入、流式下载和交付回执。"""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import errno
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import uuid
 from threading import Thread
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -14,7 +16,7 @@ from sqlalchemy import func, select
 from tests import test_mysql, test_scale
 from tests.test_datasets import start_dataset, workbench_action
 from webapp.database import dataset_delivery_receipts, dataset_objects, dataset_jobs, link_failures, link_manifest_chunks
-from webapp.tasks.datasets.activity import file_records
+from webapp.tasks.datasets.activity import FileActivity, file_records
 from webapp.tasks.datasets import link_imports
 from webapp.tasks.datasets.sources import links
 from webapp.tasks.datasets.transfer import claim, run_one
@@ -132,7 +134,7 @@ class LinkContract:
 
     def test_batch_claims_and_mixed_settlement_keep_distinct_leases(self):
         from webapp.tasks.datasets.transfer import claim_links, settle_links, FileResult, LeaseLost
-        from webapp.tasks.datasets.errors import TransferError, LinkSourceUnavailable
+        from webapp.tasks.datasets.errors import TransferError
         from webapp.tasks.datasets.metrics import read_session
         job = self.create('\n'.join(f'https://example.org/{i}.bin' for i in range(50)), 'test')
         self.assertEqual(start_dataset(self, job, self.headers).status_code, 200)
@@ -144,14 +146,14 @@ class LinkContract:
         batch = [FileResult(i, owner) for _, i, owner in batches[0]]
         for idx, result in enumerate(batch):
             result.item.update(size=idx+1, verified_size=idx+1, verified_md5='0'*32)
-        batch[1].error = LinkSourceUnavailable('服务繁忙')
+        batch[1].error = TransferError('服务繁忙')
         batch[2].error = TransferError('已删除', retry=False)
         batch[3].stopped = True
         batch[4].owner = 'invalid'
         signals = settle_links(self.store, job, batch + [batch[0]])
-        self.assertEqual(signals[:4], ['ok', 'source', None, None])
+        self.assertEqual(signals[:4], [None]*4)
         self.assertIsInstance(signals[4], LeaseLost)
-        self.assertEqual(signals[5], 'ok')
+        self.assertEqual(signals[5], None)
         self.assertIsInstance(signals[6], LeaseLost)
         self.assertTrue(all(isinstance(x, LeaseLost) for x in settle_links(self.store, job, batch)))
         with self.store.connect() as db:
@@ -207,8 +209,8 @@ class LinkContract:
             first, second = pool.submit(finish, self.a, a), pool.submit(finish, self.b, b)
             signals = first.result()
             self.assertIsInstance(signals[0], LeaseLost)
-            self.assertEqual(signals[1:], ['ok']*3)
-            self.assertEqual(second.result(), ['ok']*6)
+            self.assertEqual(signals[1:], [None]*3)
+            self.assertEqual(second.result(), [None]*6)
         with self.store.connect() as db:
             counts = db.execute(select(dataset_delivery_receipts.c.instance_id, func.count()).group_by(
                 dataset_delivery_receipts.c.instance_id)).all()
@@ -238,7 +240,7 @@ class LinkContract:
 
         with patch.object(transfer.metrics, 'record_delivery', side_effect=conflict), \
              patch.object(transfer, 'save_placeholder', wraps=transfer.save_placeholder) as save:
-            self.assertEqual(settle_links(self.store, job, items), ['ok', 'ok'])
+            self.assertEqual(settle_links(self.store, job, items), [None, None])
             self.assertEqual((calls, save.call_count), (2, 2))
         with self.store.connect() as db:
             row = db.execute(select(dataset_jobs)).one()
@@ -435,6 +437,58 @@ class LinkContract:
         self.assertEqual(self.post(url + 'x').status_code, 400)
         self.assertEqual(self.post(url.replace('example.org', '例子.测试')).status_code, 400)
 
+    def test_live_size_and_bytes_share_current_lease_without_persisting_unverified_size(self):
+        previous = None
+        for total, chunks in ((7, [b'fix', b'ture']), (None, [b'fix', b'ture']), (0, [])):
+            with self.subTest(total=total):
+                identity = self.create('https://example.org/live.bin', 'test')
+                self.assertEqual(start_dataset(self, identity, self.headers, previous).status_code, 200)
+                previous = identity
+                work = claim(self.store, identity)
+                activity = FileActivity()
+                checked = []
+                with self.store.connect() as db:
+                    instance = db.execute(select(dataset_objects.c.instance_id).where(
+                        dataset_objects.c.seq == work[1]['seq'])).scalar_one()
+
+                def observe(downloaded):
+                    self.store.progress_cache.publish_dataset_activity(instance, {work[2]: activity.snapshot()})
+                    responses = [
+                        self.client.get('/api/workbench/dataset-files', query_string={'job_id': identity}),
+                        self.client.get(f'{self.endpoint}/{identity}/objects?state=running'),
+                        self.client.get(f'{self.endpoint}/{identity}/objects/{work[1]["seq"]}/log')]
+                    for response in responses:
+                        self.assertEqual(response.status_code, 200, response.json)
+                    rows = [responses[0].json['files'][0], responses[1].json['items'][0], responses[2].json]
+                    for row in rows:
+                        self.assertEqual((row['size'], row['size_estimated'], row['downloaded_bytes']),
+                                         (total or 0, total is None, downloaded))
+                    with self.store.connect() as db:
+                        self.assertEqual(db.execute(select(dataset_objects.c.size).where(
+                            dataset_objects.c.job_id == identity)).scalar_one(), 0)
+                        self.assertIsNone(db.execute(select(dataset_delivery_receipts).where(
+                            dataset_delivery_receipts.c.object_seq == work[1]['seq'])).first())
+                    checked.append(downloaded)
+
+                def stream(*args, **kwargs):
+                    observe(0)
+                    downloaded = 0
+                    for chunk in chunks:
+                        yield chunk
+                        downloaded += len(chunk)
+                        observe(downloaded)
+
+                headers = {} if total is None else {'Content-Length': str(total)}
+                response = SimpleNamespace(status=200, headers=headers, chunked=total is None, stream=stream)
+                with patch.object(links, 'request_file', return_value=nullcontext(response)) as request:
+                    self.assertIsNone(run_one(self.store, lambda: ({}, self.root), work, activity=activity))
+                self.assertEqual(request.call_count, 1)
+                final = self.client.get(f'{self.endpoint}/{identity}/objects/{work[1]["seq"]}/log').json
+                self.assertEqual(checked, [0, 3, 7] if chunks else [0], final)
+                self.assertEqual((final['state'], final['size'], final['size_estimated'], final['live']),
+                                 ('complete', sum(map(len, chunks)), False, False))
+                self.assertNotIn('downloaded_bytes', final)
+
     def test_download_and_test_processing(self):
         base = self.serve_files()
         previous = None
@@ -445,7 +499,7 @@ class LinkContract:
             work = claim(self.store, identity)
             seen = []
             result = run_one(self.store, lambda: ({'proxy_mode': 'direct'}, self.root), work, received=seen.append)
-            self.assertEqual(result, 'ok')
+            self.assertIsNone(result)
             detail = self.client.get('/api/jobs/' + identity).json
             self.assertEqual((detail['state'], detail['completed_bytes'], detail['total_bytes']),
                              ('complete', 7, 7), detail)
@@ -471,7 +525,7 @@ class LinkContract:
         self.assertEqual(start_dataset(self, job, self.headers).status_code, 200)
         with patch('webapp.tasks.datasets.transfer.save_placeholder', side_effect=OSError(errno.ENOSPC, 'full')):
             result = run_one(self.store, lambda: ({}, self.root), claim(self.store, job))
-        self.assertEqual(result, 'disk')
+        self.assertIsNone(result)
         with self.store.connect() as db:
             row = db.execute(select(dataset_objects.c.state, dataset_objects.c.attempts)).one()
             self.assertEqual(tuple(row), ('queued', 0))
@@ -487,7 +541,7 @@ class LinkContract:
         for stage in ('直链源站', '重定向目标'):
             work = claim(self.store, job)
             seqs.append(work[1]['seq'])
-            self.assertEqual(run_one(self.store, lambda: ({}, self.root), work), 'source')
+            self.assertIsNone(run_one(self.store, lambda: ({}, self.root), work))
             log = self.client.get(f'{self.endpoint}/{job}/objects/{seqs[-1]}/log')
             self.assertNotIn('private-redirect', log.text)
             self.assertEqual(log.json['state'], 'queued')
@@ -514,7 +568,7 @@ class LinkContract:
         from contextlib import nullcontext
         from types import SimpleNamespace
         from webapp.tasks.datasets.activity import FileActivity
-        from webapp.tasks.datasets.errors import LinkSourceUnavailable
+        from webapp.tasks.datasets.errors import TransferError
         from webapp.tasks.datasets.external_log import collect
 
         redirect = SimpleNamespace(status=302, headers={'Location': 'https://example.org/file?signature=private'})
@@ -522,7 +576,7 @@ class LinkContract:
         item = dict(source_meta='{"line": 7}', url='https://example.org/a.bin')
         activity = FileActivity()
         with collect(activity), patch.object(links, 'request_file', side_effect=[nullcontext(redirect), timeout]):
-            with self.assertRaisesRegex(LinkSourceUnavailable, '重定向目标读取超时') as caught:
+            with self.assertRaisesRegex(TransferError, '重定向目标读取超时') as caught:
                 links.LinkSource().download({}, item, {}, None, lambda: None, lambda _: None)
         self.assertTrue(caught.exception.retry)
         logs = activity.snapshot()['logs']
